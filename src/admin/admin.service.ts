@@ -2223,6 +2223,8 @@ export class AdminService {
               unitsPerCase: undefined,
             }
           : { ...body, costPrice: undefined, wholesalePrice: undefined };
+    // 等值库存字段用于兼容老客户端，资料编辑仍只写经营字段。
+    data.stock = undefined;
     if (data.unitsPerCase != null && data.unitsPerCase < 1)
       throw new BadRequestException('每件含量不能小于 1');
     // 采购方式变化使用带旧值/零库存前置条件的条件更新，避免校验后并发入库
@@ -2581,15 +2583,12 @@ export class AdminService {
   }
   async adjustStock(body: AdjustStockDto, operator: string, campusId: string) {
     if (!body.delta) throw new BadRequestException('调整数量不能为 0');
-    const product = await this.db.product.findFirst({
-      where: { id: body.productId, campusId },
-    });
-    if (!product) throw new NotFoundException('商品不存在');
-    const txn = await this.db.$transaction(async (tx) => {
-      const current = await tx.product.findUniqueOrThrow({
-        where: { id: body.productId },
-        select: { stock: true },
-      });
+    const { record, previousStock } = await this.db.$transaction(async (tx) => {
+      const [current] = await tx.$queryRaw<Array<{ stock: number }>>`
+        SELECT stock FROM "Product"
+        WHERE id = ${body.productId} AND "campusId" = ${campusId}
+        FOR UPDATE`;
+      if (!current) throw new NotFoundException('商品不存在');
       if (current.stock + body.delta < 0)
         throw new BadRequestException('调整后库存不能为负数');
       const record = await tx.inventoryTxn.create({
@@ -2605,18 +2604,18 @@ export class AdminService {
         where: { id: body.productId },
         data: { stock: { increment: body.delta } },
       });
-      return record;
+      return { record, previousStock: current.stock };
     });
     await this.audit(
       operator,
       'inventory.adjust',
       'product',
       body.productId,
-      { stock: product.stock },
-      { stock: product.stock + body.delta, txnId: txn.id },
+      { stock: previousStock },
+      { stock: previousStock + body.delta, txnId: record.id },
       campusId,
     );
-    return txn;
+    return record;
   }
   /**
    * 盘点校准（IKD6FJ）：盘点 = 提交仓库实际清点数量，与 adjustStock 的增量调整

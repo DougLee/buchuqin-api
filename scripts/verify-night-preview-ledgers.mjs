@@ -43,13 +43,19 @@ try {
     evidence.push({ storeId: store.id, status: store.status, managerStaffId: store.managerStaffId, commissionRate: store.commissionRate, deposit: store.deposit, depositLedger: ledger, depositTxnCount: store.depositTxns.length, depositRefundCount: store.depositRefunds.length, ...quota });
   }
   const warehouses = await db.product.findMany({ where: { campusId: 'night-preview-campus', nightCatalog: false } });
-  const approved = await db.nightStockOrder.findMany({ where: { store: { campusId: 'night-preview-campus' }, status: 'approved' }, select: { items: true } });
+  const reservedOrders = await db.nightStockOrder.findMany({
+    where: {
+      store: { campusId: 'night-preview-campus' },
+      OR: [{ status: 'approved' }, { status: 'requested', reservedOnRequest: true }],
+    },
+    select: { items: true },
+  });
   const reserved = new Map();
-  for (const order of approved) for (const line of order.items) reserved.set(line.warehouseProductId, (reserved.get(line.warehouseProductId) ?? 0) + line.quantity);
+  for (const order of reservedOrders) for (const line of order.items) reserved.set(line.warehouseProductId, (reserved.get(line.warehouseProductId) ?? 0) + line.quantity);
   for (const product of warehouses) {
     // Product.stock is available stock; night reservation has already moved out of it.
-    assert.ok(product.stock >= product.lockedStock && product.lockedStock >= 0 && product.nightReservedStock >= 0, `共享仓可用数不合法：${product.id}`);
-    assert.equal(product.nightReservedStock, reserved.get(product.id) ?? 0, `夜宵预留应等于已批准未出库备货单：${product.id}`);
+    assert.ok(product.stock >= 0 && product.lockedStock >= 0 && product.nightReservedStock >= 0, `共享仓库存不合法：${product.id}`);
+    assert.equal(product.nightReservedStock, reserved.get(product.id) ?? 0, `夜宵预留应等于已预留未出库备货单：${product.id}`);
   }
   const intents = await db.nightDepositOrder.findMany({ where: { store: { campusId: 'night-preview-campus' }, status: 'paid' } });
   for (const intent of intents) {

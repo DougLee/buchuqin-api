@@ -218,9 +218,8 @@ export class NightRiderService {
   }
 
   /**
-   * 免费备货申请：按历史货值及在途、冻结占用校验押金额度，只创建备货单
-   * 并预占额度。校区审核预留共享仓库存，整单出库后由楼长确认实收，
-   * 实收才增加楼长库存；少收差异转报损，审核通过后释放对应额度。
+   * 备货申请提交即预留共享仓库存和押金额度。校区审核出库后由楼长确认实收入库。
+   * 少收差异转报损，审核通过后释放对应额度。
    */
   async createStockOrder(staffId: string, dto: NightStockOrderDto) {
     return this.inventory.createStockOrder(staffId, dto);

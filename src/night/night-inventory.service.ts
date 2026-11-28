@@ -1,6 +1,7 @@
 import { assertNightEnabled } from '../common/night-access';
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -803,6 +804,7 @@ export class NightInventoryService {
         onShelf: row?.onShelf ?? false,
         saleAllowed: row?.saleAllowed ?? true,
         // IKY6QE：可售=stock（下单锁定已从 stock 挪入 lockedStock）
+        warehouseProductId: validWarehouse ? p.warehouseProduct!.id : null,
         warehouseAvailable: validWarehouse ? p.warehouseProduct!.stock : 0,
         canStock: Boolean(validWarehouse && (row?.saleAllowed ?? true)),
         unavailableReason: !validWarehouse
@@ -950,6 +952,7 @@ export class NightInventoryService {
           throw new BadRequestException(
             `押金额度不足：超出押金 ${((totalValue - quota.usableQuota) / 100).toFixed(2)} 元，请先补缴押金`,
           );
+        await this.reserveWarehouseStock(tx, store.campusId, items);
         for (const item of items) {
           const row = await tx.nightProduct.upsert({
             where: {
@@ -977,6 +980,7 @@ export class NightInventoryService {
             items: json(items),
             totalValue,
             heldValue: totalValue,
+            reservedOnRequest: true,
             status: 'requested',
           },
         });
@@ -1180,6 +1184,40 @@ export class NightInventoryService {
     return [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
   }
 
+  private async reserveWarehouseStock(tx: Tx, campusId: string, items: StockLine[]) {
+    for (const [id, quantity] of this.warehouseQuantities(items)) {
+      const warehouse = { id, campusId, nightCatalog: false };
+      const updated = await tx.product.updateMany({
+        where: { ...warehouse, stock: { gte: quantity } },
+        data: {
+          stock: { decrement: quantity },
+          nightReservedStock: { increment: quantity },
+        },
+      });
+      if (updated.count) continue;
+
+      const current = await tx.product.findFirst({ where: warehouse, select: { stock: true } });
+      const name = items.find(line => line.warehouseProductId === id)!.name;
+      throw new ConflictException(
+        `「${name}」仓库可用库存不足，当前可用 ${current?.stock ?? 0} 件，申请 ${quantity} 件`,
+      );
+    }
+  }
+
+  private async releaseWarehouseStock(tx: Tx, campusId: string, items: StockLine[]) {
+    for (const [id, quantity] of this.warehouseQuantities(items)) {
+      const updated = await tx.product.updateMany({
+        where: { id, campusId, nightCatalog: false, nightReservedStock: { gte: quantity } },
+        data: {
+          stock: { increment: quantity },
+          nightReservedStock: { decrement: quantity },
+        },
+      });
+      if (!updated.count)
+        throw new BadRequestException('仓库预留库存异常，请先核对');
+    }
+  }
+
   async reviewStockOrder(
     operator: string,
     id: string,
@@ -1193,7 +1231,7 @@ export class NightInventoryService {
     });
     return this.db.$transaction(
       async (tx) => {
-        await this.lockStore(tx, raw.storeId);
+        const store = await this.lockStore(tx, raw.storeId);
         const order = await tx.nightStockOrder.findUniqueOrThrow({
           where: { id },
         });
@@ -1201,19 +1239,12 @@ export class NightInventoryService {
         if (order.status === status) return this.stockView(order);
         if (order.status !== 'requested')
           throw new BadRequestException('仅待审核备货单可以审核');
-        if (approved)
-          for (const [productId, qty] of this.warehouseQuantities(
-            stockLines(order.items),
-          )) {
-            const updated =
-              await tx.$executeRaw`UPDATE "Product" SET stock = stock - ${qty}, "nightReservedStock" = "nightReservedStock" + ${qty}
-          WHERE id = ${productId} AND "campusId" = (SELECT "campusId" FROM "NightStore" WHERE id = ${order.storeId})
-          AND "nightCatalog" = false AND stock >= ${qty}`;
-            if (!updated)
-              throw new BadRequestException(
-                '仓库可用库存不足，整单不能通过审核',
-              );
-          }
+        if (approved && !order.reservedOnRequest) {
+          await this.reserveWarehouseStock(tx, store.campusId, stockLines(order.items));
+        }
+        if (!approved && order.reservedOnRequest) {
+          await this.releaseWarehouseStock(tx, store.campusId, stockLines(order.items));
+        }
         const after = await tx.nightStockOrder.update({
           where: { id },
           data: {
@@ -1253,7 +1284,7 @@ export class NightInventoryService {
     }
     return this.db.$transaction(
       async (tx) => {
-        await this.lockStore(tx, raw.storeId, actor.staffId);
+        const store = await this.lockStore(tx, raw.storeId, actor.staffId);
         const order = await tx.nightStockOrder.findUniqueOrThrow({
           where: { id },
         });
@@ -1262,20 +1293,9 @@ export class NightInventoryService {
           throw new BadRequestException('已审核备货单请联系校区取消');
         if (!['requested', 'approved'].includes(order.status))
           throw new BadRequestException('已出库的备货单不能取消');
-        if (order.status === 'approved')
-          for (const [productId, qty] of this.warehouseQuantities(
-            stockLines(order.items),
-          )) {
-            const updated = await tx.product.updateMany({
-              where: { id: productId, nightReservedStock: { gte: qty } },
-              data: {
-                stock: { increment: qty },
-                nightReservedStock: { decrement: qty },
-              },
-            });
-            if (!updated.count)
-              throw new BadRequestException('仓库预留库存异常，请先核对');
-          }
+        if (order.status === 'approved' || order.reservedOnRequest) {
+          await this.releaseWarehouseStock(tx, store.campusId, stockLines(order.items));
+        }
         const after = await tx.nightStockOrder.update({
           where: { id },
           data: { status: 'cancelled', heldValue: 0, reason: reason.trim() },
@@ -1300,7 +1320,7 @@ export class NightInventoryService {
     });
     const view = await this.db.$transaction(
       async (tx) => {
-        await this.lockStore(tx, raw.storeId);
+        const store = await this.lockStore(tx, raw.storeId);
         const order = await tx.nightStockOrder.findUniqueOrThrow({
           where: { id },
         });
@@ -1312,7 +1332,12 @@ export class NightInventoryService {
           stockLines(order.items),
         )) {
           const updated = await tx.product.updateMany({
-            where: { id: productId, nightReservedStock: { gte: qty } },
+            where: {
+              id: productId,
+              campusId: store.campusId,
+              nightCatalog: false,
+              nightReservedStock: { gte: qty },
+            },
             data: { nightReservedStock: { decrement: qty } },
           });
           if (!updated.count)

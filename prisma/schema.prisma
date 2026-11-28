@@ -1749,7 +1749,7 @@ model NightCommissionTxn {
   @@index([settleBatch])
 }
 
-/// 楼长备货申请：申请占额度、校区审核预留、出库后一次确认实收。
+/// 楼长备货申请：提交预占额度及仓库库存，审核出库后一次确认实收。
 model NightStockOrder {
   id             String     @id @default(cuid())
   storeId        String
@@ -1762,6 +1762,8 @@ model NightStockOrder {
   totalValue     Int
   /// 未收货预占。少收部分转入收货损耗报告，待审核才释放。
   heldValue      Int @default(0)
+  /// 新单提交时预留；存量单在审核通过时预留。
+  reservedOnRequest Boolean @default(false)
   /// requested / approved / shipped / received / rejected / cancelled；completed 为历史一步制单。
   status         String     @default("requested")
   reason         String @default("")

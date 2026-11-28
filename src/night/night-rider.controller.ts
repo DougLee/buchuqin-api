@@ -107,7 +107,7 @@ export class NightRiderController {
 
   @Post('night/stock/orders')
   @UseGuards(NightCampusEnabledGuard)
-  @ApiOperation({ summary: '提交备货申请，预占额度，待校区审核出库' })
+  @ApiOperation({ summary: '提交备货申请并预留库存、额度，待校区审核出库' })
   async createStockOrder(@Req() r: AuthRequest, @Body() d: NightStockOrderDto) {
     return ok(
       await this.service.createStockOrder(this.auth(r), d),

@@ -567,7 +567,7 @@ integration('已确认的夜宵备货库存流程（独立 PostgreSQL schema）'
     expect(await db.nightDepositTxn.count({ where: { storeId: f.store.id, payOrderNo: intent.outTradeNo } })).toBe(1);
   });
 
-  it('仓库不足整单回滚；两个店并发审核不能重复预留同一库存', async () => {
+  it('两个店并发提交只有一个能预留共享仓商品，白天可用量立即减少', async () => {
     const f = await fixture(50000, 10);
     const building = await db.building.create({
       data: { campusId: f.campus.id, name: '第二验收楼' },
@@ -593,25 +593,117 @@ integration('已确认的夜宵备货库存流程（独立 PostgreSQL schema）'
         commissionRate: 2000,
       },
     });
-    const a = await f.request(6);
-    const b = await service.createStockOrder(staff.id, {
-      requestId: randomUUID(),
-      items: [{ catalogProductId: f.catalog.id, quantity: 6 }],
-    });
     const result = await Promise.allSettled([
-      service.reviewStockOrder('test-admin', a.id, true, '同意'),
-      service.reviewStockOrder('test-admin', b.id, true, '同意'),
+      f.request(6),
+      service.createStockOrder(staff.id, {
+        requestId: randomUUID(),
+        items: [{ catalogProductId: f.catalog.id, quantity: 6 }],
+      }),
     ]);
     expect(result.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const failure = result.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    expect(failure?.reason.message).toContain('当前可用 4 件');
     expect((await service.stockPool(f.staff.id))[0].warehouseAvailable).toBe(4);
-    expect((await service.products(f.staff.id))[0].stock).toBe(0);
-    expect((await service.summary(peer.id)).usedQuota).toBe(3000);
+    const admin = new AdminService(db, new BusinessService(db));
+    expect((await admin.inventory(f.campus.id)).find(row => row.id === f.warehouse.id))
+      .toMatchObject({ availableStock: 4, nightReservedStock: 6, actualStock: 10 });
+    const [first, second] = await Promise.all([
+      service.summary(f.store.id),
+      service.summary(peer.id),
+    ]);
+    expect(first.reservedValue + second.reservedValue).toBe(3000);
+  });
+
+  it('申请可用库存 4 件时拒绝 7 件，按共享仓 SKU 合计，允许申请恰好 4 件', async () => {
+    const f = await fixture(50000, 4);
+    const anotherListing = await db.product.create({
+      data: {
+        campusId: f.campus.id, categoryId: f.catalog.categoryId,
+        name: '同一个实物商品', subtitle: '', image: '', price: 500,
+        originalPrice: 500, tag: '', weight: 0, stock: 0,
+        nightCatalog: true, warehouseProductId: f.warehouse.id,
+      },
+    });
+    await expect(f.request(7)).rejects.toThrow('当前可用 4 件');
+    await expect(service.createStockOrder(f.staff.id, {
+      items: [
+        { catalogProductId: f.catalog.id, quantity: 3 },
+        { catalogProductId: anotherListing.id, quantity: 2 },
+      ],
+    })).rejects.toThrow('当前可用 4 件');
+    expect(await service.stockOrders(f.store.id)).toEqual([]);
+    expect(await service.products(f.staff.id)).toEqual([]);
+    expect((await service.summary(f.store.id)).usedQuota).toBe(0);
+    const requestId = randomUUID();
+    const order = await f.request(4, requestId);
+    expect((await f.request(4, requestId)).id).toBe(order.id);
+    expect((await service.stockPool(f.staff.id))[0].warehouseAvailable).toBe(0);
+    await service.reviewStockOrder('test-admin', order.id, false, '驳回');
+    await service.reviewStockOrder('test-admin', order.id, false, '重试');
+    expect((await service.stockPool(f.staff.id))[0].warehouseAvailable).toBe(4);
+    expect((await service.summary(f.store.id)).usedQuota).toBe(0);
+  });
+
+  it('多商品备货申请中任一商品缺货时回滚其他商品的预留', async () => {
+    const f = await fixture(50000, 4);
+    const emptyWarehouse = await db.product.create({
+      data: {
+        id: `z-${randomUUID()}`,
+        campusId: f.campus.id, categoryId: f.catalog.categoryId,
+        name: '仓库空货', subtitle: '', image: '', price: 500,
+        originalPrice: 500, tag: '', weight: 0, stock: 0,
+      },
+    });
+    const emptyCatalog = await db.product.create({
+      data: {
+        campusId: f.campus.id, categoryId: f.catalog.categoryId,
+        name: emptyWarehouse.name, subtitle: '', image: '', price: 500,
+        originalPrice: 500, tag: '', weight: 0, stock: 0,
+        nightCatalog: true, warehouseProductId: emptyWarehouse.id,
+      },
+    });
+    await expect(service.createStockOrder(f.staff.id, {
+      items: [
+        { catalogProductId: f.catalog.id, quantity: 3 },
+        { catalogProductId: emptyCatalog.id, quantity: 1 },
+      ],
+    })).rejects.toThrow('仓库空货');
+    expect((await service.stockPool(f.staff.id)).find(row => row.catalogProductId === f.catalog.id))
+      .toMatchObject({ warehouseAvailable: 4 });
+    expect(await service.stockOrders(f.store.id)).toEqual([]);
+    expect(await service.products(f.staff.id)).toEqual([]);
+    expect((await service.summary(f.store.id)).usedQuota).toBe(0);
+  });
+
+  it('旧待审核单批准时补做预留，旧单撤回或取消按实际预留量处理', async () => {
+    const f = await fixture(50000, 4);
+    const legacy = () => db.nightStockOrder.create({
+      data: {
+        storeId: f.store.id, managerStaffId: f.staff.id, totalValue: 1500, heldValue: 1500,
+        items: [{
+          catalogProductId: f.catalog.id, warehouseProductId: f.warehouse.id,
+          name: f.catalog.name, price: 500, quantity: 3,
+        }],
+      },
+    });
+    const approved = await legacy();
+    await service.reviewStockOrder('test-admin', approved.id, true, '审批旧单');
+    expect((await service.stockPool(f.staff.id))[0].warehouseAvailable).toBe(1);
+    const pending = await legacy();
+    await expect(service.reviewStockOrder('test-admin', pending.id, true, '审批旧单'))
+      .rejects.toThrow('当前可用 1 件');
+    await service.cancelStockOrder(pending.id, { staffId: f.staff.id }, '撤回旧单');
+    expect((await service.stockPool(f.staff.id))[0].warehouseAvailable).toBe(1);
+    await service.cancelStockOrder(approved.id, { operatorId: 'test-admin' }, '取消旧单');
+    expect((await service.stockPool(f.staff.id))[0].warehouseAvailable).toBe(4);
   });
 
   it('审核前楼长可撤回，审核后仅校区取消并完整释放仓库预留和额度', async () => {
     const f = await fixture();
     const a = await f.request(3);
+    expect((await service.stockPool(f.staff.id))[0].warehouseAvailable).toBe(97);
     await service.cancelStockOrder(a.id, { staffId: f.staff.id }, '撤回');
+    expect((await service.stockPool(f.staff.id))[0].warehouseAvailable).toBe(100);
     expect((await service.summary(f.store.id)).usedQuota).toBe(0);
     const b = await f.request(4);
     await service.reviewStockOrder('test-admin', b.id, true, '同意');
@@ -844,7 +936,7 @@ integration('已确认的夜宵备货库存流程（独立 PostgreSQL schema）'
     });
   });
 
-  it('提交只预占额度，不增加楼栋库存；批准预留共享仓库库存，出库后收货才入库', async () => {
+  it('提交预占额度及仓库库存，审批沿用预留，实收才增加楼栋库存', async () => {
     const order = await service.createStockOrder(staffId, {
       requestId: 'first-stock-request',
       items: [{ catalogProductId: catalogId, quantity: 20 }],
@@ -852,6 +944,7 @@ integration('已确认的夜宵备货库存流程（独立 PostgreSQL schema）'
     expect(order.status).toBe('requested');
     expect((await service.summary(storeId)).usedQuota).toBe(10000);
     expect((await service.products(staffId))[0].stock).toBe(0);
+    expect((await service.stockPool(staffId))[0].warehouseAvailable).toBe(80);
     await service.reviewStockOrder('test-admin', order.id, true, '同意');
     expect((await service.stockPool(staffId))[0].warehouseAvailable).toBe(80);
     await service.shipStockOrder('test-admin', order.id);
