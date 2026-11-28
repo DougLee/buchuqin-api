@@ -239,8 +239,7 @@ export class NightAdminController {
 
   @Get('catalog/candidates')
   @ApiOperation({
-    summary:
-      '夜宵导入候选（IKTVVJ：官方库全部可售行，含历史行；排除组织行与本校区夜主档已导入；IKTWMM 补 categoryId 过滤）',
+    summary: '夜宵导入候选（source=campus 从本校区选品，缺省为官方库）',
   })
   async catalogCandidates(
     @Req() req: AuthRequest,
@@ -249,8 +248,16 @@ export class NightAdminController {
     @Query('campus') campus?: string,
     @Query('page') page?: string,
     @Query('pageSize') pageSize?: string,
+    @Query('source') source?: string,
   ) {
     const campusId = await this.campusScope(req, campus);
+    if (source === 'campus') {
+      return ok(await this.inventory.campusCatalogCandidates(campusId, {
+        keyword, categoryId, page, pageSize,
+      }));
+    }
+    if (source !== undefined && source !== 'official')
+      throw new BadRequestException('无效的夜宵商品来源');
     // 类别字典来自全部候选，而非当前页或当前校区类别。
     const rows = await this.inventory.catalogCandidates(
       keyword,
@@ -273,13 +280,11 @@ export class NightAdminController {
     @Body() body: NightCatalogImportDto,
   ) {
     const campusId = await this.campusScope(req, body.campusId);
-    return ok(
-      await this.inventory.importCatalog(
-        req.user.id,
-        campusId,
-        body.productIds,
-      ),
-    );
+    const { source, productIds } = body;
+    const result = source === 'campus'
+      ? await this.inventory.importCampusCatalog(req.user.id, campusId, productIds)
+      : await this.inventory.importCatalog(req.user.id, campusId, productIds);
+    return ok(result);
   }
 
   @Get('stock-orders')

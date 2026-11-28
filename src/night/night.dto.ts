@@ -169,6 +169,7 @@ export class NightStockItemDto {
 
 export class NightCatalogImportDto {
   @IsOptional() @IsString() campusId?: string;
+  @IsOptional() @IsIn(['campus', 'official']) source?: 'campus' | 'official';
   @IsArray()
   @ArrayMinSize(1)
   @ArrayMaxSize(100)

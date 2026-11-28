@@ -539,6 +539,8 @@ model Product {
    * nightCatalog=false 过滤；夜宵行默认挂「夜宵专供」隐藏分类双保险。
    */
   nightCatalog       Boolean               @default(false)
+  /// 标记从校区实物行导入的夜宵资料；其来源通过 warehouseProductId 追溯。
+  nightImportedFromCampus Boolean           @default(false)
   /// 夜宵渠道副本关联的校区实物 SKU；渠道行不另记仓库库存。
   warehouseProductId String?
   warehouseProduct   Product? @relation("NightWarehouse", fields: [warehouseProductId], references: [id])

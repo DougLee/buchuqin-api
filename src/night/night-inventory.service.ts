@@ -6,7 +6,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, type Product } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../database/prisma.service';
 import { OFFICIAL_CAMPUS_ID } from '../common/campus';
@@ -64,6 +64,31 @@ const money = (n: number) => {
     throw new BadRequestException('货值超出允许范围');
   return n;
 };
+
+const nightCatalogSources: Record<string, Prisma.ProductWhereInput> = {
+  campus: { nightImportedFromCampus: true },
+  official: { nightImportedFromCampus: false, sourceProductId: { not: null } },
+  manual: { nightImportedFromCampus: false, sourceProductId: null },
+};
+
+function campusWarehouseProducts(campusId: string): Prisma.ProductWhereInput {
+  return { campusId, catalogScope: 'campus', nightCatalog: false };
+}
+
+function catalogDetails(source: Product) {
+  return {
+    name: source.name,
+    subtitle: source.subtitle,
+    image: source.image,
+    images: source.images ?? Prisma.JsonNull,
+    description: source.description,
+    weight: source.weight,
+    retailUnit: source.retailUnit,
+    wholesaleUnit: source.wholesaleUnit,
+    unitsPerCase: source.unitsPerCase,
+  };
+}
+
 /** 移动平均分摊，最后一件携带尾差；不按当前售价重估历史库存。 */
 export function allocateInventoryValue(
   value: number,
@@ -94,19 +119,14 @@ export class NightInventoryService {
   ) {
     this.checkChoice(filters.status, ['on-sale', 'off-sale']);
     this.checkChoice(filters.stock, ['available', 'empty', 'unlinked']);
-    this.checkChoice(filters.source, ['official', 'manual']);
+    this.checkChoice(filters.source, Object.keys(nightCatalogSources));
     const rows = await this.db.product.findMany({
       where: {
         campusId,
         nightCatalog: true,
         ...(filters.status ? { status: filters.status } : {}),
         ...(filters.categoryId ? { categoryId: filters.categoryId } : {}),
-        ...(filters.source
-          ? {
-              sourceProductId:
-                filters.source === 'official' ? { not: null } : null,
-            }
-          : {}),
+        ...(filters.source ? nightCatalogSources[filters.source] : {}),
         ...(keyword
           ? {
               OR: [
@@ -153,6 +173,7 @@ export class NightInventoryService {
         originalPrice: p.originalPrice,
         barcode: p.nightBarcode || p.warehouseProduct?.barcode || p.barcode,
         status: p.status,
+        source: p.nightImportedFromCampus ? 'campus' : p.sourceProductId ? 'official' : 'manual',
         sourceProductId: p.sourceProductId,
         warehouseProductId: p.warehouseProductId,
         // IKY6QE：可售=stock（下单锁定已从 stock 挪入 lockedStock）
@@ -306,6 +327,135 @@ export class NightInventoryService {
     }));
   }
 
+  async campusCatalogCandidates(
+    campusId: string,
+    filters: { keyword?: string; categoryId?: string; page?: string; pageSize?: string } = {},
+  ) {
+    const paging = parsePagination(filters.page, filters.pageSize);
+    const offset = (paging.page - 1) * paging.pageSize;
+    if (!Number.isSafeInteger(offset))
+      throw new BadRequestException('页码超出允许范围');
+    const products = campusWarehouseProducts(campusId);
+    const where: Prisma.ProductWhereInput = { ...products };
+    if (filters.categoryId) where.categoryId = filters.categoryId;
+    const keyword = filters.keyword?.trim();
+    if (keyword) {
+      where.OR = [
+        { name: { contains: keyword, mode: 'insensitive' } },
+        { barcode: { contains: keyword, mode: 'insensitive' } },
+      ];
+    }
+    const [rows, total, categories] = await Promise.all([
+      this.db.product.findMany({
+        where,
+        select: {
+          id: true,
+          name: true,
+          image: true,
+          barcode: true,
+          price: true,
+          stock: true,
+          categoryId: true,
+          nightVariants: {
+            where: { campusId, nightCatalog: true },
+            select: { id: true },
+            take: 1,
+          },
+        },
+        orderBy: [{ name: 'asc' }, { id: 'asc' }],
+        skip: offset,
+        take: paging.pageSize,
+      }),
+      this.db.product.count({ where }),
+      this.db.category.findMany({
+        where: { products: { some: products } },
+        select: { id: true, name: true },
+        orderBy: { name: 'asc' },
+      }),
+    ]);
+    const items = rows.map(({ nightVariants, stock, ...product }) => ({
+      ...product,
+      availableStock: stock,
+      alreadyAdded: nightVariants.length > 0,
+    }));
+    return { source: 'campus' as const, ...paging, items, total, categories };
+  }
+
+  async importCampusCatalog(
+    operator: string,
+    campusId: string,
+    productIds: string[],
+  ) {
+    const ids = await this.catalogImportIds(campusId, productIds);
+    return this.db.$transaction(async (tx) => {
+      // 与手动建档、官方库导入共用校区锁，保证同一仓库商品只创建一条夜宵资料。
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`night-catalog-${campusId}`}))::text`;
+      const products = await tx.product.findMany({
+        where: { ...campusWarehouseProducts(campusId), id: { in: ids } },
+        include: {
+          category: { select: { campusId: true, name: true } },
+          nightVariants: {
+            where: { campusId, nightCatalog: true },
+            select: { id: true },
+            take: 1,
+          },
+        },
+        orderBy: { id: 'asc' },
+      });
+      if (products.length !== ids.length)
+        throw new BadRequestException('包含不属于本校区的可导入商品，请刷新');
+
+      const importedProductIds: string[] = [];
+      for (const warehouse of products) {
+        if (warehouse.nightVariants.length) continue;
+        let categoryId = warehouse.categoryId;
+        if (warehouse.category.campusId !== campusId) {
+          const { name } = warehouse.category;
+          categoryId = (await tx.category.upsert({
+            where: { campusId_name: { campusId, name } },
+            create: { campusId, name, hidden: true },
+            update: {},
+            select: { id: true },
+          })).id;
+        }
+        const product = await tx.product.create({
+          data: {
+            ...catalogDetails(warehouse),
+            campusId,
+            categoryId,
+            retailUnit: warehouse.retailUnit || '件',
+            nightCatalog: true,
+            nightImportedFromCampus: true,
+            warehouseProductId: warehouse.id,
+            nightBarcode: warehouse.barcode,
+            price: warehouse.price,
+            originalPrice: 0,
+            stock: 0,
+            status: 'off-sale',
+            tag: '',
+          },
+          select: { id: true },
+        });
+        importedProductIds.push(product.id);
+        await tx.auditLog.create({
+          data: {
+            operator,
+            campusId,
+            action: 'night.catalog.import',
+            entityType: 'product',
+            entityId: product.id,
+            after: { source: 'campus', warehouseProductId: warehouse.id, status: 'off-sale' },
+          },
+        });
+      }
+      return {
+        importedCount: importedProductIds.length,
+        importedProductIds,
+        skippedCount: ids.length - importedProductIds.length,
+      };
+    }, { timeout: 30000 });
+  }
+
   /**
    * 夜宵导入候选=官方库全部可售行（IKTVVJ）：不按 catalogScope 过滤——
    * 该字段是 IKKRMW 后加的过渡标记（默认 'campus'），历史官方商品全是默认值，
@@ -389,11 +539,7 @@ export class NightInventoryService {
     return rows;
   }
 
-  async importCatalog(
-    operator: string,
-    campusId: string,
-    productIds: string[],
-  ) {
+  private async catalogImportIds(campusId: string, productIds: string[]) {
     if (!campusId || campusId === OFFICIAL_CAMPUS_ID)
       throw new BadRequestException('请选择真实校区');
     const campus = await this.db.campus.findUnique({ where: { id: campusId } });
@@ -402,6 +548,15 @@ export class NightInventoryService {
     const ids = [...new Set(productIds)];
     if (!ids.length || ids.length > 100)
       throw new BadRequestException('每次选择1至100种商品');
+    return ids;
+  }
+
+  async importCatalog(
+    operator: string,
+    campusId: string,
+    productIds: string[],
+  ) {
+    const ids = await this.catalogImportIds(campusId, productIds);
     return this.db.$transaction(
       async (tx) => {
         await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`night-catalog-${campusId}`}))::text`;
@@ -447,15 +602,7 @@ export class NightInventoryService {
             },
           });
           const shared = {
-            name: official.name,
-            subtitle: official.subtitle,
-            image: official.image,
-            images: official.images ?? Prisma.JsonNull,
-            description: official.description,
-            weight: official.weight,
-            retailUnit: official.retailUnit,
-            wholesaleUnit: official.wholesaleUnit,
-            unitsPerCase: official.unitsPerCase,
+            ...catalogDetails(official),
             tag: official.tag,
             sourceProductId: official.id,
             sourceSyncedAt: official.updatedAt,

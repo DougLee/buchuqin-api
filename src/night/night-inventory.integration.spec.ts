@@ -1745,6 +1745,121 @@ integration('已确认的夜宵备货库存流程（独立 PostgreSQL schema）'
     expect((await service.summary(storeId)).usedQuota).toBe(7500);
   });
 
+  it('校区商品导入复用共享仓，默认下架，重复导入沿用原夜宵商品', async () => {
+    const f = await fixture();
+    const legacyCategory = await db.category.create({
+      data: { campusId: 'campus-official', name: `仓库商品旧分类-${randomUUID()}` },
+    });
+    const day = await db.product.create({
+      data: {
+        campusId: f.campus.id,
+        categoryId: legacyCategory.id,
+        name: '校区自采无条码饼干',
+        subtitle: '原味 40g',
+        image: '/products/biscuit.png',
+        images: ['/products/biscuit-detail.png'],
+        description: '本校区编辑的商品介绍',
+        retailUnit: '袋',
+        wholesaleUnit: '箱',
+        unitsPerCase: 24,
+        price: 899,
+        originalPrice: 1299,
+        stock: 37,
+        status: 'off-sale',
+        procurementMode: 'LOCAL',
+        localPurchasePrice: 300,
+        featured: true,
+        purchaseLimit: 'once',
+        tag: '',
+        weight: 40,
+      },
+    });
+
+    const candidates = await service.campusCatalogCandidates(f.campus.id);
+    expect(candidates.source).toBe('campus');
+    expect(candidates.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: day.id, alreadyAdded: false, availableStock: 37 }),
+      expect.objectContaining({ id: f.warehouse.id, alreadyAdded: true }),
+    ]));
+
+    const result = await service.importCampusCatalog('test-admin', f.campus.id, [
+      day.id,
+      f.warehouse.id,
+    ]);
+    expect(result).toMatchObject({ importedCount: 1, skippedCount: 1 });
+    const [id] = result.importedProductIds;
+    const [row] = await service.catalog(f.campus.id, undefined, { source: 'campus' });
+    expect(row).toMatchObject({
+      id,
+      source: 'campus',
+      warehouseProductId: day.id,
+      warehouseAvailable: 37,
+      categoryName: legacyCategory.name,
+      name: '校区自采无条码饼干',
+      subtitle: '原味 40g',
+      image: '/products/biscuit.png',
+      images: ['/products/biscuit-detail.png'],
+      description: '本校区编辑的商品介绍',
+      retailUnit: '袋',
+      price: 899,
+      originalPrice: 0,
+      status: 'off-sale',
+      featured: false,
+      purchaseLimit: 'none',
+    });
+    expect(row.categoryId).not.toBe(legacyCategory.id);
+    expect((await new BusinessService(db).categories(f.campus.id)).map(category => category.name))
+      .not.toContain(legacyCategory.name);
+    expect((await service.catalog(f.campus.id, undefined, { source: 'manual' })).map(item => item.id))
+      .toEqual([f.catalog.id]);
+    expect(await service.products(f.staff.id)).toEqual([]);
+
+    const admin = new NightAdminService(db, {} as PaymentsService, {} as NightOrderService);
+    await admin.updateCatalogProduct('test-admin', id, { price: 999, status: 'on-sale' });
+    expect(await service.importCampusCatalog('test-admin', f.campus.id, [day.id]))
+      .toMatchObject({ importedCount: 0, skippedCount: 1 });
+    expect(await service.stockPool(f.staff.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ catalogProductId: id, price: 999, warehouseAvailable: 37 }),
+    ]));
+  });
+
+  it('校区商品导入排除异校区和夜宵主档，混入其它商品时整批拒绝', async () => {
+    const f = await fixture();
+    const other = await fixture();
+    const day = await db.product.create({
+      data: {
+        campusId: f.campus.id,
+        categoryId: f.warehouse.categoryId,
+        name: '校区导入校验饮料',
+        barcode: 'IKYP57-LOCAL',
+        subtitle: '',
+        image: '',
+        price: 500,
+        originalPrice: 500,
+        stock: 5,
+        tag: '',
+        weight: 0,
+      },
+    });
+    const candidates = await service.campusCatalogCandidates(f.campus.id, {
+      keyword: 'IKYP57-LOCAL',
+      categoryId: day.categoryId,
+      pageSize: '1',
+    });
+    expect(candidates).toMatchObject({ total: 1, items: [{ id: day.id }] });
+    const all = await service.campusCatalogCandidates(f.campus.id);
+    expect(all.items.map(item => item.id)).not.toContain(other.warehouse.id);
+    expect(all.items.map(item => item.id)).not.toContain(f.catalog.id);
+
+    await expect(service.importCampusCatalog('test-admin', f.campus.id, [
+      day.id,
+      other.warehouse.id,
+      f.catalog.id,
+    ])).rejects.toThrow('包含不属于本校区的可导入商品');
+    const after = await service.campusCatalogCandidates(f.campus.id);
+    expect(after.items.find(item => item.id === day.id)?.alreadyAdded).toBe(false);
+  });
+
   it('官方导入复用白天实物库存；后续总部到货只增加共享实物行，不误加夜宵副本', async () => {
     const store = await db.nightStore.findUniqueOrThrow({
       where: { id: storeId },

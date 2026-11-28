@@ -422,6 +422,13 @@ export class NightAdminService {
       where: { id, nightCatalog: true },
     });
     if (!product) throw new NotFoundException('夜主档商品不存在');
+    if (
+      product.nightImportedFromCampus &&
+      body.status === 'on-sale' &&
+      (body.price ?? product.price) < 1
+    ) {
+      throw new BadRequestException('请先填写大于 0 的夜宵售价');
+    }
     const data: Prisma.ProductUpdateInput = {};
     if (body.categoryId !== undefined) {
       const category = await this.db.category.findFirst({ where: { id: body.categoryId, campusId: product.campusId } });
