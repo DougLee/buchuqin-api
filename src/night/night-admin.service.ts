@@ -31,9 +31,6 @@ import {
   NightStoreUpdateDto,
 } from './night.dto';
 
-/** 夜宵主档默认分类名（隐藏，双保险隔离白天目录）。 */
-const NIGHT_CATEGORY_NAME = '夜宵专供';
-
 /**
  * 后台夜宵服务（IKSW1F /admin/night/*）：店铺/夜主档/楼栋商品/库存调整/
  * 校区配置/押金账务（判责扣除、退出退还）/清算清单。
@@ -310,39 +307,17 @@ export class NightAdminService {
 
   /* ==================== 夜主档管理 ==================== */
 
-  /**
-   * 夜主档行创建：Product 表 nightCatalog=true 的新行（price 字段承载夜宵
-   * 统一售价）。缺省挂本校区「夜宵专供」隐藏分类（白天目录天然不可见，
-   * 与显式 nightCatalog=false 过滤双保险）。
-   */
+  /** 手工补充同码商品时沿用校区分类；新实物与夜宵商品在同一事务内建档。 */
   async createCatalogProduct(operator: string, body: NightCatalogCreateDto) {
     const campusId = body.campusId;
     if (!campusId) throw new BadRequestException('请指定校区');
     await this.campusGuard(campusId);
-    let categoryId = body.categoryId;
-    if (categoryId) {
-      const category = await this.db.category.findFirst({
-        where: { id: categoryId, campusId },
-      });
-      if (!category) throw new BadRequestException('分类不存在或不属于该校区');
-    } else {
-      const category = await this.db.category.upsert({
-        where: { campusId_name: { campusId, name: NIGHT_CATEGORY_NAME } },
-        update: {},
-        create: {
-          campusId,
-          name: NIGHT_CATEGORY_NAME,
-          sort: 9999,
-          hidden: true,
-        },
-      });
-      categoryId = category.id;
-    }
+    const barcode = body.barcode?.trim() || null;
     const product = await this.db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`night-catalog-${campusId}`}))::text`;
-      let warehouse = body.barcode
+      let warehouse = barcode
         ? await tx.product.findFirst({
-            where: { campusId, barcode: body.barcode, nightCatalog: false },
+            where: { campusId, barcode, catalogScope: 'campus', nightCatalog: false },
           })
         : null;
       if (
@@ -356,29 +331,37 @@ export class NightAdminService {
         }))
       )
         throw new BadRequestException('该实物商品已存在夜宵经营资料');
-      if (!warehouse)
+      if (!warehouse) {
+        if (!body.categoryId)
+          throw new BadRequestException('新增校区商品时请选择商品分类');
+        const category = await tx.category.findFirst({
+          where: { id: body.categoryId, campusId },
+          select: { id: true },
+        });
+        if (!category) throw new BadRequestException('分类不存在或不属于该校区');
         warehouse = await tx.product.create({
           data: {
             campusId,
-            categoryId,
+            categoryId: category.id,
             name: body.name,
             subtitle: body.subtitle ?? '',
             price: body.price,
             originalPrice: body.originalPrice ?? body.price,
             image: body.image ?? '',
-            barcode: body.barcode ?? null,
+            barcode,
             stock: 0,
             status: 'off-sale',
             tag: '',
             weight: 0,
           },
         });
+      }
       return tx.product.create({
         data: {
           campusId,
           catalogScope: 'campus',
           nightCatalog: true,
-          categoryId,
+          categoryId: warehouse.categoryId,
           retailUnit: body.retailUnit?.trim() || '件',
           name: body.name,
           subtitle: body.subtitle ?? '',
@@ -392,7 +375,7 @@ export class NightAdminService {
           purchaseLimit: body.purchaseLimit ?? 'none',
           purchaseLimitQty: body.purchaseLimitQty ?? 1,
           barcode: null,
-          nightBarcode: body.barcode ?? null,
+          nightBarcode: barcode,
           warehouseProductId: warehouse.id,
           stock: 0,
           status: 'on-sale',
@@ -420,6 +403,7 @@ export class NightAdminService {
   ) {
     const product = await this.db.product.findFirst({
       where: { id, nightCatalog: true },
+      include: { warehouseProduct: { select: { campusId: true, nightCatalog: true } } },
     });
     if (!product) throw new NotFoundException('夜主档商品不存在');
     if (
@@ -430,7 +414,10 @@ export class NightAdminService {
       throw new BadRequestException('请先填写大于 0 的夜宵售价');
     }
     const data: Prisma.ProductUpdateInput = {};
-    if (body.categoryId !== undefined) {
+    const warehouse = product.warehouseProduct;
+    const followsWarehouse = warehouse?.campusId === product.campusId && !warehouse.nightCatalog;
+    // 旧后台保存售价时会一并回传打开表单时的分类。
+    if (body.categoryId !== undefined && !followsWarehouse) {
       const category = await this.db.category.findFirst({ where: { id: body.categoryId, campusId: product.campusId } });
       if (!category) throw new BadRequestException('分类不存在或不属于该校区');
       data.category = { connect: { id: category.id } };

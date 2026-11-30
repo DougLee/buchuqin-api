@@ -249,11 +249,12 @@ export class NightAdminController {
     @Query('page') page?: string,
     @Query('pageSize') pageSize?: string,
     @Query('source') source?: string,
+    @Query('barcode') barcode?: string,
   ) {
     const campusId = await this.campusScope(req, campus);
     if (source === 'campus') {
       return ok(await this.inventory.campusCatalogCandidates(campusId, {
-        keyword, categoryId, page, pageSize,
+        keyword, categoryId, page, pageSize, barcode,
       }));
     }
     if (source !== undefined && source !== 'official')

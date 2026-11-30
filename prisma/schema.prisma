@@ -536,7 +536,7 @@ model Product {
    * 夜宵统一售价（各校区独立一行，同校区统一价），资料（图/名/规格）供
    * NightProduct 楼栋行引用。与白天业务完全隔离：白天 C 端读路径
    * （home/listProducts/秒杀/推荐/详情/搜索/加购）与后台白天商品列表一律
-   * nightCatalog=false 过滤；夜宵行默认挂「夜宵专供」隐藏分类双保险。
+   * nightCatalog=false 过滤；已关联校区实物的夜宵行沿用其校区分类。
    */
   nightCatalog       Boolean               @default(false)
   /// 标记从校区实物行导入的夜宵资料；其来源通过 warehouseProductId 追溯。
@@ -650,6 +650,7 @@ model Product {
 
   nightCatalogProducts NightProduct[]
   @@unique([campusId, barcode])
+  @@index([warehouseProductId])
 }
 
 /**

@@ -15,7 +15,11 @@ const caseArgs = caseIndex >= 0 ? ['--testNamePattern', process.argv[caseIndex +
 console.log(`隔离库存验收：数据库 ${url.pathname.slice(1)}，schema ${schema}`);
 if (!process.argv.includes('--skip-push')) await prepareNightRequestIndex(env.DATABASE_URL);
 for (const [command, args] of [
-  ...(!process.argv.includes('--skip-push') ? [['prisma', ['db', 'push', '--skip-generate']]] : []),
+  ...(!process.argv.includes('--skip-push') ? [
+    ['prisma', ['db', 'push', '--skip-generate']],
+    // Prisma db push only installs the data model. Exercise the same category triggers as production.
+    ['prisma', ['db', 'execute', '--schema', 'prisma/schema.prisma', '--file', 'prisma/migrations/20261130120000_night_category_follows_campus/migration.sql']],
+  ] : []),
   ['jest', ['--runInBand', ...(process.argv.includes('--rbac') ? ['--testPathPatterns', 'admin/rbac|common/pagination'] : process.argv.includes('--all-night') ? ['--testPathPatterns', '/night/'] : ['--runTestsByPath', 'src/night/night-inventory.integration.spec.ts']), ...caseArgs]],
 ]) {
   const result = spawnSync(path.resolve('node_modules/.bin', command), args, { env, stdio: 'inherit' });

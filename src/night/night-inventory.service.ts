@@ -151,40 +151,58 @@ export class NightInventoryService {
           : {}),
       },
       include: {
-        warehouseProduct: true,
-        category: { select: { id: true, name: true } },
+        warehouseProduct: {
+          select: {
+            barcode: true,
+            stock: true,
+            nightReservedStock: true,
+            campusId: true,
+            nightCatalog: true,
+            category: { select: { name: true } },
+          },
+        },
+        category: { select: { campusId: true, name: true } },
       },
       orderBy: { updatedAt: 'desc' },
     });
     return rows
-      .map((p) => ({
-        id: p.id,
-        name: p.name,
-        subtitle: p.subtitle,
-        categoryId: p.categoryId,
-        categoryName: p.category.name,
-        image: p.image,
-        images: p.images,
-        description: p.description,
-        featured: p.featured,
-        featuredSort: p.featuredSort,
-        purchaseLimit: p.purchaseLimit,
-        purchaseLimitQty: p.purchaseLimitQty,
-        price: p.price,
-        originalPrice: p.originalPrice,
-        barcode: p.nightBarcode || p.warehouseProduct?.barcode || p.barcode,
-        status: p.status,
-        source: p.nightImportedFromCampus ? 'campus' : p.sourceProductId ? 'official' : 'manual',
-        sourceProductId: p.sourceProductId,
-        warehouseProductId: p.warehouseProductId,
-        // IKY6QE：可售=stock（下单锁定已从 stock 挪入 lockedStock）
-        warehouseAvailable: p.warehouseProduct
-          ? p.warehouseProduct.stock
-          : 0,
-        warehouseReserved: p.warehouseProduct?.nightReservedStock ?? 0,
-        retailUnit: p.retailUnit,
-        updatedAt: p.updatedAt.toISOString(),
-      }))
+      .map((p) => {
+        const warehouse = p.warehouseProduct;
+        const warehouseCategoryName = warehouse?.campusId === campusId && !warehouse.nightCatalog
+          ? warehouse.category.name
+          : null;
+        return {
+          id: p.id,
+          name: p.name,
+          subtitle: p.subtitle,
+          categoryId: p.categoryId,
+          categoryName: p.category.name,
+          warehouseCategoryName,
+          categoryNeedsReview: warehouseCategoryName !== null &&
+            (p.category.campusId !== campusId || p.category.name !== warehouseCategoryName),
+          image: p.image,
+          images: p.images,
+          description: p.description,
+          featured: p.featured,
+          featuredSort: p.featuredSort,
+          purchaseLimit: p.purchaseLimit,
+          purchaseLimitQty: p.purchaseLimitQty,
+          price: p.price,
+          originalPrice: p.originalPrice,
+          barcode: p.nightBarcode || p.warehouseProduct?.barcode || p.barcode,
+          status: p.status,
+          source: p.nightImportedFromCampus ? 'campus' : p.sourceProductId ? 'official' : 'manual',
+          sourceProductId: p.sourceProductId,
+          warehouseProductId: p.warehouseProductId,
+          // IKY6QE：可售=stock（下单锁定已从 stock 挪入 lockedStock）
+          warehouseAvailable: p.warehouseProduct
+            ? p.warehouseProduct.stock
+            : 0,
+          warehouseReserved: p.warehouseProduct?.nightReservedStock ?? 0,
+          retailUnit: p.retailUnit,
+          updatedAt: p.updatedAt.toISOString(),
+        };
+      })
       .filter(
         (p) =>
           !filters.stock ||
@@ -330,7 +348,7 @@ export class NightInventoryService {
 
   async campusCatalogCandidates(
     campusId: string,
-    filters: { keyword?: string; categoryId?: string; page?: string; pageSize?: string } = {},
+    filters: { keyword?: string; barcode?: string; categoryId?: string; page?: string; pageSize?: string } = {},
   ) {
     const paging = parsePagination(filters.page, filters.pageSize);
     const offset = (paging.page - 1) * paging.pageSize;
@@ -339,6 +357,7 @@ export class NightInventoryService {
     const products = campusWarehouseProducts(campusId);
     const where: Prisma.ProductWhereInput = { ...products };
     if (filters.categoryId) where.categoryId = filters.categoryId;
+    if (filters.barcode !== undefined) where.barcode = filters.barcode.trim();
     const keyword = filters.keyword?.trim();
     if (keyword) {
       where.OR = [
@@ -394,7 +413,6 @@ export class NightInventoryService {
       const products = await tx.product.findMany({
         where: { ...campusWarehouseProducts(campusId), id: { in: ids } },
         include: {
-          category: { select: { campusId: true, name: true } },
           nightVariants: {
             where: { campusId, nightCatalog: true },
             select: { id: true },
@@ -409,21 +427,11 @@ export class NightInventoryService {
       const importedProductIds: string[] = [];
       for (const warehouse of products) {
         if (warehouse.nightVariants.length) continue;
-        let categoryId = warehouse.categoryId;
-        if (warehouse.category.campusId !== campusId) {
-          const { name } = warehouse.category;
-          categoryId = (await tx.category.upsert({
-            where: { campusId_name: { campusId, name } },
-            create: { campusId, name, hidden: true },
-            update: {},
-            select: { id: true },
-          })).id;
-        }
         const product = await tx.product.create({
           data: {
             ...catalogDetails(warehouse),
             campusId,
-            categoryId,
+            categoryId: warehouse.categoryId,
             retailUnit: warehouse.retailUnit || '件',
             nightCatalog: true,
             nightImportedFromCampus: true,
@@ -585,13 +593,6 @@ export class NightInventoryService {
             },
           });
           if (exists) continue;
-          const category = await tx.category.upsert({
-            where: {
-              campusId_name: { campusId, name: official.category.name },
-            },
-            create: { campusId, name: official.category.name },
-            update: {},
-          });
           let warehouse = await tx.product.findFirst({
             where: {
               campusId,
@@ -607,14 +608,20 @@ export class NightInventoryService {
             tag: official.tag,
             sourceProductId: official.id,
             sourceSyncedAt: official.updatedAt,
-            categoryId: category.id,
             campusId,
             catalogScope: 'campus',
           };
-          if (!warehouse)
+          if (!warehouse) {
+            const category = await tx.category.upsert({
+              where: { campusId_name: { campusId, name: official.category.name } },
+              create: { campusId, name: official.category.name },
+              update: {},
+              select: { id: true },
+            });
             warehouse = await tx.product.create({
               data: {
                 ...shared,
+                categoryId: category.id,
                 barcode: official.barcode,
                 price: official.price,
                 originalPrice: official.originalPrice,
@@ -625,6 +632,7 @@ export class NightInventoryService {
                 procurementMode: 'HQ',
               },
             });
+          }
           const duplicate = await tx.product.findFirst({
             where: {
               campusId,
@@ -643,6 +651,7 @@ export class NightInventoryService {
             data: {
               ...shared,
               nightCatalog: true,
+              categoryId: warehouse.categoryId,
               warehouseProductId: warehouse.id,
               nightBarcode: official.barcode,
               price:
@@ -820,7 +829,7 @@ export class NightInventoryService {
     const store = await this.myStore(staffId);
     const rows = await this.db.nightProduct.findMany({
       where: { storeId: store.id },
-      include: { catalogProduct: true },
+      include: { catalogProduct: { include: { category: { select: { name: true } } } } },
       orderBy: { createdAt: 'asc' },
     });
     const orders = await this.db.nightOrder.findMany({
@@ -842,6 +851,7 @@ export class NightInventoryService {
       id: p.id,
       catalogProductId: p.catalogProductId,
       name: p.catalogProduct.name,
+      categoryName: p.catalogProduct.category.name,
       image: p.catalogProduct.image,
       price: p.catalogProduct.price,
       retailUnit: p.catalogProduct.retailUnit,

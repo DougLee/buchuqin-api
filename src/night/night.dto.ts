@@ -49,7 +49,7 @@ export class NightCatalogCreateDto {
   @IsOptional() @IsBoolean() featured?: boolean;
   @IsOptional() @IsInt() @Min(0) @Max(9999) featuredSort?: number;
   @IsOptional() @IsString() subtitle?: string;
-  /** 缺省自动挂本校区「夜宵专供」隐藏分类 */
+  /** 新实物商品必选；匹配到校区商品时由其分类决定。 */
   @IsOptional() @IsString() categoryId?: string;
   @IsOptional() @IsString() @MinLength(1) @MaxLength(20) retailUnit?: string;
   @IsOptional() @IsString() barcode?: string;

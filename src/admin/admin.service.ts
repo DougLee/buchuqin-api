@@ -1523,25 +1523,26 @@ export class AdminService {
   private async remapCategoryToCampus(
     officialCategoryId: string,
     campusId: string,
+    tx: Prisma.TransactionClient = this.db,
   ): Promise<string> {
-    const template = await this.db.category.findUnique({
+    const template = await tx.category.findUnique({
       where: { id: officialCategoryId },
     });
-    if (!template) return officialCategoryId;
-    const existing = await this.db.category.findFirst({
-      where: { campusId, name: template.name },
-    });
-    if (existing) return existing.id;
-    const created = await this.db.category.create({
-      data: {
+    if (!template) throw new BadRequestException('商品分类不存在');
+    if (template.campusId === campusId) return template.id;
+    const local = await tx.category.upsert({
+      where: { campusId_name: { campusId, name: template.name } },
+      update: { name: template.name },
+      create: {
         campusId,
         name: template.name,
         sort: template.sort,
         image: template.image,
         hidden: false,
       },
+      select: { id: true },
     });
-    return created.id;
+    return local.id;
   }
 
   /** 类别列表（IKKA1S 校区隔离）：campusId 非空按校区过滤（商品数同口径）；
@@ -2136,6 +2137,7 @@ export class AdminService {
       where: {
         id,
         campusId,
+        nightCatalog: false,
         // IKKRMX：平台端点不碰组织目录行（伪校区上的组织行走 org-products
         // 链路，越层 id 一律 404 不泄露存在性）
         ...(campusId === OFFICIAL_CAMPUS_ID ? { organizationId: null } : {}),
@@ -2193,7 +2195,7 @@ export class AdminService {
       body.localPurchasePrice === null
     )
       throw new BadRequestException('本地采购商品必须填写进货价');
-    // 资料可编辑（IKAHAT）：空白名拒绝；换分类校验目标存在（Category 为全局字典）
+    // 资料可编辑：空白名拒绝；校区更换分类只能选择本校区类别。
     if (body.name !== undefined && !body.name.trim())
       throw new BadRequestException('商品名称不能为空');
     if (body.name !== undefined) body.name = body.name.trim();
@@ -2201,10 +2203,10 @@ export class AdminService {
       body.categoryId !== undefined &&
       body.categoryId !== before.categoryId
     ) {
-      const category = await this.db.category.findUnique({
-        where: { id: body.categoryId },
+      const category = await this.db.category.findFirst({
+        where: { id: body.categoryId, campusId },
       });
-      if (!category) throw new BadRequestException('分类不存在');
+      if (!category) throw new BadRequestException('分类不存在或不属于该校区');
     }
     // IKC1AC：进货价仅官方库行可改（校区视角不可见也不可写）
     // IKFOPU：单位属性同属官方资料——校区「导入行」（有来源）剔除三字段只读，
@@ -2475,7 +2477,7 @@ export class AdminService {
    */
   async pullUpstream(id: string, operator: string, campusId: string) {
     const local = await this.db.product.findFirst({
-      where: { id, campusId },
+      where: { id, campusId, nightCatalog: false },
     });
     if (!local) throw new NotFoundException('商品不存在');
     if (!local.sourceProductId)
@@ -2487,6 +2489,7 @@ export class AdminService {
     });
     if (!official)
       throw new BadRequestException('官方库中该商品已被删除，无法拉取');
+    const categoryId = await this.remapCategoryToCampus(official.categoryId, campusId);
     const after = await this.db.product.update({
       where: { id },
       data: {
@@ -2500,7 +2503,7 @@ export class AdminService {
         image: official.image,
         images: (official.images as Prisma.InputJsonValue) ?? undefined,
         description: official.description,
-        categoryId: official.categoryId,
+        categoryId,
         weight: official.weight,
         // 单位属性（IKFOPU）：官方改动随拉取同步（校区行只读语义闭环）
         retailUnit: official.retailUnit,
@@ -4223,7 +4226,7 @@ export class AdminService {
             data: {
               barcode: bcTaken ? null : official.barcode,
               campusId: order.campusId,
-              categoryId: official.categoryId,
+              categoryId: await this.remapCategoryToCampus(official.categoryId, order.campusId, tx),
               name: official.name,
               subtitle: official.subtitle,
               price: official.price,
