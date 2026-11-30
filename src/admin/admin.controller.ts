@@ -61,6 +61,7 @@ import {
   CreateRoomDto,
   CreateStaffDto,
   IssueCouponDto,
+  InventoryTxnQueryDto,
   StockInDto,
   StocktakeDto,
   CreateRestockBatchDto,
@@ -1525,26 +1526,12 @@ export class AdminController {
     );
   }
   @Get('inventory/txns')
-  @ApiOperation({ summary: '出入库流水（?page&pageSize 统一分页包裹）' })
+  @ApiOperation({ summary: '出入库流水（按商品名称、操作类型、操作人及北京时间日期范围筛选）' })
   async inventoryTxns(
     @Req() req: AuthRequest,
-    @Query('productId') productId?: string,
-    @Query('page') page?: string,
-    @Query('pageSize') pageSize?: string,
-    @Query('keyword') keyword?: string,
-    @Query('campus') campus?: string,
+    @Query() query: InventoryTxnQueryDto,
   ) {
-    return ok(
-      paginate(
-        await this.service.inventoryTxns(
-          productId,
-          await this.campusScope(req, campus),
-        ),
-        page,
-        pageSize,
-        keyword,
-      ),
-    );
+    return ok(await this.service.inventoryTxns(await this.campusScope(req, query.campus), query));
   }
   @Get('orders')
   @ApiOperation({

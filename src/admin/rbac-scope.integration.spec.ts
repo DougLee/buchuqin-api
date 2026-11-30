@@ -144,6 +144,47 @@ describe('RBAC valid A/B target isolation (HTTP + PostgreSQL)', () => {
     expect(watch.body.data).toMatchObject({ todayPaid: 1, latest: { id: a.order.id } });
   });
 
+  it('出入库流水按四项条件组合分页，按北京时间日界与当前校区筛选', async () => {
+    const productId = fixture[campusA].product.id;
+    const nickname = '仓管_157';
+    await db.adminAccount.update({ where: { id: accountId }, data: { nickname } });
+    const entry = { productId, type: 'out', delta: -1, reason: '流水筛选回归', operator: accountId };
+    const first = new Date('2026-06-30T16:00:00.000Z');
+    const last = new Date('2026-07-01T15:59:59.999Z');
+    await db.inventoryTxn.createMany({ data: [
+      { ...entry, createdAt: first },
+      { ...entry, createdAt: last },
+      { ...entry, createdAt: new Date(first.getTime() - 1) },
+      { ...entry, createdAt: new Date(last.getTime() + 1) },
+      { ...entry, createdAt: first, type: 'stock-in' },
+      { ...entry, createdAt: first, operator: '系统自动出库' },
+      { ...entry, createdAt: first, productId: fixture[campusB].product.id },
+    ] });
+
+    const filters = {
+      productName: prefix.toUpperCase(), type: 'out', operator: '管_157',
+      start: '2026-07-01', end: '2026-07-01', pageSize: '1',
+    };
+    const ledger = () => call('get', 'inventory/txns');
+    const page1 = await ledger().query(filters).expect(200);
+    const page2 = await ledger().query({ ...filters, page: '2' }).expect(200);
+    for (const page of [page1, page2]) {
+      expect(page.body.data.total).toBe(2);
+      expect(page.body.data.items).toHaveLength(1);
+      expect(page.body.data.items[0]).toMatchObject({ productId, operatorName: nickname });
+    }
+    expect(page1.body.data.items[0].createdAt).toBe(last.toISOString());
+    expect(page2.body.data.items[0].createdAt).toBe(first.toISOString());
+    expect((await ledger().query({ ...filters, page: '9999999999' }).expect(200)).body.data).toMatchObject({ total: 2, items: [] });
+    expect((await ledger().query({ ...filters, operator: prefix.toUpperCase() }).expect(200)).body.data.total).toBe(2);
+    expect((await ledger().query({ ...filters, operator: '自动出库' }).expect(200)).body.data.total).toBe(1);
+    expect((await ledger().query({ ...filters, productName: '%' }).expect(200)).body.data.total).toBe(0);
+    expect((await ledger().query({ productId, keyword: '流水筛选回归' }).expect(200)).body.data.total).toBe(6);
+    await ledger().query({ ...filters, campus: campusB }).expect(403);
+    await ledger().query({ start: '2026-07-02', end: '2026-07-01' }).expect(400);
+    await ledger().query({ start: '2026-02-30' }).expect(400);
+  });
+
   it('delivery configuration and building mutations remain in A despite body/query campus overrides', async () => {
     const b = fixture[campusB];
     const originalB = await db.campus.findUniqueOrThrow({ where: { id: campusB } });

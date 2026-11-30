@@ -38,6 +38,27 @@ export class LookupBarcodeDto {
   barcode!: string;
 }
 
+export class InventoryTxnQueryDto {
+  @IsOptional() @IsString() campus?: string;
+  @IsOptional() @IsString() productId?: string;
+  @IsOptional() @IsString() keyword?: string;
+  @IsOptional() @IsString() page?: string;
+  @IsOptional() @IsString() pageSize?: string;
+  @IsOptional() @IsString() productName?: string;
+  @IsOptional() @IsString() type?: string;
+  @IsOptional() @IsString() operator?: string;
+
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  @IsDateString({ strict: true })
+  start?: string;
+
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  @IsDateString({ strict: true })
+  end?: string;
+}
+
 /** 校区从官方商品库导入（IKAJSO）：官方库商品 id 数组，批量多选。 */
 export class ImportProductsDto {
   @IsArray()

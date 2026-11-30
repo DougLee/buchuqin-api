@@ -19,6 +19,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { PrinterService } from '../printer/printer.service';
 import { BusinessService } from '../business/business.service';
 import { perRetailUnitCostFen } from '../common/product-units';
+import { paginate, parsePagination } from '../common/pagination';
 import { maskIdCard } from '../common/sensitive';
 import { presignCosUrl } from '../files/cos-presign';
 import { CommissionService } from '../commission/commission.service';
@@ -61,6 +62,7 @@ import type {
   CreateRoomDto,
   CreateStaffDto,
   IssueCouponDto,
+  InventoryTxnQueryDto,
   StockInDto,
   StocktakeDto,
   UpdateAccountDto,
@@ -5023,22 +5025,55 @@ export class AdminService {
     };
   }
 
-  async inventoryTxns(productId: string | undefined, campusId: string) {
-    const rows = await this.db.inventoryTxn.findMany({
-      where: {
-        product: { campusId },
-        ...(productId ? { productId } : {}),
-      },
-      include: { product: { select: { id: true, name: true } } },
-      orderBy: { createdAt: 'desc' },
+  async inventoryTxns(campusId: string, query: InventoryTxnQueryDto) {
+    const { productId, start, end } = query;
+    if (start && end && start > end)
+      throw new BadRequestException('开始日期不能晚于结束日期');
+    // Prisma 的 contains 使用 LIKE。按原文查找商品名、账号等，避免 % 和 _ 扩大匹配范围。
+    const contains = (value: string) => ({
+      contains: value.trim().replace(/[\\%_]/g, '\\$&'),
+      mode: Prisma.QueryMode.insensitive,
     });
-    // IKDG9X：操作人人话化（同审计日志 IKB5P8）——operator 为 AdminAccount.id，
-    // 批量解析昵称/账号名；miss（历史/已删账号）回退原值可追查
+    const where: Prisma.InventoryTxnWhereInput = {
+      productId: productId || undefined,
+      product: { campusId, name: query.productName?.trim() ? contains(query.productName) : undefined },
+      type: query.type?.trim() || undefined,
+      createdAt: {
+        gte: start ? new Date(`${start}T00:00:00+08:00`) : undefined,
+        lte: end ? new Date(`${end}T23:59:59.999+08:00`) : undefined,
+      },
+    };
+    if (query.operator?.trim()) {
+      const match = contains(query.operator);
+      const accounts = await this.db.adminAccount.findMany({
+        where: { OR: [{ nickname: match }, { username: match }] },
+        select: { id: true },
+      });
+      where.OR = [{ operator: match }, { operator: { in: accounts.map(a => a.id) } }];
+    }
+    const { page, pageSize } = parsePagination(query.page, query.pageSize);
+    const keyword = query.keyword?.trim();
+    const list = {
+      where,
+      include: { product: { select: { id: true, name: true } } },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    } satisfies Prisma.InventoryTxnFindManyArgs;
+    // 旧 keyword 针对映射后的行执行通用匹配；结构化筛选直接在数据库计数、分页。
+    const [rows, total] = keyword
+      ? [await this.db.inventoryTxn.findMany(list), 0] as const
+      : await this.db.$transaction(async tx => {
+        const count = await tx.inventoryTxn.count({ where });
+        const skip = (page - 1) * pageSize;
+        const slice = skip < count ? await tx.inventoryTxn.findMany({ ...list, skip, take: pageSize }) : [];
+        return [slice, count] as const;
+      }, { isolationLevel: 'RepeatableRead' });
     const names = await this.operatorNames(rows.map((x) => x.operator));
-    return rows.map((x) => ({
+    const items = rows.map((x) => ({
       ...x,
       operatorName: names.get(x.operator) ?? x.operator,
     }));
+    if (keyword) return paginate(items, query.page, query.pageSize, keyword);
+    return { items, page, pageSize, total };
   }
   /** 手机号脱敏：保留前 3 后 4，中间四位打码（后台列表不落明文）。 */
   private maskPhone(phone: string) {
