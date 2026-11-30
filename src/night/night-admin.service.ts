@@ -7,7 +7,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, type Product } from '@prisma/client';
 import { NightDepositRefundService } from './night-deposit-refund.service';
 import { NightReportingService } from './night-reporting.service';
 import { PrismaService } from '../database/prisma.service';
@@ -20,6 +20,7 @@ import {
 import { hhmmToMinutes, nextDepositTier } from './night.helpers';
 import {
   NightCatalogCreateDto,
+  NightCatalogBatchStatusDto,
   NightCatalogUpdateDto,
   NightConfigDto,
   NightDepositAddDto,
@@ -31,6 +32,15 @@ import {
   NightStoreProductAttachDto,
   NightStoreUpdateDto,
 } from './night.dto';
+
+function validateCatalogSalePrice(
+  product: Pick<Product, 'nightImportedFromCampus' | 'price' | 'name'>,
+  status?: string,
+  price = product.price,
+) {
+  if (product.nightImportedFromCampus && status === 'on-sale' && price < 1)
+    throw new BadRequestException(`「${product.name}」请先填写大于 0 的夜宵售价`);
+}
 
 /**
  * 后台夜宵服务（IKSW1F /admin/night/*）：店铺/夜主档/楼栋商品/库存调整/
@@ -342,13 +352,7 @@ export class NightAdminService {
       include: { warehouseProduct: { select: { campusId: true, nightCatalog: true } } },
     });
     if (!product) throw new NotFoundException('夜主档商品不存在');
-    if (
-      product.nightImportedFromCampus &&
-      body.status === 'on-sale' &&
-      (body.price ?? product.price) < 1
-    ) {
-      throw new BadRequestException('请先填写大于 0 的夜宵售价');
-    }
+    validateCatalogSalePrice(product, body.status, body.price);
     const data: Prisma.ProductUpdateInput = {};
     const warehouse = product.warehouseProduct;
     const followsWarehouse = warehouse?.campusId === product.campusId && !warehouse.nightCatalog;
@@ -386,6 +390,42 @@ export class NightAdminService {
       product.campusId,
     );
     return after;
+  }
+
+  async batchCatalogStatus(
+    operator: string,
+    campusId: string,
+    productIds: string[],
+    status: NightCatalogBatchStatusDto['status'],
+  ) {
+    const ids = [...new Set(productIds)];
+    if (!ids.length || ids.length > 500)
+      throw new BadRequestException('每次选择1至500种夜宵商品');
+    return this.db.$transaction(async (tx) => {
+      // 锁定同一批次的商品直至审计落库，避免并发改价、上下架时使用旧的价格或状态。
+      const products = await tx.$queryRaw<Pick<Product, 'id' | 'name' | 'price' | 'status' | 'nightImportedFromCampus'>[]>`
+        SELECT id, name, price, status, "nightImportedFromCampus"
+        FROM "Product"
+        WHERE "campusId" = ${campusId} AND "nightCatalog" AND id IN (${Prisma.join(ids)})
+        ORDER BY id FOR UPDATE
+      `;
+      if (products.length !== ids.length)
+        throw new BadRequestException('包含不属于本校区夜宵商品库的商品，请刷新');
+      const changed = products.filter(product => product.status !== status);
+      if (changed.length) {
+        for (const product of changed)
+          validateCatalogSalePrice(product, status);
+        await tx.product.updateMany({ where: { id: { in: changed.map(product => product.id) } }, data: { status } });
+        await tx.auditLog.createMany({
+          data: changed.map(product => ({
+            operator, campusId, action: 'night.catalog.update', entityType: 'product', entityId: product.id,
+            before: { price: product.price, status: product.status },
+            after: { price: product.price, status },
+          })),
+        });
+      }
+      return { updatedCount: changed.length, skippedCount: products.length - changed.length };
+    });
   }
 
   /** 夜主档列表。 */

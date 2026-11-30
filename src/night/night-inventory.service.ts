@@ -407,11 +407,21 @@ export class NightInventoryService {
     productIds: string[],
   ) {
     const ids = await this.catalogImportIds(campusId, productIds);
+    return this.addCampusCatalogProducts(operator, campusId, ids);
+  }
+
+  async syncOnSaleCampusCatalog(operator: string, campusId: string) {
+    await this.assertCatalogImportCampus(campusId);
+    const { importedCount, skippedCount } = await this.addCampusCatalogProducts(operator, campusId);
+    return { importedCount, skippedCount };
+  }
+
+  private async addCampusCatalogProducts(operator: string, campusId: string, ids?: string[]) {
     return this.db.$transaction(async (tx) => {
       // 与手动建档、官方库导入共用校区锁，保证同一仓库商品只创建一条夜宵资料。
       await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`night-catalog-${campusId}`}))::text`;
       const products = await tx.product.findMany({
-        where: { ...campusWarehouseProducts(campusId), id: { in: ids } },
+        where: { ...campusWarehouseProducts(campusId), ...(ids ? { id: { in: ids } } : { status: 'on-sale' }) },
         include: {
           nightVariants: {
             where: { campusId, nightCatalog: true },
@@ -421,46 +431,45 @@ export class NightInventoryService {
         },
         orderBy: { id: 'asc' },
       });
-      if (products.length !== ids.length)
+      if (ids && products.length !== ids.length)
         throw new BadRequestException('包含不属于本校区的可导入商品，请刷新');
 
-      const importedProductIds: string[] = [];
-      for (const warehouse of products) {
-        if (warehouse.nightVariants.length) continue;
-        const product = await tx.product.create({
-          data: {
-            ...catalogDetails(warehouse),
-            campusId,
-            categoryId: warehouse.categoryId,
-            retailUnit: warehouse.retailUnit || '件',
-            nightCatalog: true,
-            nightImportedFromCampus: true,
-            warehouseProductId: warehouse.id,
-            nightBarcode: warehouse.barcode,
-            price: warehouse.price,
-            originalPrice: 0,
-            stock: 0,
-            status: 'off-sale',
-            tag: '',
-          },
-          select: { id: true },
-        });
-        importedProductIds.push(product.id);
-        await tx.auditLog.create({
-          data: {
-            operator,
-            campusId,
-            action: 'night.catalog.import',
-            entityType: 'product',
-            entityId: product.id,
-            after: { source: 'campus', warehouseProductId: warehouse.id, status: 'off-sale' },
-          },
-        });
-      }
+      const missing = products.filter(warehouse => !warehouse.nightVariants.length);
+      if (!missing.length)
+        return { importedCount: 0, importedProductIds: [], skippedCount: products.length };
+
+      const created = await tx.product.createManyAndReturn({
+        data: missing.map(warehouse => ({
+          ...catalogDetails(warehouse),
+          campusId,
+          categoryId: warehouse.categoryId,
+          retailUnit: warehouse.retailUnit || '件',
+          nightCatalog: true,
+          nightImportedFromCampus: true,
+          warehouseProductId: warehouse.id,
+          nightBarcode: warehouse.barcode,
+          price: warehouse.price,
+          originalPrice: 0,
+          stock: 0,
+          status: 'off-sale',
+          tag: '',
+        })),
+        select: { id: true, warehouseProductId: true },
+      });
+      await tx.auditLog.createMany({
+        data: created.map(product => ({
+          operator,
+          campusId,
+          action: 'night.catalog.import',
+          entityType: 'product',
+          entityId: product.id,
+          after: { source: 'campus', warehouseProductId: product.warehouseProductId, status: 'off-sale' },
+        })),
+      });
       return {
-        importedCount: importedProductIds.length,
-        importedProductIds,
-        skippedCount: ids.length - importedProductIds.length,
+        importedCount: created.length,
+        importedProductIds: created.map(product => product.id),
+        skippedCount: products.length - created.length,
       };
     }, { timeout: 30000 });
   }
@@ -548,12 +557,16 @@ export class NightInventoryService {
     return rows;
   }
 
-  private async catalogImportIds(campusId: string, productIds: string[]) {
+  private async assertCatalogImportCampus(campusId: string) {
     if (!campusId || campusId === OFFICIAL_CAMPUS_ID)
       throw new BadRequestException('请选择真实校区');
     const campus = await this.db.campus.findUnique({ where: { id: campusId } });
     if (!campus || campus.type !== 'campus')
       throw new BadRequestException('导入目标必须是经营校区');
+  }
+
+  private async catalogImportIds(campusId: string, productIds: string[]) {
+    await this.assertCatalogImportCampus(campusId);
     const ids = [...new Set(productIds)];
     if (!ids.length || ids.length > 100)
       throw new BadRequestException('每次选择1至100种商品');

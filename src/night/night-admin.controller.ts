@@ -37,6 +37,8 @@ import {
   NightStoreProductAttachDto,
   NightStoreUpdateDto,
   NightCatalogImportDto,
+  NightCatalogSyncDto,
+  NightCatalogBatchStatusDto,
   NightReviewDto,
   NightInventoryReviewDto,
   NightReasonDto,
@@ -296,6 +298,20 @@ export class NightAdminController {
       ? await this.inventory.importCampusCatalog(req.user.id, campusId, productIds)
       : await this.inventory.importCatalog(req.user.id, campusId, productIds);
     return ok(result);
+  }
+
+  @Post('catalog/sync-on-sale')
+  @ApiOperation({ summary: '将本校区在售商品补充到夜宵商品库' })
+  async syncOnSaleCatalog(@Req() req: AuthRequest, @Body() body: NightCatalogSyncDto) {
+    const campusId = await this.campusScope(req, body.campusId);
+    return ok(await this.inventory.syncOnSaleCampusCatalog(req.user.id, campusId));
+  }
+
+  @Post('catalog/batch-status')
+  @ApiOperation({ summary: '批量设置本校区夜宵商品上下架状态' })
+  async batchCatalogStatus(@Req() req: AuthRequest, @Body() body: NightCatalogBatchStatusDto) {
+    const campusId = await this.campusScope(req, body.campusId);
+    return ok(await this.service.batchCatalogStatus(req.user.id, campusId, body.productIds, body.status));
   }
 
   @Get('stock-orders')

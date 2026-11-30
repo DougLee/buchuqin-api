@@ -177,6 +177,18 @@ export class NightCatalogImportDto {
   @IsString({ each: true })
   productIds!: string[];
 }
+
+export class NightCatalogSyncDto {
+  @IsOptional() @IsString() @MinLength(1) campusId?: string;
+}
+
+export class NightCatalogBatchStatusDto extends NightCatalogSyncDto {
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(500)
+  @IsString({ each: true }) @MinLength(1, { each: true })
+  productIds!: string[];
+  @IsIn(['on-sale', 'off-sale']) status!: 'on-sale' | 'off-sale';
+}
+
 export class NightReviewDto {
   @IsBoolean() approved!: boolean;
   @IsString() @MaxLength(500) reason!: string;

@@ -2043,6 +2043,123 @@ integration('已确认的夜宵备货库存流程（独立 PostgreSQL schema）'
     ]));
   });
 
+  it('全量同步覆盖超过100种本校在售实物，并发同步只新增一次且保留旧夜价和库存', async () => {
+    const f = await fixture();
+    const other = await fixture();
+    const base = {
+      campusId: f.campus.id, categoryId: f.warehouse.categoryId, name: '待同步饮料',
+      subtitle: '', image: '', price: 360, originalPrice: 420, stock: 7, tag: '', weight: 0,
+    };
+    const goods = Array.from({ length: 105 }, (_, index) => ({
+      ...base, id: randomUUID(), name: `待同步饮料-${index}`, stock: index,
+    }));
+    await db.product.createMany({ data: [
+      ...goods,
+      { ...base, status: 'off-sale' },
+      { ...base, catalogScope: 'org' },
+      { ...base, catalogScope: 'platform' },
+      { ...base, campusId: other.campus.id, categoryId: other.warehouse.categoryId },
+    ] });
+    await db.product.update({ where: { id: f.catalog.id }, data: { price: 700, status: 'on-sale' } });
+    const sync = () => service.syncOnSaleCampusCatalog('批量同步验收', f.campus.id);
+    const runs = await Promise.all([sync(), sync()]);
+    expect(runs.map(result => result.importedCount).sort((a, b) => a - b)).toEqual([0, 105]);
+    expect(runs.map(result => result.skippedCount).sort((a, b) => a - b)).toEqual([1, 106]);
+
+    const added = await db.product.findMany({
+      where: { campusId: f.campus.id, nightImportedFromCampus: true },
+    });
+    expect(added).toHaveLength(goods.length);
+    expect(new Set(added.map(row => row.warehouseProductId))).toEqual(new Set(goods.map(row => row.id)));
+    expect(added.every(row => row.nightCatalog && row.status === 'off-sale' && row.price === 360 &&
+      row.categoryId === f.warehouse.categoryId && row.stock === 0)).toBe(true);
+    expect(await db.product.findUniqueOrThrow({ where: { id: f.catalog.id } }))
+      .toMatchObject({ price: 700, status: 'on-sale', warehouseProductId: f.warehouse.id });
+    const warehouses = await db.product.findMany({ where: { id: { in: goods.map(row => row.id) } } });
+    expect(new Map(warehouses.map(row => [row.id, row.stock]))).toEqual(new Map(goods.map(row => [row.id, row.stock])));
+    expect(await db.nightProduct.count({ where: { storeId: f.store.id } })).toBe(0);
+    expect(await db.auditLog.count({ where: { campusId: f.campus.id, action: 'night.catalog.import' } })).toBe(105);
+  });
+
+  it('夜宵批量上下架只处理选中主档，重试跳过，货架和备货可见性跟随主档', async () => {
+    const f = await fixture();
+    const admin = new NightAdminService(db, {} as PaymentsService, {} as NightOrderService);
+    const users = new NightUserService(db, {} as NightOrderService);
+    const base = {
+      campusId: f.campus.id, categoryId: f.catalog.categoryId, name: '另一种夜宵',
+      subtitle: '', image: '', price: 900, originalPrice: 950, stock: 0, tag: '', weight: 0, nightCatalog: true,
+    };
+    const second = await db.product.create({ data: { ...base, status: 'off-sale' } });
+    const unselected = await db.product.create({ data: base });
+    await db.nightProduct.createMany({ data: [
+      { storeId: f.store.id, catalogProductId: f.catalog.id, onShelf: true, stock: 3 },
+      { storeId: f.store.id, catalogProductId: second.id, onShelf: false, stock: 2 },
+    ] });
+    const ids = [f.catalog.id, second.id, f.catalog.id];
+    const change = (status: 'on-sale' | 'off-sale') => admin.batchCatalogStatus('上下架验收', f.campus.id, ids, status);
+    expect(await change('off-sale')).toMatchObject({ updatedCount: 1, skippedCount: 1 });
+    expect(await users.storeProducts(f.campus.id, f.store.id)).toHaveLength(0);
+    expect((await service.stockPool(f.staff.id)).map(row => row.catalogProductId)).toEqual([unselected.id]);
+    expect(await change('on-sale')).toMatchObject({ updatedCount: 2, skippedCount: 0 });
+    expect(await change('on-sale')).toMatchObject({ updatedCount: 0, skippedCount: 2 });
+    expect(await users.storeProducts(f.campus.id, f.store.id))
+      .toMatchObject([{ catalogProductId: f.catalog.id, price: f.catalog.price, stock: 3 }]);
+    expect((await service.stockPool(f.staff.id)).find(row => row.catalogProductId === second.id))
+      .toMatchObject({ onShelf: false, stock: 2, price: 900 });
+    expect(await db.product.findUniqueOrThrow({ where: { id: f.warehouse.id } }))
+      .toMatchObject({ stock: f.warehouse.stock, status: 'on-sale', price: f.warehouse.price });
+    expect(await db.auditLog.count({ where: { campusId: f.campus.id, operator: '上下架验收' } })).toBe(3);
+  });
+
+  it('夜宵批量上架遇到异校主档、白天实物、已删除或零夜价商品时整批保留下架', async () => {
+    const f = await fixture();
+    const other = await fixture();
+    const admin = new NightAdminService(db, {} as PaymentsService, {} as NightOrderService);
+    await db.product.update({ where: { id: f.catalog.id }, data: { status: 'off-sale' } });
+    const noPrice = await db.product.create({ data: {
+      campusId: f.campus.id, categoryId: f.catalog.categoryId, nightCatalog: true, nightImportedFromCampus: true,
+      name: '待定价商品', subtitle: '', image: '', price: 0, originalPrice: 0, stock: 0, tag: '', weight: 0, status: 'off-sale',
+    } });
+    for (const id of [other.catalog.id, f.warehouse.id, randomUUID(), noPrice.id]) {
+      await expect(admin.batchCatalogStatus('上架验收', f.campus.id, [f.catalog.id, id], 'on-sale')).rejects.toThrow();
+      expect((await db.product.findUniqueOrThrow({ where: { id: f.catalog.id } })).status).toBe('off-sale');
+    }
+    for (const selection of [[], Array.from({ length: 501 }, () => randomUUID())]) {
+      await expect(admin.batchCatalogStatus('上架验收', f.campus.id, selection, 'on-sale')).rejects.toThrow('500');
+    }
+    expect(await db.auditLog.count({ where: { campusId: f.campus.id, operator: '上架验收' } })).toBe(0);
+  });
+
+  it('夜宵批量权限沿用原导入和编辑授权，已有只读菜单及撤销权限的菜单仍只读', async () => {
+    const sync = 'POST /admin/night/catalog/sync-on-sale';
+    const batch = 'POST /admin/night/catalog/batch-status';
+    const add = 'POST /admin/night/catalog/import';
+    const edit = 'PATCH /admin/night/catalog/:id';
+    const read = 'GET /admin/night/catalog';
+    const sql = readFileSync(resolve(__dirname, '../../prisma/migrations/20261130170000_night_catalog_bulk_permissions/migration.sql'), 'utf8');
+    const scenarios = [
+      { before: [add, edit], after: [add, edit, sync, batch] },
+      { before: [add], after: [add, sync] },
+      { before: [edit], after: [edit, batch] },
+      { before: [read], after: [read] },
+      { before: [], after: [] },
+    ];
+    await db.$transaction(async tx => {
+      const menus = await Promise.all(scenarios.map(({ before }) => tx.adminMenu.create({
+        data: { code: randomUUID(), name: '批量权限验收', type: 2, perms: before.map(route => ` ${route} `).join(',') },
+      })));
+      const state = await tx.rbacState.findUniqueOrThrow({ where: { id: 'global' } });
+      await tx.$executeRawUnsafe(sql);
+      await tx.$executeRawUnsafe(sql);
+      for (const [index, menu] of menus.entries()) {
+        const row = await tx.adminMenu.findUniqueOrThrow({ where: { id: menu.id } });
+        expect(row.perms.split(',').map(route => route.trim()).filter(Boolean).sort()).toEqual([...scenarios[index].after].sort());
+      }
+      expect((await tx.rbacState.findUniqueOrThrow({ where: { id: state.id } })).version).toBe(state.version + 1);
+      await tx.adminMenu.deleteMany({ where: { id: { in: menus.map(row => row.id) } } });
+    });
+  });
+
   it('校区商品导入排除异校区和夜宵主档，混入其它商品时整批拒绝', async () => {
     const f = await fixture();
     const other = await fixture();
