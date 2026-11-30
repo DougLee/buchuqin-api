@@ -64,6 +64,9 @@ export class NightRiderService {
     return {
       staffId: staff.id,
       staffRole: staff.role,
+      campusId: staff.campusId,
+      buildingId: staff.buildingId,
+      nightStoreId: store?.id ?? null,
       dayDuty,
       canManageNightStore,
       canSwitchWorkspace: dayDuty && canManageNightStore,

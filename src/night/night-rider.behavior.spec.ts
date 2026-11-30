@@ -152,6 +152,20 @@ describe('配送端夜宵经营边界（内存测试，不连接数据库）', (
     });
   });
 
+  it('同一楼长调楼或交接夜店时，业务上下文返回当前负责范围', async () => {
+    const db = mocked();
+    const service = new NightRiderService(db as unknown as PrismaService, {} as NightOrderService);
+    db.staff.findUnique.mockResolvedValue({ ...staff, buildingId: 'building-a' });
+    expect(await service.businessContext(staff.id)).toMatchObject({
+      staffId: staff.id, campusId: campus.id, buildingId: 'building-a', nightStoreId: store.id,
+    });
+    db.staff.findUnique.mockResolvedValue({ ...staff, buildingId: 'building-b' });
+    db.nightStore.findFirst.mockResolvedValue(null);
+    expect(await service.businessContext(staff.id)).toMatchObject({
+      staffId: staff.id, campusId: campus.id, buildingId: 'building-b', nightStoreId: null,
+    });
+  });
+
   it('已绑店正式楼长在校区未开通时也无切换资格，开通后白天仍可备货', async () => {
     const db = mocked();
     const service = new NightRiderService(db as unknown as PrismaService, {} as NightOrderService);
