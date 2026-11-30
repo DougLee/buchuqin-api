@@ -91,7 +91,7 @@ import { campusStaffDelivery } from '../common/organization';
 // IKX2Z7 删除楼长前校验夜宵店绑定（人员删除不再静默断链夜宵店）
 import { staffNightStoreNames } from '../night/night.helpers';
 import { NightOrderService } from '../night/night-order.service';
-import { lockManagerAssignments, setNightStoreManager, withDepositReview } from '../night/night-store-assignment';
+import { assertSameDutyBuilding, lockManagerAssignments, setNightStoreManager, withDepositReview } from '../night/night-store-assignment';
 import { NightInventoryService } from '../night/night-inventory.service';
 import {
   approvedRefundAmount,
@@ -5832,16 +5832,17 @@ export class AdminService {
       await lockManagerAssignments(tx);
       const before = await tx.staff.findFirst({
         where: { id, ...(campusId !== undefined ? { campusId } : {}), status: { not: 'deleted' } },
-        include: { nightStores: { select: { id: true } } },
+        include: { nightStores: { select: { id: true, buildingId: true } } },
       });
       if (!before) throw new NotFoundException('员工不存在');
-      if (body.confirmDuties && (
-        before.dayDuty !== body.expectedDayDuty ||
-        before.buildingId !== body.expectedDayBuildingId ||
-        body.expectedNightStoreId === undefined
-      )) throw new ConflictException('该楼长的分工已变更，请刷新后重新核对');
-      if ((body.nightStoreId !== undefined || body.confirmDuties) && body.expectedNightStoreId !== undefined &&
-        (before.nightStores[0]?.id ?? null) !== body.expectedNightStoreId)
+      const incompleteReview = body.confirmDuties && (
+        body.expectedDayDuty === undefined || body.expectedDayBuildingId === undefined || body.expectedNightStoreId === undefined
+      );
+      if (incompleteReview ||
+          (body.expectedDayDuty !== undefined && before.dayDuty !== body.expectedDayDuty) ||
+          (body.expectedDayBuildingId !== undefined && before.buildingId !== body.expectedDayBuildingId))
+        throw new ConflictException('该楼长的分工已变更，请刷新后重新核对');
+      if (body.expectedNightStoreId !== undefined && (before.nightStores[0]?.id ?? null) !== body.expectedNightStoreId)
         throw new ConflictException('该楼长负责的夜店已变更，请刷新后重试');
       if (body.staffNo && body.staffNo !== before.staffNo &&
         await tx.staff.findUnique({ where: { staffNo: body.staffNo }, select: { id: true } }))
@@ -5866,6 +5867,12 @@ export class AdminService {
       if (!dayDuty || !manager || (campusChanged && body.buildingId === undefined)) buildingId = null;
       if (dayDuty && manager && !before.dayDuty && !buildingId) throw new BadRequestException('请绑定白天负责的楼栋');
       const assignmentChanged = campusChanged || role !== before.role || dayDuty !== before.dayDuty || buildingId !== before.buildingId;
+      if (assignmentChanged || body.confirmDuties) {
+        for (const store of before.nightStores) {
+          if (body.nightStoreId === undefined || store.id === body.nightStoreId)
+            assertSameDutyBuilding({ dayDuty, buildingId }, store.buildingId);
+        }
+      }
       if (campusChanged || before.buildingId !== buildingId || !dayDuty || !manager)
         await this.assertDayHandover(tx, before);
       let building = before.building;
@@ -6062,22 +6069,29 @@ export class AdminService {
       where: { campusId },
       include: {
         _count: { select: { rooms: true } },
-        staff: { where: { dayDuty: true, status: { not: 'deleted' } } },
+        staff: {
+          where: { dayDuty: true, status: { not: 'deleted' } },
+          select: { id: true, name: true, role: true },
+        },
       },
       orderBy: { createdAt: 'asc' },
     });
-    return xs.map((x) => ({
-      id: x.id,
-      name: x.name,
-      floors: x.floors,
-      hasElevator: x.hasElevator,
-      gender: x.gender,
-      // 经营日报「启用中的楼栋」过滤消费（道哥 2026-11-02 补漏：组装漏带
-      // status，前端过滤恒空显示「该校区暂无启用中的楼栋」）
-      status: x.status,
-      roomsCount: x._count.rooms,
-      staffName: x.staff.map((s) => s.name).join('、') || undefined,
-    }));
+    return xs.map((x) => {
+      const manager = x.staff.find(s => s.role === 'building-manager');
+      return {
+        id: x.id,
+        name: x.name,
+        floors: x.floors,
+        hasElevator: x.hasElevator,
+        gender: x.gender,
+        // 经营日报「启用中的楼栋」过滤消费（道哥 2026-11-02 补漏：组装漏带
+        // status，前端过滤恒空显示「该校区暂无启用中的楼栋」）
+        status: x.status,
+        roomsCount: x._count.rooms,
+        staffName: x.staff.map((s) => s.name).join('、') || undefined,
+        dayManager: manager ? { id: manager.id, name: manager.name } : null,
+      };
+    });
   }
   async createBuilding(
     body: CreateBuildingDto,

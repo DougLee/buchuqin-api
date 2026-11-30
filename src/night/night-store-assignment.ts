@@ -41,6 +41,13 @@ export async function lockManagerAssignments(tx: Tx, mode: 'read' | 'write' = 'w
   else await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${key}))::text`;
 }
 
+export function assertSameDutyBuilding(
+  staff: { dayDuty: boolean; buildingId: string | null }, nightBuildingId: string,
+) {
+  if (staff.dayDuty && staff.buildingId !== nightBuildingId)
+    throw new BadRequestException('兼任楼长的白天负责楼栋必须与夜店所在楼栋一致');
+}
+
 export async function setNightStoreManager(
   tx: Tx,
   inventory: NightInventoryService,
@@ -68,7 +75,7 @@ export async function setNightStoreManager(
         role: 'building-manager',
         status: { not: 'deleted' },
       },
-      select: { id: true },
+      select: { id: true, buildingId: true, dayDuty: true },
     });
     if (!staff)
       throw new BadRequestException('夜店负责人须为本校区在职正式楼长');
@@ -80,6 +87,7 @@ export async function setNightStoreManager(
     });
     if (existing)
       throw new BadRequestException('该楼长已绑定其他夜店，请先办理交接');
+    assertSameDutyBuilding(staff, store.buildingId);
   }
   const [quota, stock, stockOrders, reports, orders, depositPayments] =
     await Promise.all([

@@ -103,6 +103,14 @@ integration('白天与夜店负责人（独立 PostgreSQL）', () => {
       'operator',
       campus.id,
     );
+    const [dayStaff] = await admin.staff(campus.id, undefined, undefined, 'day');
+    expect(await admin.buildings(campus.id)).toMatchObject([
+      { id: building.id, dayManager: { id: dayStaff.id, name: dayStaff.name } },
+    ]);
+    await admin.deleteStaff(dayStaff.id, 'operator', campus.id);
+    expect(await admin.buildings(campus.id)).toMatchObject([
+      { id: building.id, dayManager: null, staffName: intern.name },
+    ]);
     await expect(
       night.updateStore('operator', store.id, { managerStaffId: intern.id }),
     ).rejects.toThrow('正式楼长');
@@ -121,11 +129,10 @@ integration('白天与夜店负责人（独立 PostgreSQL）', () => {
     const secondBuilding = await db.building.create({
       data: { name: 'B座', campusId: campus.id },
     });
-    const [first, second] = await Promise.all(
-      [building.id, secondBuilding.id].map(buildingId =>
-        admin.createStaff({ ...staffData(), buildingId }, 'operator', campus.id),
-      ),
-    );
+    const secondStore = await night.createStore('operator', { buildingId: secondBuilding.id, commissionRate: 0 });
+    const first = await admin.createStaff({ ...staffData(), buildingId: building.id }, 'operator', campus.id);
+    const second = await admin.createStaff({ ...staffData(), dayDuty: false, nightStoreId: secondStore.id }, 'operator', campus.id);
+    await night.updateStore('operator', secondStore.id, { managerStaffId: null });
     const results = await Promise.allSettled([
       admin.updateStaff(first.id, { nightStoreId: store.id, expectedNightStoreId: null }, 'operator', campus.id),
       night.updateStore('operator', store.id, { managerStaffId: second.id, expectedManagerStaffId: null }),
@@ -134,7 +141,8 @@ integration('白天与夜店负责人（独立 PostgreSQL）', () => {
     const owner = results[0].status === 'fulfilled' ? first : second;
     expect(await db.nightStore.findUniqueOrThrow({ where: { id: store.id } }))
       .toMatchObject({ managerStaffId: owner.id });
-    expect((await admin.staff(campus.id, undefined, undefined, 'both')).map(row => row.id))
+    expect((await admin.staff(campus.id, undefined, undefined, owner.dayDuty ? 'both' : 'night'))
+      .filter(row => row.nightStores.length).map(row => row.id))
       .toEqual([owner.id]);
   });
 
@@ -355,23 +363,57 @@ integration('白天与夜店负责人（独立 PostgreSQL）', () => {
     ).toMatchObject({ managerStaffId: staff.id });
   });
 
-  it('改任白天楼栋即完成待核对，旧页面不能确认已变化的楼栋或白天职责', async () => {
+  it('日夜分工同时改为同栋即完成核对，旧页面不能覆盖已变化的楼栋、职责或门店', async () => {
     const { campus, building, store } = await fixture();
     const staff = await admin.createStaff(
       { ...staffData(), buildingId: building.id, nightStoreId: store.id }, 'operator', campus.id,
     );
     await db.staff.update({ where: { id: staff.id }, data: { dutyReviewPending: true } });
     const replacement = await db.building.create({ data: { campusId: campus.id, name: 'B座' } });
+    const replacementStore = await night.createStore('operator', { buildingId: replacement.id, commissionRate: 0 });
     const stale = {
       confirmDuties: true, expectedDayBuildingId: building.id,
       expectedDayDuty: true, expectedNightStoreId: store.id,
     };
-    expect(await admin.updateStaff(staff.id, { buildingId: replacement.id }, 'operator', campus.id))
+    await expect(admin.updateStaff(staff.id, { buildingId: replacement.id }, 'operator', campus.id))
+      .rejects.toThrow('楼栋一致');
+    expect(await admin.updateStaff(staff.id, { buildingId: replacement.id, nightStoreId: replacementStore.id }, 'operator', campus.id))
       .toMatchObject({ dutyReviewPending: false, buildingId: replacement.id });
     await expect(admin.updateStaff(staff.id, stale, 'operator', campus.id)).rejects.toThrow('重新核对');
     await admin.updateStaff(staff.id, { dayDuty: false }, 'operator', campus.id);
     await expect(admin.updateStaff(staff.id, { ...stale, expectedDayBuildingId: null }, 'operator', campus.id))
       .rejects.toThrow('重新核对');
+    await expect(admin.updateStaff(staff.id, {
+      dayDuty: true, buildingId: replacement.id, expectedDayDuty: false, expectedDayBuildingId: null, expectedNightStoreId: store.id,
+    }, 'operator', campus.id)).rejects.toThrow('请刷新');
+    expect(await db.staff.findUniqueOrThrow({ where: { id: staff.id } })).toMatchObject({ dayDuty: false, buildingId: null });
+  });
+
+  it('跨栋兼任在人员与门店入口都被拒绝，历史跨栋可保留资料并调整为同栋', async () => {
+    const { campus, building, store } = await fixture();
+    const other = await db.building.create({ data: { campusId: campus.id, name: 'B座' } });
+    const profile = staffData();
+    await expect(admin.createStaff({ ...profile, buildingId: other.id, nightStoreId: store.id }, 'operator', campus.id))
+      .rejects.toThrow('楼栋一致');
+    expect(await db.staff.count({ where: { staffNo: profile.staffNo } })).toBe(0);
+    const staff = await admin.createStaff({ ...profile, buildingId: other.id }, 'operator', campus.id);
+    await expect(admin.updateStaff(staff.id, { nightStoreId: store.id }, 'operator', campus.id)).rejects.toThrow('楼栋一致');
+    await expect(night.updateStore('operator', store.id, { managerStaffId: staff.id })).rejects.toThrow('楼栋一致');
+    const third = await db.building.create({ data: { campusId: campus.id, name: 'C座' } });
+    await expect(night.createStore('operator', { buildingId: third.id, commissionRate: 0, managerStaffId: staff.id }))
+      .rejects.toThrow('楼栋一致');
+    expect(await db.nightStore.count({ where: { buildingId: third.id } })).toBe(0);
+
+    await db.nightStore.update({ where: { id: store.id }, data: { managerStaffId: staff.id } });
+    await db.staff.update({ where: { id: staff.id }, data: { dutyReviewPending: true } });
+    const expected = { expectedDayDuty: true, expectedDayBuildingId: other.id, expectedNightStoreId: store.id };
+    await expect(admin.updateStaff(staff.id, { name: '历史楼长', buildingId: other.id, nightStoreId: store.id }, 'operator', campus.id))
+      .resolves.toMatchObject({ name: '历史楼长', buildingId: other.id, dutyReviewPending: true });
+    await expect(admin.updateStaff(staff.id, { confirmDuties: true, ...expected }, 'operator', campus.id)).rejects.toThrow('楼栋一致');
+    await expect(night.updateStore('operator', store.id, { managerStaffId: staff.id, commissionRate: 2 })).resolves.toMatchObject({ managerStaffId: staff.id });
+    await expect(admin.updateStaff(staff.id, { buildingId: building.id, ...expected }, 'operator', campus.id))
+      .resolves.toMatchObject({ buildingId: building.id, dutyReviewPending: false });
+    expect(await db.nightStore.findUniqueOrThrow({ where: { id: store.id } })).toMatchObject({ managerStaffId: staff.id });
   });
 
   it('白天订单未完禁止撤出负责楼栋，完结后可改仅夜；错误校区店铺导致整次员工修改回滚', async () => {
