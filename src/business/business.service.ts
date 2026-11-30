@@ -2898,9 +2898,9 @@ export class BusinessService {
     if (!item) throw new NotFoundException('退款记录不存在');
     return this.refundView(item);
   }
-  private notificationChannel(value?: string): 'day' | 'night' {
+  private notificationChannel(value?: string): 'day' | 'night' | 'parcel' {
     if (value === undefined || value === '') return 'day';
-    if (value !== 'day' && value !== 'night') throw new BadRequestException('业务类型不正确');
+    if (value !== 'day' && value !== 'night' && value !== 'parcel') throw new BadRequestException('业务类型不正确');
     return value;
   }
   async notifications(userId: string, businessType?: string) {

@@ -1,0 +1,194 @@
+import { BadRequestException, Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { PrismaService } from '../database/prisma.service';
+import {
+  Platform,
+  Settings,
+  platformOf,
+  settingsOf,
+  requireThat,
+  validateConfig,
+  stationHours,
+  sizes,
+  modes,
+  Size,
+  Mode,
+  computeSplit,
+} from './parcel-rules';
+
+export type Tx = Prisma.TransactionClient;
+export async function lockKey(tx: Tx, key: string) {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${'parcel:' + key},0))`;
+}
+@Injectable()
+export class ParcelConfigService {
+  constructor(readonly db: PrismaService) {}
+  async admin(campusId: string, platformEditable: boolean) {
+    const [row, buildings] = await Promise.all([
+      this.db.parcelConfig.findUnique({ where: { campusId } }),
+      this.db.building.findMany({
+        where: { campusId, status: 'active' },
+        select: { id: true, name: true },
+      }),
+    ]);
+    return {
+      campusId,
+      settings: settingsOf(row),
+      platform: platformOf(row),
+      buildings,
+      platformEditable,
+    };
+  }
+  async save(
+    tx: Tx,
+    campusId: string,
+    kind: 'settings' | 'platform',
+    value: unknown,
+  ) {
+    requireThat(
+      value &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        JSON.stringify(value).length < 300000,
+      '配置格式错误',
+    );
+    await lockKey(tx, 'campus:' + campusId);
+    const old = await tx.parcelConfig.findUnique({ where: { campusId } });
+    const settings =
+        kind === 'settings' ? (value as Settings) : settingsOf(old),
+      platform = kind === 'platform' ? (value as Platform) : platformOf(old);
+    if (platform.enabled == null) platform.enabled = false;
+    const buildings = await tx.building.findMany({
+      where: { campusId, status: 'active' },
+      select: { id: true },
+    });
+    validateConfig(settings, platform, new Set(buildings.map((b) => b.id)));
+    return tx.parcelConfig.upsert({
+      where: { campusId },
+      create: {
+        campusId,
+        settings,
+        platform,
+      },
+      update: { [kind]: value },
+    });
+  }
+  async entry(userId: string, campusId: string) {
+    const [row, user, runner, binding, buildings] = await Promise.all([
+      this.db.parcelConfig.findUnique({ where: { campusId } }),
+      this.db.user.findUnique({
+        where: { id: userId },
+        select: {
+          verifiedPhone: true,
+          phone: true,
+          phoneVerifiedAt: true,
+          phoneVerificationSource: true,
+        },
+      }),
+      this.db.parcelRunner.findUnique({ where: { userId } }),
+      this.db.parcelBinding.findUnique({
+        where: { campusId_userId: { campusId, userId } },
+      }),
+      this.db.building.findMany({
+        where: { campusId, status: 'active' },
+        select: { id: true, name: true },
+      }),
+    ]);
+    const s = settingsOf(row),
+      p = platformOf(row),
+      enabled = p.enabled === true;
+    const stations = enabled
+        ? s.stations
+            .filter((st) => st.enabled)
+            .map((st) => ({
+              id: st.id,
+              name: st.name,
+              needName: !!st.needName,
+              needPhone: !!st.needPhone,
+              open: stationHours(s, st).open,
+            }))
+        : [],
+      choices = enabled
+        ? s.buildings
+            .filter(
+              (b) =>
+                (b.downstairs || b.room) &&
+                buildings.some((x) => x.id === b.id),
+            )
+            .map((b) => ({
+              ...b,
+              name: buildings.find((x) => x.id === b.id)!.name,
+            }))
+        : [];
+    return {
+      enabled,
+      open: stations.some((x) => x.open),
+      service: {
+        stations,
+        buildings: choices,
+        prices: enabled ? s.prices : {},
+        tips: enabled ? s.tips : [],
+        openAt: s.openAt,
+        closeAt: s.closeAt,
+      },
+      verified:
+        !!user?.phoneVerifiedAt &&
+        user.phoneVerificationSource === 'wechat' &&
+        user.verifiedPhone === user.phone,
+      agreed: !!runner?.agreedAt,
+      boundBuildingId: binding?.buildingId ?? null,
+    };
+  }
+  async quote(tx: Tx, campusId: string, body: Record<string, unknown>) {
+    const row = await tx.parcelConfig.findUnique({ where: { campusId } });
+    const s = settingsOf(row),
+      p = platformOf(row);
+    requireThat(p.enabled, '当前校区未开启快递代拿');
+    const size = body.size as Size,
+      mode = body.mode as Mode;
+    requireThat(
+      sizes.includes(size) && modes.includes(mode),
+      '请选择包裹大小和配送方式',
+    );
+    const st = s.stations.find((x) => x.enabled && x.id === body.stationId),
+      b = s.buildings.find((x) => x.id === body.buildingId && x[mode]);
+    requireThat(st && b, '站点或楼栋配送方式未开放');
+    const live = await tx.building.findFirst({
+      where: { id: b.id, campusId, status: 'active' },
+      select: { name: true },
+    });
+    if (!live) throw new BadRequestException('楼栋已停用');
+    const hours = stationHours(s, st);
+    requireThat(hours.open, '当前时段暂不接新单');
+    const fee = s.prices[size][mode],
+      downstairsFee = s.prices[size].downstairs;
+    const split = computeSplit(fee, p.splits[st.id][size][mode]);
+    return {
+      st,
+      b,
+      name: live.name,
+      size,
+      mode,
+      fee,
+      hours,
+      snapshot: {
+        split,
+        originalSplit: split,
+        downstairsSplit: computeSplit(
+          downstairsFee,
+          p.splits[st.id][size].downstairs,
+        ),
+        downstairsFee,
+        stationPayee: st.payee,
+        campusCouponBps: p.campusCouponBps ?? 0,
+        platformCouponBps: p.platformCouponBps ?? 0,
+        pickupMinutes: s.pickupMinutes,
+        stationCloseAt: hours.stationStop.toISOString(),
+        originalFee: fee,
+        originalMode: mode,
+        originalPoint: b.point,
+        tips: s.tips,
+      },
+    };
+  }
+}

@@ -1106,7 +1106,12 @@ export class AuthController {
       // IKA090：落库用解析后的号码——授权码路径 body.phone 为 undefined，
       // 旧写法 data:{phone: body.phone} 被 Prisma 当「不更新」静默跳过，
       // 接口 201 成功但手机号永远存不上
-      data: { phone },
+      data: {
+        phone,
+        verifiedPhone: body.code?.trim() ? phone : null,
+        phoneVerificationSource: body.code?.trim() ? 'wechat' : null,
+        phoneVerifiedAt: body.code?.trim() ? new Date() : null,
+      },
     });
     return ok({ id: after.id, phone: after.phone }, '手机号已绑定');
   }

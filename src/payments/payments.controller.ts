@@ -84,6 +84,7 @@ export class PaymentsController {
       req.rawBody?.toString('utf8') ?? '',
       body,
     );
+    if (await this.service.dispatchParcelRefund(event.refundNo)) return { code: 'SUCCESS', message: 'OK' };
     await this.admin.reconcileWechatRefundStatus(
       event.refundNo,
       event.status,

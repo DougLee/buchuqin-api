@@ -482,6 +482,9 @@ model User {
   campus              Campus                  @relation(fields: [campusId], references: [id])
   nickname            String
   phone               String
+  verifiedPhone String?
+  phoneVerifiedAt DateTime?
+  phoneVerificationSource String?
   avatar              String                  @default("")
   role                String                  @default("user")
   openid              String?                 @unique
@@ -1879,4 +1882,236 @@ model NightDepositRefund {
   @@unique([storeId, requestId, payOrderNo])
   @@index([storeId, createdAt])
   @@index([status, leaseUntil])
+}
+
+model ParcelConfig {
+  campusId String @id
+  settings Json @default("{}")
+  platform Json @default("{}")
+  updatedAt DateTime @updatedAt
+}
+
+model ParcelRunner {
+  userId String @id
+  agreedAt DateTime?
+}
+
+model ParcelBinding {
+  campusId String
+  userId String
+  buildingId String
+  @@id([campusId,userId])
+}
+
+model ParcelOrder {
+  id String @id @default(cuid())
+  buyerId String
+  requestId String
+  runnerId String?
+  custodianId String?
+  handoffTo String?
+  campusId String
+  stationId String
+  buildingId String
+  stationName String
+  buildingName String
+  size String
+  mode String
+  point String
+  requirement String
+  fee Int
+  discount Int
+  tip Int @default(0)
+  reward Int
+  couponId String?
+  snapshot Json
+  pickupCode String
+  pickupName String
+  pickupPhone String
+  pickupScreenshot String?
+  contactName String
+  contactPhone String
+  floor String
+  room String
+  receiptCode String
+  codeFailures Int @default(0)
+  codeBlockedUntil DateTime?
+  pickupPhoto String?
+  deliveryPhoto String?
+  status String
+  issueStatus String?
+  issueAt DateTime?
+  issueReason String?
+  issueRespondedAt DateTime?
+  issuePlanAt DateTime?
+  needsHandoffAt DateTime?
+  effectiveAt DateTime?
+  payBy DateTime
+  acceptBy DateTime?
+  acceptedAt DateTime?
+  pickupBy DateTime?
+  pickedAt DateTime?
+  deliveredAt DateTime?
+  completedAt DateTime?
+  closedAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  events ParcelEvent[]
+  photos ParcelPhoto[]
+  @@unique([buyerId,requestId])
+  @@index([campusId,status,acceptBy])
+  @@index([runnerId,status])
+  @@index([buyerId,createdAt])
+  @@index([handoffTo])
+  @@index([status,payBy])
+}
+
+model ParcelEvent {
+  id String @id @default(cuid())
+  orderId String
+  order ParcelOrder @relation(fields:[orderId],references:[id])
+  actorId String
+  kind String
+  note String
+  createdAt DateTime @default(now())
+  @@index([orderId,createdAt])
+}
+
+model ParcelPhoto {
+  id String @id @default(cuid())
+  orderId String?
+  order ParcelOrder? @relation(fields:[orderId],references:[id])
+  actorId String
+  stage String
+  content Bytes
+  createdAt DateTime @default(now())
+  @@index([orderId])
+}
+model ParcelCouponTemplate {
+  id        String   @id @default(cuid())
+  campusId  String
+  name      String
+  amount    Int
+  minSpend  Int
+  stock     Int
+  issued    Int      @default(0)
+  perUser   Int
+  startsAt  DateTime
+  endsAt    DateTime
+  public    Boolean
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  @@index([campusId, active, endsAt])
+}
+
+model ParcelVoucher {
+  id                String   @id @default(cuid())
+  templateId        String
+  campusId          String
+  userId            String
+  name              String
+  amount            Int
+  minSpend          Int
+  startsAt          DateTime
+  endsAt            DateTime
+  campusCouponBps   Int
+  platformCouponBps Int
+  status            String   @default("available")
+  orderId           String?
+  createdAt         DateTime @default(now())
+  @@index([userId, campusId, status])
+  @@index([templateId, userId])
+}
+
+model ParcelTrade {
+  id            String    @id
+  orderId       String
+  campusId      String
+  kind          String
+  amount        Int
+  status        String    @default("pending")
+  merchantId    String
+  appId         String
+  transactionId String?   @unique
+  expiresAt     DateTime
+  nextCheckAt   DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  @@unique([orderId, kind, amount])
+  @@index([status, nextCheckAt])
+}
+
+model ParcelRefundLine {
+  id            String    @id
+  orderId       String
+  tradeId       String
+  amount        Int
+  cumulative    Int
+  reason        String
+  status        String    @default("requested")
+  gatewayId     String?
+  attempts      Int       @default(0)
+  nextCheckAt   DateTime  @default(now())
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  @@unique([tradeId, cumulative])
+  @@index([status, nextCheckAt])
+  @@index([orderId])
+}
+
+model ParcelFinanceState {
+  orderId          String    @id
+  campusId         String
+  targets          Json
+  requestedRefund  Int       @default(0)
+  campusCost       Int       @default(0)
+  platformCost     Int       @default(0)
+  returnVoucher    Boolean   @default(false)
+  review           String?
+  frozenUntil      DateTime?
+  updatedAt        DateTime  @updatedAt
+  @@index([campusId, review])
+}
+
+model ParcelPosting {
+  id         String    @id @default(cuid())
+  orderId    String
+  campusId   String
+  role       String
+  payee      String
+  amount     Int
+  reason     String
+  eligibleAt DateTime?
+  billId     String?
+  createdAt  DateTime  @default(now())
+  @@index([orderId, billId])
+  @@index([campusId, role, payee, eligibleAt])
+  @@index([billId])
+}
+
+model ParcelBill {
+  id          String    @id @default(cuid())
+  campusId    String
+  role        String
+  payee       String
+  period      String
+  amount      Int
+  carryIn     Int
+  carryOut    Int
+  payable     Int
+  status      String
+  reference   String?
+  actor       String?
+  paidAt      DateTime?
+  createdAt   DateTime  @default(now())
+  @@unique([campusId, role, payee, period])
+  @@index([campusId, createdAt])
+}
+
+model ParcelPayeeBalance {
+  campusId String
+  role     String
+  payee    String
+  balance  Int    @default(0)
+  @@id([campusId, role, payee])
 }

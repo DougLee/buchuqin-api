@@ -9,7 +9,7 @@ import { campusWechatConfig } from '../common/wechat-org';
 
 /** 订单最小形态（渠道推送只需这些字段，避免服务间循环依赖具体类型）。 */
 export interface OrderPushContext {
-  businessType?: "day" | "night";
+  businessType?: "day" | "night" | "parcel";
   id: string;
   userId: string;
   orderNo: string;
@@ -70,7 +70,7 @@ export class NotificationsService {
     const event = NotificationsService.STATUS_EVENT[order.status];
     if (!event) return; // 非通知节点（如 cancelled/exception 由其他入口处理）
     await this.sendSubscribeMessage(order, event);
-    if (order.status === 'delivered') await this.sendSms(order, '已送达');
+    if (order.status === 'delivered' && order.businessType !== 'parcel') await this.sendSms(order, '已送达');
   }
 
   /** 退款结果推送：订阅消息 + 短信兜底（PRD §15.1）。 */
@@ -288,10 +288,12 @@ export class NotificationsService {
   private async orderWxCredentials(order: {
     id: string;
     orderNo: string;
-    businessType?: "day" | "night";
+    businessType?: "day" | "night" | "parcel";
   }): Promise<{ appId: string; secret: string } | null> {
     try {
-      const row = order.businessType === 'night'
+      const row = order.businessType === 'parcel'
+        ? await this.db.parcelOrder.findUnique({where:{id:order.id},select:{campusId:true}})
+        : order.businessType === 'night'
         ? await this.db.nightOrder.findFirst({ where: order.id ? { id: order.id } : { orderNo: order.orderNo }, select: { store: { select: { campusId: true } } } }).then(value => value ? { campusId: value.store.campusId } : null)
         : await this.db.order.findFirst({ where: order.id ? { id: order.id } : { orderNo: order.orderNo }, select: { campusId: true } });
       const organizationId = await campusOrganizationId(this.db, row?.campusId);
@@ -300,10 +302,10 @@ export class NotificationsService {
         where: { id: organizationId },
         select: { wxAppId: true, wxSecret: true },
       });
-      if (!org?.wxAppId || !org.wxSecret) return order.businessType === 'night' && organizationId !== 'org-a' ? { appId: '', secret: '' } : null;
+      if (!org?.wxAppId || !org.wxSecret) return (order.businessType === 'night' || order.businessType === 'parcel') && organizationId !== 'org-a' ? { appId: '', secret: '' } : null;
       return { appId: org.wxAppId, secret: org.wxSecret };
     } catch {
-      return order.businessType === 'night' ? { appId: '', secret: '' } : null;
+      return order.businessType === 'night' || order.businessType === 'parcel' ? { appId: '', secret: '' } : null;
     }
   }
 
@@ -364,7 +366,8 @@ export class NotificationsService {
       // 配送完成：character_string2 订单编号 / thing3 配送地址 / time6 送达时间 / thing7 商品名称
       // （此前 thing1/phrase2 占位与模板不匹配，线上 47003 data.thing11.value is empty）
       const query = { where: { id: order.id }, select: { items: true, address: true, createdAt: true, paidAt: true } } as const;
-      const row = order.id ? order.businessType === 'night' ? await this.db.nightOrder.findUnique(query) : await this.db.order.findUnique(query) : null;
+      const parcel = order.businessType === 'parcel' && order.id ? await this.db.parcelOrder.findUnique({where:{id:order.id},select:{buildingName:true,createdAt:true,effectiveAt:true}}) : null;
+      const row = parcel ? {items:[{name:'快递代拿'}],address:{buildingName:parcel.buildingName},createdAt:parcel.createdAt,paidAt:parcel.effectiveAt} : order.id && order.businessType !== 'parcel' ? order.businessType === 'night' ? await this.db.nightOrder.findUnique(query) : await this.db.order.findUnique(query) : null;
       const items = Array.isArray(row?.items)
         ? (row.items as Array<{ name?: string; product?: { name?: string } }>)
         : [];
@@ -423,7 +426,7 @@ export class NotificationsService {
           body: JSON.stringify({
             touser: user.openid,
             template_id: templateId,
-            page: `${order.businessType === 'night' ? 'pages/night/order-detail' : 'pages/orders/detail'}?id=${encodeURIComponent(order.id)}`,
+            page: `${order.businessType === 'parcel' ? 'pages/parcel/detail' : order.businessType === 'night' ? 'pages/night/order-detail' : 'pages/orders/detail'}?id=${encodeURIComponent(order.id)}`,
             data,
           }),
         },

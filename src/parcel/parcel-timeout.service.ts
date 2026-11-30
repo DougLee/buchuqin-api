@@ -1,0 +1,188 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
+import { PrismaService } from '../database/prisma.service';
+import {
+  ParcelOrdersService,
+  lockedOrder,
+  event,
+} from './parcel-orders.service';
+import { settingsOf } from './parcel-rules';
+@Injectable()
+export class ParcelTimeoutService {
+  private readonly log = new Logger(ParcelTimeoutService.name);
+  constructor(
+    readonly db: PrismaService,
+    readonly orders: ParcelOrdersService,
+  ) {}
+  @Cron('*/20 * * * * *')
+  async sweep(campusId?: string) {
+    const now = new Date();
+    const where = {
+      ...(campusId ? { campusId } : {}),
+      OR: [
+        { status: 'pending_payment', payBy: { lte: now } },
+        { status: 'waiting', acceptBy: { lte: now } },
+        {
+          status: 'waiting',
+          effectiveAt: { lte: new Date(+now - 600000) },
+          events: { none: { kind: 'tip-reminder' } },
+        },
+        {
+          status: 'accepted',
+          pickupBy: { lte: now },
+          events: { none: { kind: 'pickup-overdue' } },
+        },
+        {
+          status: 'delivered',
+          deliveredAt: { lte: new Date(+now - 86400000) },
+          events: { none: { kind: 'receipt-reminder' } },
+        },
+      ],
+    };
+    const due = await this.db.parcelOrder.findMany({
+      where,
+      select: { id: true },
+      take: 100,
+      orderBy: { createdAt: 'asc' },
+    });
+    for (const { id } of due) {
+      try {
+        await this.db.$transaction(async (tx) => {
+          const o = await lockedOrder(tx, id),
+            now = new Date();
+          if (
+            (o.status === 'waiting' && o.acceptBy! <= now) ||
+            (o.status === 'pending_payment' && o.payBy <= now)
+          ) {
+            await this.orders.close(
+              tx,
+              o,
+              'system',
+              o.status === 'waiting' ? '无人接单超时' : '未支付超时',
+              { cause: 'unaccepted' },
+            );
+            return;
+          }
+          let kind = '',
+            title = '',
+            userId = o.buyerId;
+          if (
+            o.status === 'waiting' &&
+            o.effectiveAt &&
+            +now - +o.effectiveAt >= 600000
+          ) {
+            kind = 'tip-reminder';
+            title = '订单仍在等待接单，可自愿加价';
+          }
+          if (o.status === 'accepted' && o.pickupBy && o.pickupBy <= now) {
+            kind = 'pickup-overdue';
+            title = '已到取件截止时间，请核实取件进度';
+            userId = o.runnerId!;
+          }
+          if (
+            o.status === 'delivered' &&
+            o.deliveredAt &&
+            +now - +o.deliveredAt >= 86400000
+          ) {
+            kind = 'receipt-reminder';
+            title = '请核实快递是否已收到';
+          }
+          if (
+            !kind ||
+            (await tx.parcelEvent.findFirst({ where: { orderId: id, kind } }))
+          )
+            return;
+          if (kind !== 'tip-reminder' && o.issueStatus !== 'open')
+            await tx.parcelOrder.update({
+              where: { id },
+              data: {
+                issueStatus: 'open',
+                issueAt: now,
+                issueReason: title,
+                issuePlanAt: null,
+                issueRespondedAt: null,
+              },
+            });
+          await event(tx, o, 'system', kind, title);
+          await tx.notification.create({
+            data: {
+              userId,
+              orderId: id,
+              businessType: 'parcel',
+              type: 'parcel',
+              title,
+              content: title,
+            },
+          });
+        });
+      } catch (e) {
+        this.log.warn('代拿订单时限待重试 ' + id + ' ' + (e as Error).name);
+      }
+    }
+  }
+  @Cron('15 * * * * *')
+  async escalate() {
+    const candidates = await this.db.$queryRaw<{ id: string; kind: string }[]>`
+      SELECT o.id, timer.kind FROM "ParcelOrder" o JOIN "ParcelConfig" c ON c."campusId"=o."campusId"
+      CROSS JOIN LATERAL (VALUES
+        ('escalation-response',o."issueAt",c.settings->>'responseMinutes',o."issueRespondedAt" IS NULL),
+        ('escalation-plan',o."issueAt",c.settings->>'planMinutes',o."issuePlanAt" IS NULL),
+        ('escalation-handoff',o."needsHandoffAt",c.settings->>'handoffMinutes',o."needsHandoffAt" IS NOT NULL)
+      ) AS timer(kind,started,minutes,active)
+      WHERE o."issueStatus"='open' AND timer.active AND timer.minutes ~ '^[0-9]{1,5}$'
+        AND timer.started + (CASE WHEN timer.minutes ~ '^[0-9]{1,5}$' THEN timer.minutes::int END * interval '1 minute') <= (now() AT TIME ZONE 'UTC')
+        AND NOT EXISTS (SELECT 1 FROM "ParcelEvent" e WHERE e."orderId"=o.id AND e.kind=timer.kind AND e."createdAt">=timer.started)
+      ORDER BY timer.started,o.id LIMIT 100`;
+    for (const c of candidates) {
+      await this.db.$transaction(async (tx) => {
+        const o = await lockedOrder(tx, c.id);
+        if (o.issueStatus !== 'open' || !o.issueAt) return;
+        const started =
+          c.kind === 'escalation-handoff' ? o.needsHandoffAt : o.issueAt;
+        if (
+          !started ||
+          (c.kind === 'escalation-response' && o.issueRespondedAt) ||
+          (c.kind === 'escalation-plan' && o.issuePlanAt)
+        )
+          return;
+        const config = settingsOf(
+          await tx.parcelConfig.findUnique({ where: { campusId: o.campusId } }),
+        );
+        const duration =
+          c.kind === 'escalation-response'
+            ? config.responseMinutes
+            : c.kind === 'escalation-plan'
+              ? config.planMinutes
+              : config.handoffMinutes;
+        if (
+          !duration ||
+          Date.now() < +started + duration * 60000 ||
+          (await tx.parcelEvent.findFirst({
+            where: { orderId: o.id, kind: c.kind, createdAt: { gte: started } },
+          }))
+        )
+          return;
+        await event(
+          tx,
+          o,
+          'system',
+          c.kind,
+          '逾期未处理，请校区负责人或备用联系人跟进',
+        );
+      });
+    }
+    // Unsubmitted SMS screenshots have no business owner after a full day.
+    const unused = await this.db.parcelPhoto.findMany({
+      where: {
+        orderId: null,
+        createdAt: { lt: new Date(Date.now() - 86400000) },
+      },
+      select: { id: true },
+      take: 100,
+    });
+    if (unused.length)
+      await this.db.parcelPhoto.deleteMany({
+        where: { id: { in: unused.map((x) => x.id) }, orderId: null },
+      });
+  }
+}

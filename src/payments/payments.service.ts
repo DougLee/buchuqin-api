@@ -75,7 +75,7 @@ interface WxPayCreds {
   organizationId?: string;
 }
 
-interface WechatTrade {
+export interface WechatTrade {
   out_trade_no?: string;
   trade_state?: string;
   transaction_id?: string;
@@ -158,6 +158,42 @@ export class PaymentsService implements OrderPayHooks {
   private nightHandler: NightPaymentHandler | null = null;
   registerNightPaymentHandler(handler: NightPaymentHandler) {
     this.nightHandler = handler;
+  }
+  private parcelHandler?: {
+    paid: (trade: WechatTrade) => Promise<void>;
+    refund: (refundNo: string) => Promise<void>;
+  };
+
+  registerParcelHandler(handler: NonNullable<PaymentsService['parcelHandler']>) {
+    this.parcelHandler = handler;
+  }
+
+  async parcelMerchant(campusId: string) {
+    const creds = await this.campusCreds(campusId);
+    if (!creds) throw new HttpException('微信支付未配置', HttpStatus.NOT_IMPLEMENTED);
+    return { appId: creds.appId, merchantId: creds.mchId };
+  }
+
+  async parcelPrepay(campusId: string, trade: { id: string; amount: number; appId: string; merchantId: string; expiresAt: Date }, openid: string) {
+    const creds = await this.campusCreds(campusId);
+    if (!creds || creds.mchId !== trade.merchantId || creds.appId !== trade.appId)
+      throw new BadRequestException('原支付商户配置已变化');
+    return this.jsapiPrepay(creds, { outTradeNo: trade.id, amount: trade.amount,
+      description: '校园快递代拿', openid, timeExpire: trade.expiresAt });
+  }
+
+  async parcelTradeState(campusId: string, trade: { id: string; merchantId: string; appId: string }) {
+    const creds = await this.campusCreds(campusId);
+    if (!creds || creds.mchId !== trade.merchantId || creds.appId !== trade.appId)
+      throw new BadRequestException('原支付商户配置已变化');
+    return this.queryWechatTrade(trade.id, creds);
+  }
+
+  async dispatchParcelRefund(refundNo: string) {
+    if (!refundNo.startsWith('PFR')) return false;
+    if (!this.parcelHandler) throw new HttpException('代拿退款服务尚未就绪', HttpStatus.SERVICE_UNAVAILABLE);
+    await this.parcelHandler.refund(refundNo);
+    return true;
   }
   /** 晚到支付处理器（IKY6QE）：AdminService 构造时注册。 */
   private latePaymentHandler: LatePaymentHandler | null = null;
@@ -667,6 +703,11 @@ export class PaymentsService implements OrderPayHooks {
     };
     if (event.trade_state !== 'SUCCESS')
       return { code: 'SUCCESS', message: '非成功交易，忽略' };
+    if (event.out_trade_no?.startsWith('PFT')) {
+      if (!this.parcelHandler) throw new HttpException('代拿支付服务尚未就绪', HttpStatus.SERVICE_UNAVAILABLE);
+      await this.parcelHandler.paid(event);
+      return { code: 'SUCCESS', message: 'OK' };
+    }
     const order = await this.db.order.findUnique({
       where: { orderNo: event.out_trade_no ?? '' },
     });

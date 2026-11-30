@@ -1,3 +1,11 @@
+import { ParcelConfigService } from './parcel/parcel-config.service';
+import { ParcelOrdersService } from './parcel/parcel-orders.service';
+import { ParcelAdminService } from './parcel/parcel-admin.service';
+import { ParcelFinanceService } from './parcel/parcel-finance.service';
+import { ParcelPhotosService } from './parcel/parcel-photos.service';
+import { ParcelTimeoutService } from './parcel/parcel-timeout.service';
+import { ParcelController } from './parcel/parcel.controller';
+import { ParcelAdminController } from './parcel/parcel-admin.controller';
 import { UserOrdersService } from './business/user-orders.service';
 import { Module } from '@nestjs/common';
 import { JwtModule } from '@nestjs/jwt';
@@ -84,6 +92,8 @@ const adminDistDir = process.env.ADMIN_DIST_DIR ?? '';
     }),
   ],
   controllers: [
+    ParcelController,
+    ParcelAdminController,
     HealthController,
     AuthController,
     AnalyticsController,
@@ -103,6 +113,12 @@ const adminDistDir = process.env.ADMIN_DIST_DIR ?? '';
     NightUserController,
   ],
   providers: [
+    ParcelConfigService,
+    ParcelOrdersService,
+    ParcelAdminService,
+    ParcelFinanceService,
+    ParcelPhotosService,
+    ParcelTimeoutService,
     PrismaService,
     BusinessService,
     UserOrdersService,
