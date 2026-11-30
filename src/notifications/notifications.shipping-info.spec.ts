@@ -240,7 +240,7 @@ describe('upload shipping info by organization (IKPNZJ)', () => {
     );
   });
 
-  it('组织 A 订单（无楼长自取）：env 凭证 + env mchid 兜底，logistics_type=4 用户自提', async () => {
+  it('组织 A 订单（无楼长自取）：env 凭证 + env mchid 兜底，logistics_type=2 同城配送（IKV42M 统一）', async () => {
     process.env.WX_APPID_USER = ENV_A.appId;
     process.env.WX_SECRET_USER = ENV_A.secret;
     process.env.WX_MCH_ID = ENV_A.mchId;
@@ -270,7 +270,7 @@ describe('upload shipping info by organization (IKPNZJ)', () => {
     };
     expect(body.order_key.mchid).toBe(ENV_A.mchId);
     expect(body.order_key.out_trade_no).toBe(order.orderNo);
-    expect(body.logistics_type).toBe(4); // 用户自提（用户到楼下自取）
+    expect(body.logistics_type).toBe(2); // IKV42M：统一同城配送（骑手送到楼下，自取仅末端 50 米）
     expect(body.shipping_list[0].item_desc).toBe('手打柠檬茶*1个');
     expect(body.payer.openid).toBe('openid-ship-a');
   });
