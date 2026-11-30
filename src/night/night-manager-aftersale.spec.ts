@@ -74,11 +74,11 @@ const makeService = (db: PrismaService) =>
 
 describe('楼长售后处理（IKXW9K）', () => {
   describe('角色与归属门槛', () => {
-    it('实习楼长不能处理本店售后', async () => {
+    it('实习楼长不可操作夜宵售后（同意/拒绝/转交均被拒）', async () => {
       const svc = makeService(makeDb());
-      await expect(svc.managerEscalateAfterSale(INTERN, ORDER_ID)).rejects.toThrow(ForbiddenException);
       await expect(svc.managerApproveAfterSale(INTERN, ORDER_ID)).rejects.toThrow(ForbiddenException);
       await expect(svc.managerRejectAfterSale(INTERN, ORDER_ID, '理由')).rejects.toThrow(ForbiddenException);
+      await expect(svc.managerEscalateAfterSale(INTERN, ORDER_ID)).rejects.toThrow(ForbiddenException);
     });
 
     it('已删除员工被拒', async () => {
@@ -157,7 +157,7 @@ describe('楼长售后处理（IKXW9K）', () => {
   });
 
   describe('managerEscalateAfterSale', () => {
-    it('转交：timeline 打标 + 审计留痕，状态不变', async () => {
+    it('正式楼长转交争议单：timeline 打标 + 审计留痕，状态不变', async () => {
       const db = makeDb();
       const svc = makeService(db);
       const res = await svc.managerEscalateAfterSale(MANAGER, ORDER_ID);

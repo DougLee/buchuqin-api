@@ -752,11 +752,11 @@ export class NightOrderService implements NightPaymentHandler {
     return entry?.operatorId ?? null;
   }
 
-  /** 楼长售后处理角色门槛（IKXW9K Q9C）：仅正式楼长可处理夜店售后。 */
+  /** 楼长售后处理角色门槛：仅在职正式楼长可操作夜宵售后（实习楼长不参与夜宵店经营）。 */
   private async managerRoleGuard(staffId: string): Promise<void> {
     const staff = await this.db.staff.findUnique({ where: { id: staffId }, select: { role: true, status: true } });
     if (!staff || staff.status === 'deleted') throw new ForbiddenException('员工身份已失效，请重新登录');
-    if (staff.role !== 'building-manager') throw new ForbiddenException('仅正式楼长可处理夜店售后');
+    if (staff.role !== 'building-manager') throw new ForbiddenException('仅正式楼长可操作夜宵售后');
   }
 
   /** 楼长售后列表（IKXW9K Q11）：pending=待处理（requested）；handled=已处理（含退款/驳回/用户撤回）。 */
@@ -846,7 +846,7 @@ export class NightOrderService implements NightPaymentHandler {
     return { id, afterSaleStatus: 'rejected' };
   }
 
-  /** 正式楼长转交争议单给平台处理：状态不变，
+  /** 转交平台处理（正式楼长用于争议单移交平台）：状态不变，
    *  timeline 打标供后台识别，审计留痕；事务+锁店防止并发覆写 timeline。 */
   async managerEscalateAfterSale(staffId: string, id: string) {
     await this.managerRoleGuard(staffId);

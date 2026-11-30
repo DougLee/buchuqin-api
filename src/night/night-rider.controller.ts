@@ -15,6 +15,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { StaffIdentityGuard } from '../auth/staff-identity.guard';
 import type { AuthRequest } from '../auth/jwt-auth.guard';
+import { isFormalManagerRole } from '../auth/staff-roles';
 import { ok, type ApiResponse } from '../common/api-response';
 import { NightRiderService } from './night-rider.service';
 import { NightInventoryService } from './night-inventory.service';
@@ -49,10 +50,8 @@ export class NightRiderController {
   ) {}
 
   private auth(req: AuthRequest): string {
-    if (
-      !['building-manager', 'intern-building-manager'].includes(req.user.role)
-    )
-      throw new ForbiddenException('仅楼长可访问夜宵店功能');
+    if (!isFormalManagerRole(req.user.role))
+      throw new ForbiddenException('仅正式楼长可访问夜宵店功能');
     return req.user.id;
   }
 

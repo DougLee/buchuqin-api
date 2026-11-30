@@ -1,10 +1,12 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
+import { isFormalManagerRole } from '../auth/staff-roles';
 import { campusOrganizationId } from '../common/organization';
 import { nightOpeningAllowed } from './night-opening.service';
 import { nightAccess, hasCampusNightHistory } from '../common/night-access';
@@ -49,7 +51,7 @@ export class NightRiderService {
     const enabled = (await nightAccess(this.db, campus.id)).enabled;
     const dayClosed =
       campus.manualClosed || inNightWindow(campus.closeStart, campus.closeEnd);
-    const store = staff.role === 'building-manager'
+    const store = isFormalManagerRole(staff.role)
       ? await this.db.nightStore.findFirst({
           where: { managerStaffId: staffId, campusId: staff.campusId },
         })
@@ -93,11 +95,8 @@ export class NightRiderService {
 
   private async myStore(staffId: string) {
     const staff = await this.db.staff.findUnique({ where: { id: staffId } });
-    if (
-      !staff ||
-      !['building-manager', 'intern-building-manager'].includes(staff.role)
-    )
-      throw new NotFoundException('楼长账号不存在');
+    if (!staff || !isFormalManagerRole(staff.role))
+      throw new ForbiddenException('仅正式楼长可管理夜宵店');
     const store = await this.db.nightStore.findFirst({
       where: { managerStaffId: staffId, campusId: staff.campusId },
       include: {
@@ -251,7 +250,7 @@ export class NightRiderService {
     return this.db.$transaction(async tx => {
       const store = await this.inventory.lockStore(tx, initial.id, staffId);
       const staff = await tx.staff.findUnique({ where: { id: staffId }, select: { role: true, campusId: true } });
-      if (!staff || !['building-manager', 'intern-building-manager'].includes(staff.role) || staff.campusId !== store.campusId) throw new NotFoundException('经营资格已变化，请刷新');
+      if (!staff || !isFormalManagerRole(staff.role) || staff.campusId !== store.campusId) throw new ForbiddenException('仅正式楼长可管理夜宵店');
       if (store.status === 'suspended') throw new BadRequestException('店铺已被平台停业，请联系运营');
       if (action === 'pause' && store.status !== 'open') throw new BadRequestException('当前不是营业中状态');
       if (action === 'resume' && store.status !== 'paused') throw new BadRequestException('当前不是暂停状态');

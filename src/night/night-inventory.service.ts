@@ -10,6 +10,7 @@ import {
 import { Prisma, type Product } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../database/prisma.service';
+import { isFormalManagerRole } from '../auth/staff-roles';
 import { OFFICIAL_CAMPUS_ID } from '../common/campus';
 import { parsePagination } from '../common/pagination';
 import { Optional } from '@nestjs/common';
@@ -708,9 +709,9 @@ export class NightInventoryService {
     if (
       !staff ||
       staff.status === 'deleted' ||
-      !['building-manager', 'intern-building-manager'].includes(staff.role)
+      !isFormalManagerRole(staff.role)
     )
-      throw new ForbiddenException('仅绑定在职楼长可管理库存');
+      throw new ForbiddenException('仅绑定在职正式楼长可管理库存');
     const store = await this.db.nightStore.findFirst({
       where: { managerStaffId: staffId, campusId: staff.campusId },
     });

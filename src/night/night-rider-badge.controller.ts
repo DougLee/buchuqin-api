@@ -3,6 +3,7 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { StaffIdentityGuard } from '../auth/staff-identity.guard';
 import type { AuthRequest } from '../auth/jwt-auth.guard';
+import { isFormalManagerRole } from '../auth/staff-roles';
 import { nightAccess } from '../common/night-access';
 import { ok, type ApiResponse } from '../common/api-response';
 import { PrismaService } from '../database/prisma.service';
@@ -56,7 +57,7 @@ export class NightRiderBadgeController {
   @Get('night/dashboard')
   async dashboard(@Req() r: AuthRequest): Promise<ApiResponse<unknown>> {
     const user = r.user;
-    if (user.role !== 'building-manager')
+    if (!isFormalManagerRole(user.role))
       return ok(NightRiderBadgeController.emptyDashboard());
     if (!(await nightAccess(this.db, user.campusId)).enabled)
       return ok(NightRiderBadgeController.emptyDashboard());
