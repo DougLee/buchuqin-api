@@ -28,6 +28,7 @@ export class NightStoreCreateDto {
 }
 
 export class NightStoreUpdateDto {
+  @IsOptional() @IsString() expectedManagerStaffId?: string | null;
   /** suspended 停业 / closed 打烊（恢复走楼长开店） */
   @IsOptional() @IsIn(['closed', 'suspended']) status?: string;
   /** 换楼长：传新 Staff id（解绑重绑）；传 null=解绑（招募中） */

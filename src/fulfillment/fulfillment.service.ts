@@ -1,3 +1,4 @@
+import { dayManagerForBuilding } from '../common/day-manager';
 import {
   BadRequestException,
   ConflictException,
@@ -181,7 +182,7 @@ export class FulfillmentService {
   /** 绩效从订单 timeline 真实计算，不再读 Staff 冗余字段。 */
   async performance(staffId: string) {
     const s = await this.profile(staffId);
-    const orders = await this.db.order.findMany({
+    const orders = s.dayDuty === false ? [] : await this.db.order.findMany({
       where: {
         campusId: s.campusId,
         status: { notIn: ['pending-payment', 'cancelled', 'refunded'] },
@@ -309,7 +310,7 @@ export class FulfillmentService {
     // IKKRMV：后台员工配送（staff_delivery）组织的校区不进骑手任务列表
     // ——订单出库后不进骑手任务池（不入池不通知），配送与送达由后台订单
     // 动作（staff-deliver/staff-complete）推进；rider_delivery 校区不变。
-    if (await campusStaffDelivery(this.db, staff.campusId)) return [];
+    if (staff.dayDuty === false || await campusStaffDelivery(this.db, staff.campusId)) return [];
     const manager = ['building-manager', 'intern-building-manager'].includes(
       staff.role,
     );
@@ -404,7 +405,7 @@ export class FulfillmentService {
    */
   async availableTasks(staffId: string, buildingId?: string) {
     const staff = await this.profile(staffId);
-    if (await campusStaffDelivery(this.db, staff.campusId)) return [];
+    if (staff.dayDuty === false || await campusStaffDelivery(this.db, staff.campusId)) return [];
     const orders = await this.db.order.findMany({
       where: {
         campusId: staff.campusId,
@@ -456,6 +457,7 @@ export class FulfillmentService {
       throw new BadRequestException(
         '该校区为后台员工配送模式，骑手端无配送任务',
       );
+    if (staff.dayDuty === false) throw new ForbiddenException('该员工未负责白天配送');
     const prefix = `task-${staff.role}-`;
     if (!id.startsWith(prefix)) throw new NotFoundException('履约任务不存在');
     const orderId = id.slice(prefix.length);
@@ -476,8 +478,14 @@ export class FulfillmentService {
           packageSnapshot.lastMileMode === 'customer-pickup';
         // IKAFP4：楼长动作校验楼栋归属——列表过滤只是展示口径，
         // 这里堵住直调接口对他楼订单 receive/delivered 的横向越权。
-        if (manager && !this.isOwnBuilding(staff, order.address as JsonMap))
-          throw new ForbiddenException('非本楼订单，无权操作');
+        if (manager) {
+          // Serialize the action with a campus operator changing this manager's assignment.
+          const [current] = await tx.$queryRaw<Array<{ role: string; buildingId: string | null; building: string; dayDuty: boolean }>>`
+            SELECT role, "buildingId", building, "dayDuty" FROM "Staff"
+            WHERE id = ${staffId} AND "campusId" = ${staff.campusId} AND status <> 'deleted' FOR SHARE`;
+          if (!current?.dayDuty || current.role !== staff.role || !this.isOwnBuilding(current, order.address as JsonMap))
+            throw new ForbiddenException('非本楼订单，无权操作');
+        }
         // IKRQFK（道哥 2026-10-30 拍板方案一）：转单即释放回抢单池——
         // 原实现转 exception「转单申请处理中」且 riderId 残留，无审批流、
         // 无重新派单入口，其他骑手永远看不到（实测范佳柱不可见），单卡死。
@@ -715,8 +723,8 @@ export class FulfillmentService {
           status: next.status,
           statusText: next.text,
           payableAmount: order.payableAmount,
-          notifyManager: action === 'arrive',
-          notifyManagerDepart: action === 'depart',
+          notifyManager: !customerPickup && action === 'arrive',
+          notifyManagerDepart: !customerPickup && action === 'depart',
           campusId: staff.campusId,
           address: order.address,
         };
@@ -736,20 +744,11 @@ export class FulfillmentService {
       if (pushDone.notifyManager) {
         const addr = pushDone.address as JsonMap;
         // 2026-09-09：企微通道接收人角色与订阅消息对齐（含实习楼长）。
-        const manager = await this.db.staff.findFirst({
-          where: {
-            campusId: pushDone.campusId,
-            role: { in: ['building-manager', 'intern-building-manager'] },
-            status: { not: 'deleted' },
-            OR: [
-              { buildingId: String(addr?.buildingId ?? '') },
-              { building: String(addr?.buildingName ?? '') },
-            ],
-          },
-        });
+        const where = dayManagerForBuilding(pushDone.campusId, addr?.buildingId, addr?.buildingName);
+        const manager = where ? await this.db.staff.findFirst({ where, orderBy: { role: 'asc' }, select: { id: true } }) : null;
         if (manager)
           void this.push?.wecomToStaff(
-            manager.staffNo,
+            manager.id,
             `订单 ${pushDone.orderNo} 已到楼下，请准备交接`,
           );
         // IKDQP9：到楼待交接 → 订阅消息通知该楼栋楼长（含全部匹配楼长；
@@ -780,6 +779,7 @@ export class FulfillmentService {
     const orderNo = parseScanOrderNo(rawOrderNo);
     if (!orderNo) throw new BadRequestException('缺少订单号（扫码内容为空）');
     const staff = await this.profile(staffId);
+    if (staff.dayDuty === false) throw new ForbiddenException('该员工未负责白天配送');
     // IKKRMV：后台员工配送校区订单不经骑手推进（与 updateTask 同门禁）。
     if (await campusStaffDelivery(this.db, staff.campusId))
       throw new BadRequestException(
@@ -879,11 +879,12 @@ export class FulfillmentService {
   async managers(staffId: string) {
     const me = await this.db.staff.findUnique({ where: { id: staffId } });
     if (!me) throw new NotFoundException('员工不存在');
+    if (!me.dayDuty) return [];
     return this.db.staff.findMany({
       // 角色键为 building-manager（Staff.role 字典），冒烟曾误写 manager 致空列表
       where: {
         campusId: me.campusId,
-        role: 'building-manager',
+        role: 'building-manager', dayDuty: true, status: { not: 'deleted' },
         id: { not: staffId },
       },
       orderBy: [{ building: 'asc' }, { name: 'asc' }],
@@ -893,6 +894,8 @@ export class FulfillmentService {
   async createLeave(staffId: string, dto: LeaveRequestDto) {
     if (new Date(dto.startAt).getTime() <= Date.now() + 7200000)
       throw new BadRequestException('请假需至少提前 2 小时提交');
+    const me = await this.db.staff.findUnique({ where: { id: staffId } });
+    if (!me?.dayDuty) throw new ForbiddenException('该员工未负责白天配送');
     // IKA57Y：自己调配必须指定代班楼长（同校园、在职楼长，且不能是自己）
     let substitute: { id: string; name: string } | null = null;
     if ((dto.dispatchMode ?? 'platform') === 'self') {
@@ -901,8 +904,7 @@ export class FulfillmentService {
       const candidate = await this.db.staff.findUnique({
         where: { id: dto.substituteStaffId },
       });
-      const me = await this.db.staff.findUnique({ where: { id: staffId } });
-      if (!candidate || candidate.role !== 'building-manager')
+      if (!candidate || candidate.role !== 'building-manager' || !candidate.dayDuty || candidate.status === 'deleted')
         throw new BadRequestException('代班对象不存在或不是楼长');
       if (candidate.campusId !== me?.campusId)
         throw new BadRequestException('代班楼长必须为同校园员工');
@@ -943,7 +945,7 @@ export class FulfillmentService {
   }
   async respondDispatch(staffId: string, id: string, accepted: boolean) {
     const x = await this.db.dispatchInvitation.findFirst({
-      where: { id, staffId },
+      where: { id, staffId, ...(accepted ? { staff: { dayDuty: true } } : {}) },
     });
     if (!x) throw new NotFoundException('调配邀请不存在');
     if (x.status !== 'invited') throw new BadRequestException('调配邀请已处理');
@@ -969,10 +971,14 @@ export class FulfillmentService {
       where: { id: s.campusId },
       select: { buildingManagerBaseSalary: true },
     });
-    const base =
-      s.role === 'building-manager'
-        ? (campus?.buildingManagerBaseSalary ?? 0)
-        : 0;
+    const bill = await this.db.bmBill.findUnique({
+      where: { staffId_period: { staffId, period } },
+      select: { baseSalary: true, status: true },
+    });
+    const currentMonth = new Date().toISOString().slice(0, 7);
+    const base = bill && (bill.status !== 'pending-review' || period !== currentMonth)
+      ? bill.baseSalary
+      : s.dayDuty && s.role === 'building-manager' ? (campus?.buildingManagerBaseSalary ?? 0) : 0;
     return {
       month: period,
       baseSalary: base,
@@ -1215,7 +1221,7 @@ export class FulfillmentService {
   /** IKKTTP 楼长作战地图：整栋三色格（按楼长绑定楼栋） */
   async battleMap(staffId: string) {
     const staff = await this.db.staff.findUnique({ where: { id: staffId } });
-    if (!staff?.buildingId)
+    if (!staff?.dayDuty || !staff.buildingId)
       throw new NotFoundException('未绑定楼栋（作战地图仅楼长可用）');
     if (!this.admin) throw new Error('AdminService 未注入');
     return this.admin.battleMapBuilding(staff.campusId, staff.buildingId);
@@ -1223,7 +1229,7 @@ export class FulfillmentService {
   /** IKKTTP 楼长作战地图：寝室详情（校验归属楼长绑定楼栋） */
   async battleMapRoom(staffId: string, roomId: string) {
     const staff = await this.db.staff.findUnique({ where: { id: staffId } });
-    if (!staff?.buildingId)
+    if (!staff?.dayDuty || !staff.buildingId)
       throw new NotFoundException('未绑定楼栋（作战地图仅楼长可用）');
     const room = await this.db.room.findUnique({ where: { id: roomId } });
     if (!room || room.buildingId !== staff.buildingId)

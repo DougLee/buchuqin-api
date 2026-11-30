@@ -1,3 +1,4 @@
+import { lockManagerAssignments } from '../night/night-store-assignment';
 import { nightOpeningAllowed } from '../night/night-opening.service';
 import { nightAccess, assertNightEnabled } from '../common/night-access';
 import {
@@ -1448,12 +1449,13 @@ export class BusinessService {
     '本楼栋正在招募楼长，暂时需要您到寝室楼下取货，感谢理解～';
   private async hasManagerFor(address: {
     buildingId?: string | null;
-  }): Promise<boolean> {
+  }, db: Pick<Prisma.TransactionClient, 'staff'> = this.db): Promise<boolean> {
     if (!address.buildingId) return false;
     return Boolean(
-      await this.db.staff.findFirst({
+      await db.staff.findFirst({
         where: {
           buildingId: address.buildingId,
+          dayDuty: true,
           role: { in: ['building-manager', 'intern-building-manager'] },
           status: { not: 'deleted' },
         },
@@ -2159,34 +2161,35 @@ export class BusinessService {
     const address = raw.address as {
       buildingId?: string | null;
     };
-    // 出库时固化末端路线，后续楼长增删不自动改变在途订单。
-    const lastMileMode = (await this.hasManagerFor(address))
-      ? 'building-manager'
-      : 'customer-pickup';
-    const packageSnapshot = {
-      ...((raw.package as Record<string, unknown> | null) ?? {}),
-      lastMileMode,
-    };
-    // 无楼长路线不经过交接/楼长配送，用户时间线只保留真实发生的节点。
-    const timeline =
-      lastMileMode === 'customer-pickup' && Array.isArray(raw.timeline)
-        ? raw.timeline
-            .filter(
-              (step) =>
-                !['waiting-handover', 'ready-to-deliver'].includes(
-                  String((step as Record<string, unknown>).key ?? ''),
-                ),
-            )
-            .map((step) => {
-              const copy = { ...(step as Record<string, unknown>) };
-              if (copy.key === 'last-mile') {
-                copy.title = '楼下取货';
-                copy.description = '配送员送达楼下后，等待您确认收货';
-              }
-              return copy;
-            })
-        : raw.timeline;
     const updated = await this.db.$transaction(async (tx) => {
+      await lockManagerAssignments(tx, 'read');
+      // 出库时固化末端路线，后续楼长增删不自动改变在途订单。
+      const lastMileMode = (await this.hasManagerFor(address, tx))
+        ? 'building-manager'
+        : 'customer-pickup';
+      const packageSnapshot = {
+        ...((raw.package as Record<string, unknown> | null) ?? {}),
+        lastMileMode,
+      };
+      // 无楼长路线不经过交接/楼长配送，用户时间线只保留真实发生的节点。
+      const timeline =
+        lastMileMode === 'customer-pickup' && Array.isArray(raw.timeline)
+          ? raw.timeline
+              .filter(
+                (step) =>
+                  !['waiting-handover', 'ready-to-deliver'].includes(
+                    String((step as Record<string, unknown>).key ?? ''),
+                  ),
+              )
+              .map((step) => {
+                const copy = { ...(step as Record<string, unknown>) };
+                if (copy.key === 'last-mile') {
+                  copy.title = '楼下取货';
+                  copy.description = '配送员送达楼下后，等待您确认收货';
+                }
+                return copy;
+              })
+          : raw.timeline;
       // 条件更新：与后台改状态/另一管理员同时出库并发时仅一笔生效。
       const won = await tx.order.updateMany({
         where: { id, status: raw.status },

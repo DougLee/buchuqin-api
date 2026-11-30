@@ -4,6 +4,7 @@ import { assertNightEnabled } from '../common/night-access';
 import { nightUnitCost, nightOrderProfit } from './night-order-cost';
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -88,6 +89,7 @@ const STATUS_TEXT: Record<string, string> = {
 
 /** 待支付超时缺省（分钟）：校区 nightPayTimeout 未配置时的兜底。 */
 const DEFAULT_PAY_TIMEOUT_MIN = 15;
+const DEPOSIT_PAYMENT_WINDOW_MS = DEFAULT_PAY_TIMEOUT_MIN * 60_000;
 /** 送达后自动完成（小时）：用户未确认时的兜底（夜间场次次日已过，24h 足够）。 */
 const AUTO_COMPLETE_HOURS = 24;
 
@@ -701,11 +703,11 @@ export class NightOrderService implements NightPaymentHandler {
     });
   }
 
-  async rejectAfterSale(operatorId: string, id: string, reason: string) {
+  async rejectAfterSale(operatorId: string, id: string, reason: string, expectedManagerId?: string) {
     if (!reason.trim()) throw new BadRequestException('请填写售后审核说明');
     const raw = await this.db.nightOrder.findUniqueOrThrow({ where: { id } });
     await this.db.$transaction(async tx => {
-      const store = await this.inventory.lockStore(tx, raw.storeId);
+      const store = await this.inventory.lockStore(tx, raw.storeId, expectedManagerId);
       const order = await tx.nightOrder.findUniqueOrThrow({ where: { id } });
       if (order.afterSaleStatus !== 'requested') throw new BadRequestException('售后状态已变化，请刷新');
       await tx.nightOrder.update({ where: { id }, data: { afterSaleStatus: 'rejected', timeline: json([...asTimeline(order.timeline), { key: 'after-sale-review', title: '售后审核未通过', description: reason.trim(), operatorId, time: new Date().toISOString() }]) } });
@@ -750,11 +752,11 @@ export class NightOrderService implements NightPaymentHandler {
     return entry?.operatorId ?? null;
   }
 
-  /** 楼长售后处理角色门槛（IKXW9K Q9C）：正式楼长可同意/拒绝，实习仅可转交。 */
+  /** 楼长售后处理角色门槛（IKXW9K Q9C）：仅正式楼长可处理夜店售后。 */
   private async managerRoleGuard(staffId: string): Promise<void> {
     const staff = await this.db.staff.findUnique({ where: { id: staffId }, select: { role: true, status: true } });
     if (!staff || staff.status === 'deleted') throw new ForbiddenException('员工身份已失效，请重新登录');
-    if (staff.role !== 'building-manager') throw new ForbiddenException('实习楼长仅可转交平台处理');
+    if (staff.role !== 'building-manager') throw new ForbiddenException('仅正式楼长可处理夜店售后');
   }
 
   /** 楼长售后列表（IKXW9K Q11）：pending=待处理（requested）；handled=已处理（含退款/驳回/用户撤回）。 */
@@ -826,7 +828,7 @@ export class NightOrderService implements NightPaymentHandler {
       ...(payload?.requestedAmount != null ? { productAmount: payload.requestedAmount } : {}),
       restock: false,
       reason: '楼长同意售后退款',
-    });
+    }, staffId);
     if (refund.status === 'failed') {
       throw new BadRequestException(refund.errorMessage || '退款发起失败，请稍后重试或联系平台处理');
     }
@@ -840,16 +842,17 @@ export class NightOrderService implements NightPaymentHandler {
     const store = await this.inventory.myStore(staffId);
     const order = await this.db.nightOrder.findUnique({ where: { id }, select: { storeId: true } });
     if (!order || order.storeId !== store.id) throw new NotFoundException('订单不存在或非本店订单');
-    await this.rejectAfterSale(staffId, id, reason);
+    await this.rejectAfterSale(staffId, id, reason, staffId);
     return { id, afterSaleStatus: 'rejected' };
   }
 
-  /** 转交平台处理（实习楼长唯一动作；正式楼长亦可用于争议单）：状态不变，
+  /** 正式楼长转交争议单给平台处理：状态不变，
    *  timeline 打标供后台识别，审计留痕；事务+锁店防止并发覆写 timeline。 */
   async managerEscalateAfterSale(staffId: string, id: string) {
+    await this.managerRoleGuard(staffId);
     const store = await this.inventory.myStore(staffId);
     return this.db.$transaction(async tx => {
-      await this.inventory.lockStore(tx, store.id);
+      await this.inventory.lockStore(tx, store.id, staffId);
       const order = await tx.nightOrder.findUnique({ where: { id }, select: { storeId: true, afterSaleStatus: true, timeline: true } });
       if (!order || order.storeId !== store.id) throw new NotFoundException('订单不存在或非本店订单');
       if (order.afterSaleStatus !== 'requested') throw new BadRequestException('售后状态已变化，请刷新');
@@ -1216,9 +1219,11 @@ export class NightOrderService implements NightPaymentHandler {
         where: { outTradeNo },
       });
       if (!intent) throw new NotFoundException('押金支付单不存在');
+      if (intent.status === 'gateway-closed')
+        throw new ConflictException('押金支付通知与原商户已确认的终态冲突，请核对原单');
       // 幂等：条件抢占 paid 位，败者直接返回
       const won = await tx.nightDepositOrder.updateMany({
-        where: { id: intent.id, status: { not: 'paid' } },
+        where: { id: intent.id, status: { in: ['pending', 'closed'] } },
         data: { status: 'paid', paidAt: new Date(), wxTransactionId: transactionId },
       });
       if (!won.count) return;
@@ -1714,54 +1719,64 @@ export class NightOrderService implements NightPaymentHandler {
     openid: string,
     payerAppId?: string,
     requestedTier?: number,
+    callerStaffId?: string,
   ) {
-    const intent = await this.db.$transaction(async tx => {
-    const store = await this.inventory.lockStore(tx, storeId);
-    if (store.campusId !== campusId) throw new BadRequestException('店铺归属已变化，请刷新');
-    await this.inventory.assertCampusEnabled(campusId, tx);
-    if (await tx.nightDepositRefund.count({ where: { storeId, status: { in: ['requested', 'submitting', 'processing', 'unknown'] } } })) throw new BadRequestException('押金退还处理中，请先完成核对再缴纳');
-    // 押金档位基数校区可配（IKWLHZ，默认 500 元 = 50000 分）
-    const campus = await tx.campus.findUniqueOrThrow({
-      where: { id: campusId },
-      select: { nightDeposit: true },
-    });
-    const base = campus.nightDeposit > 0 ? campus.nightDeposit : 50000;
-    const minimumTier = Math.max(
-      base,
-      (Math.floor(store.deposit / base) + 1) * base,
-    );
-    const targetTier = requestedTier ?? minimumTier;
-    if (
-      !Number.isSafeInteger(targetTier) ||
-      targetTier % base !== 0 ||
-      targetTier < minimumTier ||
-      targetTier > base * 100
-    )
-      throw new BadRequestException('请选择有效的押金档位');
-    const amount = targetTier - store.deposit;
-    if (amount <= 0) throw new BadRequestException('押金已足额，无需缴纳');
-    // 复用未支付旧单（幂等；避免堆积死单）
-    let intent = await tx.nightDepositOrder.findFirst({
-      where: { storeId, status: 'pending', amount },
-      orderBy: { createdAt: 'desc' },
-    });
-    if (!intent) {
-      // 关闭过期旧单（不同金额的 pending 单）
-      await tx.nightDepositOrder.updateMany({
-        where: { storeId, status: 'pending' },
-        data: { status: 'closed' },
+    const reserveIntent = () => this.db.$transaction(async tx => {
+      const store = await this.inventory.lockStore(tx, storeId, callerStaffId);
+      if (store.campusId !== campusId) throw new BadRequestException('店铺归属已变化，请刷新');
+      await this.inventory.assertCampusEnabled(campusId, tx);
+      if (await tx.nightDepositRefund.count({ where: { storeId, status: { in: ['requested', 'submitting', 'processing', 'unknown'] } } })) throw new BadRequestException('押金退还处理中，请先完成核对再缴纳');
+      // 押金档位基数校区可配（IKWLHZ，默认 500 元 = 50000 分）
+      const campus = await tx.campus.findUniqueOrThrow({
+        where: { id: campusId },
+        select: { nightDeposit: true },
       });
-      intent = await tx.nightDepositOrder.create({
-        data: {
-          storeId,
-          outTradeNo: nightDepositTradeNo(),
-          amount,
-          targetTier,
-        },
+      const base = campus.nightDeposit > 0 ? campus.nightDeposit : 50000;
+      const minimumTier = Math.max(
+        base,
+        (Math.floor(store.deposit / base) + 1) * base,
+      );
+      const targetTier = requestedTier ?? minimumTier;
+      if (
+        !Number.isSafeInteger(targetTier) ||
+        targetTier % base !== 0 ||
+        targetTier < minimumTier ||
+        targetTier > base * 100
+      )
+        throw new BadRequestException('请选择有效的押金档位');
+      const amount = targetTier - store.deposit;
+      if (amount <= 0) throw new BadRequestException('押金已足额，无需缴纳');
+      // 复用未支付旧单（幂等；避免堆积死单）
+      let intent = await tx.nightDepositOrder.findFirst({
+        where: { storeId, status: 'pending', amount },
+        orderBy: { createdAt: 'desc' },
       });
-    }
-    return intent;
+      if (!intent) {
+        // 关闭过期旧单（不同金额的 pending 单）
+        await tx.nightDepositOrder.updateMany({
+          where: { storeId, status: 'pending' },
+          data: { status: 'closed' },
+        });
+        const route = await this.payments.nightDepositRoute(campusId, payerAppId);
+        intent = await tx.nightDepositOrder.create({
+          data: {
+            storeId,
+            outTradeNo: nightDepositTradeNo(),
+            amount,
+            targetTier,
+            ...route,
+          },
+        });
+      }
+      return intent;
     }, { timeout: 20000 });
+    let intent = await reserveIntent();
+    if (intent.createdAt.getTime() + DEPOSIT_PAYMENT_WINDOW_MS - Date.now() < PaymentsService.PREPAY_MIN_REMAINING_MS) {
+      const prior = await this.depositPayStatus(storeId, campusId, intent.outTradeNo, true);
+      if (prior.status !== 'gateway-closed') throw new BadRequestException('原押金支付单仍在核对，请刷新押金记录后重试');
+      intent = await reserveIntent();
+    }
+    const timeExpire = new Date(intent.createdAt.getTime() + DEPOSIT_PAYMENT_WINDOW_MS);
     const payParams = await this.payments.nightPrepay({
       campusId,
       outTradeNo: intent.outTradeNo,
@@ -1769,6 +1784,7 @@ export class NightOrderService implements NightPaymentHandler {
       openid,
       description: '夜宵店经营押金缴纳',
       payerAppId,
+      timeExpire,
       expectedMerchantId: intent.payMerchantId ?? undefined,
       expectedAppId: intent.payAppId ?? undefined,
     });
@@ -1783,28 +1799,53 @@ export class NightOrderService implements NightPaymentHandler {
     };
   }
 
+  async reconcileStoreDeposits(storeId: string, campusId: string) {
+    const intents = await this.db.nightDepositOrder.findMany({
+      where: { storeId, store: { campusId }, status: { in: ['pending', 'closed'] } },
+      select: { outTradeNo: true },
+    });
+    for (const intent of intents) await this.depositPayStatus(storeId, campusId, intent.outTradeNo, true);
+  }
+
   /** 押金支付结果轮询兜底（回调故障时查单落账）。 */
   async depositPayStatus(
     storeId: string,
     campusId: string,
     outTradeNo?: string,
+    retireExpired = false,
   ) {
     const intent = await this.db.nightDepositOrder.findFirst({
-      where: { storeId, ...(outTradeNo ? { outTradeNo } : {}) },
+      where: { storeId, store: { campusId }, ...(outTradeNo ? { outTradeNo } : {}) },
       orderBy: { createdAt: 'desc' },
     });
     if (!intent) throw new NotFoundException('押金支付单不存在');
-    if (intent.status === 'pending') {
+    if (intent.status === 'pending' || intent.status === 'closed') {
       try {
-        const trade = await this.payments.nightTradeState(
+        const query = () => this.payments.nightTradeState(
           intent.outTradeNo,
           campusId,
+          intent.payMerchantId,
         );
+        let trade = await query();
+        const expired = intent.createdAt.getTime() + DEPOSIT_PAYMENT_WINDOW_MS <= Date.now();
+        if (retireExpired && expired && intent.payMerchantId && trade.tradeState === 'NOTPAY') {
+          // Older clients created gateway orders without an expiry. Only a verified
+          // terminal result after asking the original merchant to close permits transfer.
+          await this.payments.closeWechatOrder({ orderNo: intent.outTradeNo, campusId }, intent.payMerchantId);
+          trade = await query();
+        }
         if (trade.tradeState === 'SUCCESS')
           await this.applyNightDepositPaid(
             intent.outTradeNo,
             trade.transactionId,
           );
+        else if (['CLOSED', 'REVOKED', 'PAYERROR'].includes(trade.tradeState ?? '') ||
+          (retireExpired && expired && intent.payMerchantId && trade.tradeState === 'NOTFOUND')) {
+          await this.db.nightDepositOrder.updateMany({
+            where: { id: intent.id, status: { in: ['pending', 'closed'] } },
+            data: { status: 'gateway-closed' },
+          });
+        }
       } catch {
         // 查单失败不阻塞状态返回
       }
@@ -1815,7 +1856,7 @@ export class NightOrderService implements NightPaymentHandler {
     return {
       outTradeNo: fresh.outTradeNo,
       amount: fresh.amount,
-      status: fresh.status,
+      status: fresh.status === 'gateway-closed' && !retireExpired ? 'closed' : fresh.status,
       paidAt: fresh.paidAt?.toISOString() ?? null,
     };
   }

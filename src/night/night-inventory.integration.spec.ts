@@ -12,6 +12,8 @@ import { PaymentsService } from '../payments/payments.service';
 import { NightAdminService } from './night-admin.service';
 import { AdminService } from '../admin/admin.service';
 import { BusinessService } from '../business/business.service';
+import { FulfillmentService } from '../fulfillment/fulfillment.service';
+import { CommissionService } from '../commission/commission.service';
 import { randomUUID } from 'node:crypto';
 import { HttpException } from '@nestjs/common';
 import { WechatRefundOutcomeUnknownError } from '../payments/payments.service';
@@ -551,7 +553,7 @@ integration('已确认的夜宵备货库存流程（独立 PostgreSQL schema）'
     const f = await fixture(500);
     const requestId = randomUUID();
     await expect(f.request(2, requestId)).rejects.toThrow('押金额度不足');
-    const payments = { registerNightPaymentHandler() {}, nightPrepay: jest.fn(async () => ({ appId: 'isolated-test-app', merchantId: 'isolated-test-merchant' })) } as unknown as PaymentsService;
+    const payments = { registerNightPaymentHandler() {}, nightDepositRoute: async () => ({ payAppId: 'isolated-test-app', payMerchantId: 'isolated-test-merchant' }), nightPrepay: jest.fn(async () => ({ appId: 'isolated-test-app', merchantId: 'isolated-test-merchant' })) } as unknown as PaymentsService;
     const orders = new NightOrderService(db, payments, undefined, service);
     const intent = await orders.initiateDepositPay(f.store.id, f.campus.id, 'isolated-openid', 'isolated-test-app', 50000);
     expect(intent.amount).toBe(49500);
@@ -1054,6 +1056,103 @@ integration('已确认的夜宵备货库存流程（独立 PostgreSQL schema）'
     const resources = async () => ({ product: await db.nightProduct.findUniqueOrThrow({ where: { id: p.id } }), coupon: await db.userCoupon.findUniqueOrThrow({ where: { id: held.id } }), quota: await service.summary(f.store.id), commission: await db.nightCommissionTxn.aggregate({ where: { orderId: order.id }, _sum: { amount: true } }) });
     return { ...f, user, address, product: p, coupon, held, order, orders, apply, query, resources };
   }
+
+  it('IKYYIS 同楼日夜分人，白天下单、自提、任务、佣金和底薪按实际职责归属', async () => {
+    const f = await refundFixture();
+    await db.staff.update({ where: { id: f.staff.id }, data: { dayDuty: false } });
+    await db.nightStore.update({ where: { id: f.store.id }, data: { status: 'closed' } });
+    await db.campus.update({ where: { id: f.campus.id }, data: {
+      manualClosed: false, closeStart: '00:00', closeEnd: '00:00',
+      deliveryThreshold: 0, deliveryFeeInstant: 100, buildingManagerBaseSalary: 30000,
+    } });
+    const business = new BusinessService(db);
+    const fulfillment = new FulfillmentService(db);
+    const admin = new AdminService(db, business);
+    const commissions = new CommissionService(db);
+    const request = { addressId: f.address.id, deliveryMode: 'instant' as const };
+    const orderDayGoods = async () => {
+      await db.cartItem.create({ data: { userId: f.user.id, productId: f.warehouse.id, quantity: 1 } });
+      const quote = await business.checkout(f.user.id, f.campus.id, request);
+      const order = await business.createOrder(f.user.id, f.campus.id, request);
+      await business.pay(f.user.id, order.id);
+      await business.outbound(order.id, '测试出库');
+      return { quote, order: await db.order.findUniqueOrThrow({ where: { id: order.id } }) };
+    };
+    const pickup = await orderDayGoods();
+    expect(pickup.quote.managerTip).toBeTruthy();
+    expect(pickup.order.package).toMatchObject({ lastMileMode: 'customer-pickup' });
+
+    const day = await db.staff.create({ data: {
+      campusId: f.campus.id, role: 'building-manager', roleText: '白天楼长', staffNo: randomUUID(),
+      name: '白天负责人', building: f.building.name, buildingId: f.building.id, onTimeRate: 100, income: 0,
+    } });
+    const managed = await orderDayGoods();
+    expect(managed.quote.managerTip).toBeUndefined();
+    expect(managed.order.package).toMatchObject({ lastMileMode: 'building-manager' });
+    expect((await fulfillment.tasks(day.id)).map(task => task.orderId)).toEqual([managed.order.id]);
+    expect(await fulfillment.tasks(f.staff.id)).toEqual([]);
+    await expect(fulfillment.updateTask(f.staff.id, `task-building-manager-${managed.order.id}`, 'receive'))
+      .rejects.toThrow('未负责白天配送');
+    await db.$transaction(async tx => {
+      expect(await commissions.recordForDelivered(tx, pickup.order)).toBe(0);
+      expect(await commissions.recordForDelivered(tx, managed.order)).toBe(1);
+    });
+    expect(await db.commission.findMany({ where: { orderId: managed.order.id }, select: { staffId: true, amount: true } }))
+      .toEqual([{ staffId: day.id, amount: 100 }]);
+    expect((await db.nightCommissionTxn.findMany({ where: { orderId: f.order.id } })).map(row => row.managerStaffId))
+      .toEqual([f.staff.id, f.staff.id]);
+    expect(await admin.settlements(f.campus.id)).toEqual([
+      expect.objectContaining({ staffId: day.id, baseSalary: 30000, commissionTotal: 100 }),
+    ]);
+    expect((await fulfillment.commissions(f.staff.id)).baseSalary).toBe(0);
+    await db.bmBill.create({ data: { campusId: f.campus.id, staffId: f.staff.id, period: '2025-01',
+      baseSalary: 20000, commissionTotal: 0, adjustment: 0, payable: 20000, status: 'paid' } });
+    expect((await fulfillment.commissions(f.staff.id, '2025-01')).baseSalary).toBe(20000);
+    expect(await admin.settlements(f.campus.id, '2025-01')).toEqual([
+      expect.objectContaining({ staffId: f.staff.id, baseSalary: 20000, status: 'paid' }),
+    ]);
+  });
+
+  it('IKYYIS 同楼服务号和订阅提醒按订单业务与门店找人，旧收件人不能接收夜单', async () => {
+    const f = await refundFixture();
+    await db.staff.update({ where: { id: f.staff.id }, data: { dayDuty: false, openid: randomUUID() } });
+    const day = await db.staff.create({ data: {
+      campusId: f.campus.id, role: 'building-manager', roleText: '白天楼长', staffNo: randomUUID(),
+      name: '白天负责人', building: f.building.name, buildingId: f.building.id, onTimeRate: 100, income: 0,
+    } });
+    const order = await db.order.create({ data: {
+      campusId: f.campus.id, userId: f.user.id, orderNo: randomUUID(), status: 'first-mile', statusText: '配送中',
+      address: { buildingId: f.building.id, buildingName: f.building.name, room: '101' }, deliveryMode: 'instant',
+      items: [], productAmount: 500, totalQuantity: 1, deliveryThreshold: 0, deliveryFee: 0,
+      discount: 0, payableAmount: 500, estimatedArrival: '', timeline: [],
+    } });
+    const push = new NotificationsService(db);
+    const channels = push as unknown as Record<'deliveryWechatConfig' | 'gzhConfig' | 'resolveStaffGzhOpenid' |
+      'sendGzhTemplate' | 'sendStaffSubscribe', jest.Mock>;
+    jest.spyOn(channels, 'deliveryWechatConfig').mockResolvedValue({ appId: 'test-app', brandName: '验收' });
+    const config = jest.spyOn(channels, 'gzhConfig').mockResolvedValue({ appId: 'test-gzh' });
+    jest.spyOn(channels, 'resolveStaffGzhOpenid').mockImplementation(async id => id);
+    const gzh = jest.spyOn(channels, 'sendGzhTemplate').mockResolvedValue(undefined);
+    const sub = jest.spyOn(channels, 'sendStaffSubscribe').mockResolvedValue(undefined);
+    await push.notifyManagerOnArrive(order.id);
+    expect(gzh.mock.calls.map(args => args[0])).toEqual([day.id]);
+    expect(sub).not.toHaveBeenCalled();
+    await db.staff.update({ where: { id: day.id }, data: { openid: randomUUID() } });
+    config.mockResolvedValueOnce(null);
+    await push.notifyManagersOnDepart(order.id);
+    expect(sub.mock.calls.map(args => args[0])).toEqual([day.id]);
+    gzh.mockClear();
+    sub.mockClear();
+    const payload = { orderId: f.order.id, orderNo: f.order.orderNo, campusId: f.campus.id,
+      buildingName: f.building.name, amountFen: 500, staffId: f.staff.id };
+    await push.notifyNightManagerNewOrder({ ...payload, staffId: day.id });
+    expect(gzh).not.toHaveBeenCalled();
+    expect(sub).not.toHaveBeenCalled();
+    await push.notifyNightManagerNewOrder(payload);
+    await push.notifyNightManagerAfterSale(f.order.id);
+    expect(gzh.mock.calls.map(args => args[0])).toEqual([f.staff.id, f.staff.id]);
+    expect(sub.mock.calls.map(args => args[0])).toEqual([f.staff.id]);
+  });
 
   it('IKVQC3 用户我的订单跨日汇总本人日夜单，场次关闭仍可读，不能混入他人订单', async () => {
     const a = await refundFixture(), b = await refundFixture();

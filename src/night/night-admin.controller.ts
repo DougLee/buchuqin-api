@@ -102,6 +102,14 @@ export class NightAdminController {
 
   /* ---------- 店铺管理 ---------- */
 
+  private assertAssignmentCampus(req: AuthRequest, campusId: string) {
+    // The guard computes platform for this exact operation. Campus grants apply
+    // only in the account's currently selected campus.
+    const ctx = this.ctx(req);
+    if (!ctx.super && !ctx.platform && campusId !== ctx.campusId)
+      throw new ForbiddenException('无该校区夜店负责人管理权限');
+  }
+
   @Post('stores')
   @ApiOperation({ summary: '建店（校区+楼栋+佣金比例+绑定楼长）' })
   async createStore(
@@ -110,6 +118,7 @@ export class NightAdminController {
   ) {
     if (!body.campusId) body.campusId = await this.campusScope(req);
     else await this.campusScope(req, body.campusId);
+    if (body.managerStaffId) this.assertAssignmentCampus(req, body.campusId);
     return ok(
       await this.service.createStore(req.user.id, body),
       '夜宵店已创建',
@@ -123,7 +132,8 @@ export class NightAdminController {
     @Param('id') id: string,
     @Body() body: NightStoreUpdateDto,
   ) {
-    await this.guardStoreCampus(req, id);
+    const campusId = await this.guardStoreCampus(req, id);
+    if (body.managerStaffId !== undefined) this.assertAssignmentCampus(req, campusId);
     return ok(await this.service.updateStore(req.user.id, id, body), '已更新');
   }
 
@@ -667,7 +677,7 @@ export class NightAdminController {
 
   private async guardStoreCampus(req: AuthRequest, storeId: string) {
     const campusId = await this.service.storeCampus(storeId);
-    await this.campusScope(req, campusId);
+    return this.campusScope(req, campusId);
   }
 
   private async guardCatalogCampus(req: AuthRequest, productId: string) {

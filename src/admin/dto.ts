@@ -578,6 +578,8 @@ const STAFF_ROLES = [
   'parttime-rider',
 ] as const;
 export class CreateStaffDto {
+  @IsOptional() @IsBoolean() dayDuty?: boolean;
+  @IsOptional() @IsString() @MinLength(1) nightStoreId?: string | null;
   @IsString() @MaxLength(20) name!: string;
   @IsIn(STAFF_ROLES) role!: string;
   @IsString() @MaxLength(20) staffNo!: string;
@@ -592,6 +594,12 @@ export class CreateStaffDto {
   @IsOptional() @IsString() campusId?: string;
 }
 export class UpdateStaffDto {
+  @IsOptional() @IsBoolean() confirmDuties?: boolean;
+  @IsOptional() @IsBoolean() expectedDayDuty?: boolean;
+  @IsOptional() @IsString() @MinLength(1) expectedDayBuildingId?: string | null;
+  @IsOptional() @IsString() @MinLength(1) expectedNightStoreId?: string | null;
+  @IsOptional() @IsBoolean() dayDuty?: boolean;
+  @IsOptional() @IsString() @MinLength(1) nightStoreId?: string | null;
   @IsOptional() @IsString() @MaxLength(20) name?: string;
   @IsOptional()
   @IsIn(STAFF_ROLES)

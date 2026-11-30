@@ -60,7 +60,7 @@ describe('140夜宵微信通知（离线网关，不发送真实消息）', () =
     // 服务号模板消息（垫片 openid）与小程序订阅消息各发一条
     const gzhSend = sent.find(s => s.touser === 'gzh-manager-openid');
     const subSend = sent.find(s => s.touser === 'test-manager-openid');
-    expect(gzhSend).toMatchObject({ template_id: 'gzh-template' });
+    expect(gzhSend).toMatchObject({ template_id: 'gzh-template', miniprogram: { appid: 'delivery-app', pagepath: 'pages/night/order-detail?id=night-order' } });
     expect(JSON.stringify(gzhSend)).toContain('YX-test');
     expect(subSend).toMatchObject({ template_id: 'manager-template', page: 'pages/night/order-detail?id=night-order' });
   });

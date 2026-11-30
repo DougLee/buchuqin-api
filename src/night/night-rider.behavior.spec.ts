@@ -59,7 +59,10 @@ describe('配送端夜宵经营边界（内存测试，不连接数据库）', (
 
   it('押金档位由服务端校验，选择1500元档只收当前余额到目标档的差额', async () => {
     const db = {
-      campus: { findUnique: jest.fn().mockResolvedValue({ nightEnabled: true, organizationId: 'org' }) },
+      campus: {
+        findUnique: jest.fn().mockResolvedValue({ nightEnabled: true, organizationId: 'org' }),
+        findUniqueOrThrow: jest.fn().mockResolvedValue({ nightDeposit: 50000 }),
+      },
       organization: { findUnique: jest.fn().mockResolvedValue({ nightEnabled: true, status: 'active' }) },
       nightStore: { findUnique: jest.fn().mockResolvedValue(store) },
       $queryRaw: jest.fn(),
@@ -70,13 +73,14 @@ describe('配送端夜宵经营边界（内存测试，不连接数据库）', (
         updateMany: jest.fn(),
         create: jest
           .fn()
-          .mockImplementation(({ data }) => ({ ...data, id: 'intent' })),
+          .mockImplementation(({ data }) => ({ ...data, id: 'intent', createdAt: new Date() })),
       },
     };
     db.$transaction.mockImplementation(work => work(db));
     const payments = {
       registerNightPaymentHandler: jest.fn(),
       nightPrepay: jest.fn().mockResolvedValue({}),
+      nightDepositRoute: jest.fn().mockResolvedValue({ payMerchantId: 'merchant', payAppId: 'delivery-app' }),
     };
     const service = new NightOrderService(
       db as unknown as PrismaService,
@@ -101,8 +105,20 @@ describe('配送端夜宵经营边界（内存测试，不连接数据库）', (
         'delivery-app',
         70000,
       ),
-    ).rejects.toThrow('500 元押金档位');
+    ).rejects.toThrow('请选择有效的押金档位');
     expect(payments.nightPrepay).toHaveBeenCalledTimes(1);
+  });
+
+  it('交接先取得门店锁时，旧楼长不能通过配送端发起押金缴纳', async () => {
+    const db = mocked();
+    Object.assign(db.staff, { findUniqueOrThrow: jest.fn().mockResolvedValue({ openid: 'payer' }) });
+    db.nightStore.findUnique.mockResolvedValue({ ...store, managerStaffId: 'successor' });
+    const payments = { registerNightPaymentHandler: jest.fn(), nightPrepay: jest.fn() };
+    const orders = new NightOrderService(db as unknown as PrismaService, payments as unknown as PaymentsService);
+    const rider = new NightRiderService(db as unknown as PrismaService, orders);
+    await expect(rider.initiateDepositPay(staff.id, 100000)).rejects.toThrow('经营资格已变化');
+    expect(db.$queryRaw).toHaveBeenCalled();
+    expect(payments.nightPrepay).not.toHaveBeenCalled();
   });
 
   it('白天、夜宵和空档状态互斥，跨午夜夜宵正常展示', async () => {
@@ -121,6 +137,19 @@ describe('配送端夜宵经营边界（内存测试，不连接数据库）', (
     expect((await service.businessContext('staff')).mode).toBe('night');
     jest.setSystemTime(new Date('2026-11-06T12:00:00Z'));
     expect((await service.businessContext('staff')).mode).toBe('rest');
+  });
+
+  it('仅负责夜店的正式楼长打烊时也直接进入夜宵工作台，解除指派后失去经营资格', async () => {
+    const db = mocked();
+    db.staff.findUnique.mockResolvedValue({ ...staff, dayDuty: false });
+    const service = new NightRiderService(db as unknown as PrismaService, {} as NightOrderService);
+    expect(await service.businessContext('staff')).toMatchObject({
+      mode: 'night', dayDuty: false, canManageNightStore: true, canSwitchWorkspace: false,
+    });
+    db.nightStore.findFirst.mockResolvedValue(null);
+    expect(await service.businessContext('staff')).toMatchObject({
+      mode: 'rest', dayDuty: false, canManageNightStore: false, canSwitchWorkspace: false,
+    });
   });
 
   it('已绑店正式楼长在校区未开通时也无切换资格，开通后白天仍可备货', async () => {

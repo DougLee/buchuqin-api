@@ -2,6 +2,7 @@ import { nightAccess, assertNightEnabled, closeNightStores } from '../common/nig
 import { RbacService } from './rbac/rbac.service';
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   HttpException,
   Injectable,
@@ -89,6 +90,9 @@ import { assertMarketingEnabled } from '../common/capability';
 import { campusStaffDelivery } from '../common/organization';
 // IKX2Z7 删除楼长前校验夜宵店绑定（人员删除不再静默断链夜宵店）
 import { staffNightStoreNames } from '../night/night.helpers';
+import { NightOrderService } from '../night/night-order.service';
+import { lockManagerAssignments, setNightStoreManager, withDepositReview } from '../night/night-store-assignment';
+import { NightInventoryService } from '../night/night-inventory.service';
 import {
   approvedRefundAmount,
   orderArrived,
@@ -198,6 +202,7 @@ export class AdminService {
     // 微信退款（IKHZKA）：可选注入——审核批准时原路退回；测试不传时报「未就绪」。
     @Optional() private readonly payments?: PaymentsService,
     private readonly rbac: RbacService = new RbacService(db),
+    @Optional() private readonly nightOrders?: NightOrderService,
   ) {
     // IKY6QE：向 PaymentsService 注册晚到支付处理器（setter 注入，避免 admin ↔
     // payments 循环依赖）；单测里 payments 为桩时静默跳过。
@@ -428,7 +433,7 @@ export class AdminService {
       // IKAJSS 水位下钻：在职履约人员按角色计数
       this.db.staff.groupBy({
         by: ['role'],
-        where: { campusId },
+        where: { campusId, dayDuty: true, status: { not: 'deleted' } },
         _count: { _all: true },
       }),
       // IKAJSS 水位下钻：各节点平均停留（自支付起算的分钟数；paid+picking 并入待拣货）
@@ -5721,15 +5726,24 @@ export class AdminService {
     );
   }
   /** IKB5PA：status 过滤（online/paused/offline），不传 = 全部在职口径（除 deleted）。 */
-  async staff(campusId: string, status?: string, role?: string) {
+  async staff(campusId: string, status?: string, role?: string, duty?: string, dutyReview?: string) {
+    if (duty && !['day', 'night', 'both'].includes(duty)) throw new BadRequestException('负责业务无效');
+    if (dutyReview && dutyReview !== 'pending') throw new BadRequestException('职责核对状态无效');
+    const dutyFilter: Prisma.StaffWhereInput = dutyReview === 'pending' ? { dutyReviewPending: true } : {};
+    if (duty) {
+      dutyFilter.role = 'building-manager';
+      dutyFilter.dayDuty = duty !== 'night';
+      if (duty !== 'night') dutyFilter.nightStores = duty === 'both' ? { some: { campusId } } : { none: { campusId } };
+    }
     const xs = await this.db.staff.findMany({
       where: {
         campusId,
         ...(status ? { status } : { status: { not: 'deleted' } }),
         // IKD6FG：角色筛选（楼长/全职/兼职）
         ...(role ? { role } : {}),
+        AND: dutyFilter,
       },
-      include: { buildingRef: true },
+      include: { buildingRef: true, nightStores: { where: { campusId }, select: { id: true, buildingId: true, building: { select: { name: true } } } } },
       orderBy: { staffNo: 'asc' },
     });
     return xs.map((x) => ({
@@ -5742,235 +5756,159 @@ export class AdminService {
   }
   /** 服务范围（IKGVOO，2026-09-18 道哥定版）：员工可选所属校区——必须是真实
    *  运营校区（type=campus，拒绝 official/hq 伪校区），缺省回落账号绑定校区。 */
-  private async resolveStaffCampus(
-    requested: string | undefined,
-    fallback: string,
-  ): Promise<{ id: string; name: string }> {
-    const campus = await this.db.campus.findFirst({
-      where: { id: requested || fallback, type: 'campus' },
-    });
-    if (!campus)
-      throw new BadRequestException('所属校区不存在或不可用，请先选择服务范围');
-    return { id: campus.id, name: campus.name };
+  private async staffCampus(tx: Prisma.TransactionClient, campusId: string) {
+    const campus = await tx.campus.findFirst({ where: { id: campusId, type: 'campus' }, select: { id: true, name: true } });
+    if (!campus) throw new BadRequestException('所属校区不存在或不可用，请先选择服务范围');
+    return campus;
   }
+
+  private async staffBuilding(
+    tx: Prisma.TransactionClient, campusId: string, buildingId: string,
+    role: string, staffId?: string,
+  ) {
+    const building = await tx.building.findFirst({ where: { id: buildingId, campusId }, select: { name: true } });
+    if (!building) throw new BadRequestException('楼栋不存在');
+    if (role === 'building-manager' && await tx.staff.findFirst({
+      where: { buildingId, dayDuty: true, role, status: { not: 'deleted' }, ...(staffId ? { id: { not: staffId } } : {}) },
+      select: { id: true },
+    })) throw new BadRequestException('该楼栋已有在职楼长');
+    return building.name;
+  }
+
+  private staffRoleText(role: string, building: string, dayDuty: boolean) {
+    if (role === 'building-manager') return dayDuty ? `${building}楼长` : '夜店楼长';
+    if (role === 'intern-building-manager') return `${building}实习楼长`;
+    return role === 'fulltime-rider' ? '全职配送员' : '兼职配送员';
+  }
+
+  /** Awaiting first/last-mile fulfillment still belongs to the current day assignment. */
+  private async assertDayHandover(tx: Prisma.TransactionClient, staff: {
+    campusId: string; buildingId: string | null; building: string; role: string; dayDuty: boolean;
+  }) {
+    if (!staff.dayDuty || !staff.buildingId || !['building-manager', 'intern-building-manager'].includes(staff.role)) return;
+    const order = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM "Order"
+      WHERE "campusId" = ${staff.campusId}
+        AND status IN ('pending-payment','paid','picking','waiting-first-mile','arrived','first-mile','waiting-handover','last-mile')
+        AND (address->>'buildingId' = ${staff.buildingId}
+             OR (address->>'buildingId' IS NULL AND address->>'buildingName' = ${staff.building}))
+        AND (package->>'lastMileMode') IS DISTINCT FROM 'customer-pickup'
+      LIMIT 1`;
+    if (order.length) throw new BadRequestException('原负责楼栋还有未完成的白天订单，请先完成履约后交接');
+  }
+
   async createStaff(body: CreateStaffDto, operator: string, campusId: string) {
-    const target = await this.resolveStaffCampus(body.campusId, campusId);
-    const duplicate = await this.db.staff.findUnique({
-      where: { staffNo: body.staffNo },
-    });
-    if (duplicate) throw new BadRequestException('工号已存在');
-    // IK9U3Y：骑手不绑楼栋；IK9U3X：楼长必须绑定且一楼一在职楼长。
-    // 2026-09-14 放开实习楼长手建：同属楼长系、必须绑楼栋；
-    // 一楼一在职楼长仅约束正式楼长——实习楼长可与正式楼长共存（与招募审批路径一致）
-    const RIDER_ROLES = ['fulltime-rider', 'parttime-rider'];
-    if (RIDER_ROLES.includes(body.role) && body.buildingId)
-      throw new BadRequestException('配送员角色无需绑定楼栋');
-    if (
-      body.role === 'building-manager' ||
-      body.role === 'intern-building-manager'
-    ) {
-      if (!body.buildingId) throw new BadRequestException('楼长必须绑定楼栋');
-      if (body.role === 'building-manager') {
-        const clash = await this.db.staff.findFirst({
-          where: {
-            buildingId: body.buildingId,
-            role: 'building-manager',
-            status: { not: 'deleted' },
-          },
-        });
-        if (clash) throw new BadRequestException('该楼栋已有在职楼长');
-      }
-    }
-    // IKGVOO：兜底校名按所选校区（原硬编码「湖北工业大学」已清除）
-    let buildingName = target.name;
-    if (body.buildingId) {
-      const building = await this.db.building.findFirst({
-        where: { id: body.buildingId, campusId: target.id },
+    const staff = await withDepositReview(() => this.db.$transaction(async (tx) => {
+      await lockManagerAssignments(tx);
+      const target = await this.staffCampus(tx, body.campusId || campusId);
+      if (await tx.staff.findUnique({ where: { staffNo: body.staffNo }, select: { id: true } }))
+        throw new BadRequestException('工号已存在');
+      const dayDuty = body.dayDuty ?? true;
+      const isManager = ['building-manager', 'intern-building-manager'].includes(body.role);
+      if ((!dayDuty || body.nightStoreId) && body.role !== 'building-manager')
+        throw new BadRequestException('夜店负责人须为正式楼长');
+      if (!dayDuty && !body.nightStoreId) throw new BadRequestException('仅夜店楼长必须指定负责的夜店');
+      if (!dayDuty && body.buildingId) throw new BadRequestException('仅夜店楼长无需绑定白天楼栋');
+      if (!isManager && body.buildingId) throw new BadRequestException('配送员角色无需绑定楼栋');
+      if (isManager && dayDuty && !body.buildingId) throw new BadRequestException('楼长必须绑定楼栋');
+      const building = body.buildingId
+        ? await this.staffBuilding(tx, target.id, body.buildingId, body.role) : target.name;
+      const created = await tx.staff.create({
+        data: { campusId: target.id, name: body.name, role: body.role, dayDuty,
+          roleText: this.staffRoleText(body.role, building, dayDuty),
+          staffNo: body.staffNo, phone: body.phone ?? '', buildingId: body.buildingId ?? null,
+          building: dayDuty ? building : '待分配', status: body.status ?? 'online', onTimeRate: 100, income: 0 },
       });
-      if (!building) throw new BadRequestException('楼栋不存在');
-      buildingName = building.name;
-    }
-    const roleText =
-      body.role === 'building-manager'
-        ? `${buildingName}楼长`
-        : body.role === 'intern-building-manager'
-          ? `${buildingName}实习楼长`
-          : body.role === 'fulltime-rider'
-            ? '全职配送员'
-            : '兼职配送员';
-    const staff = await this.db.staff.create({
-      data: {
-        campusId: target.id,
-        name: body.name,
-        role: body.role,
-        roleText,
-        staffNo: body.staffNo,
-        // 联系电话（IKP0AP）：可选收，缺省空串=未录入（骑手端可自助补录）
-        phone: body.phone ?? '',
-        buildingId: body.buildingId ?? null,
-        building: buildingName,
-        status: body.status ?? 'online',
-        onTimeRate: 100,
-        income: 0,
-      },
-    });
-    await this.audit(
-      operator,
-      'staff.create',
-      'staff',
-      staff.id,
-      null,
-      {
-        name: staff.name,
-        staffNo: staff.staffNo,
-      },
-      target.id,
-    );
+      if (body.nightStoreId) await setNightStoreManager(tx, new NightInventoryService(this.db), body.nightStoreId, target.id, created.id, false);
+      return created;
+    }, { timeout: 20000 }), this.nightOrders);
+    await this.audit(operator, 'staff.create', 'staff', staff.id, null,
+      { name: staff.name, staffNo: staff.staffNo, dayDuty: staff.dayDuty, nightStoreId: body.nightStoreId ?? null }, staff.campusId);
     return staff;
   }
-  async updateStaff(
-    id: string,
-    body: UpdateStaffDto,
-    operator: string,
-    campusId?: string,
-  ) {
-    // Source and destination are independent checks: campus grants may only edit current-campus staff.
-    const before = await this.db.staff.findFirst({
-      where: { id, ...(campusId !== undefined ? { campusId } : {}) },
-    });
-    if (!before || before.status === 'deleted')
-      throw new NotFoundException('员工不存在');
-    if (
-      body.staffNo &&
-      body.staffNo !== before.staffNo &&
-      (await this.db.staff.findUnique({ where: { staffNo: body.staffNo } }))
-    )
-      throw new BadRequestException('工号已存在');
-    // 服务范围改派（IKGVOO）：改派时未显式指定新楼栋 → 自动清空绑定（待分配）
-    const target = await this.resolveStaffCampus(
-      body.campusId,
-      before.campusId,
-    );
-    const campusChanged = target.id !== before.campusId;
-    if (campusChanged && body.buildingId === undefined) {
-      body.buildingId = null;
-    }
-    const data: Prisma.StaffUpdateInput = {};
-    if (body.name !== undefined) data.name = body.name;
-    if (body.role !== undefined) data.role = body.role;
-    if (body.staffNo !== undefined) data.staffNo = body.staffNo;
-    // 联系电话（IKP0AP）：员工编辑透传（未传不动）。null=前端「清空电话」
-    // （StaffPage 注释「清空=未录入（提交 null）」）——列有非空约束，落空串
-    // 而非透传 null；此前 !== undefined 判断让 null 直达 Prisma 撞 500
-    //（道哥 2026-10-30 测试环境改楼长绑楼栋实测）
-    if (body.phone !== undefined) data.phone = body.phone ?? "";
-    if (body.status !== undefined) data.status = body.status;
-    if (campusChanged) data.campus = { connect: { id: target.id } };
-    let buildingName = before.building;
-    // IK9U3X/IK9U3Y：仅在本次请求改角色或改楼栋时校验，避免历史数据阻塞改名等普通编辑
-    if (body.role !== undefined || body.buildingId !== undefined) {
-      const nextRole = body.role ?? before.role;
-      const nextBuildingId =
-        body.buildingId !== undefined ? body.buildingId : before.buildingId;
-      if (['fulltime-rider', 'parttime-rider'].includes(nextRole)) {
-        // 骑手自动解绑楼栋（角色切换场景无需两步操作）
-        if (nextBuildingId) {
-          data.buildingRef = { disconnect: true };
-          // IKGVOO：解绑快照按目标校区名（原硬编码「湖北工业大学」已清除）
-          data.building = target.name;
-          buildingName = target.name;
-        }
-      } else {
-        // IKBW0E：楼长允许显式解绑（清空绑定进「待分配」态，见下方 buildingId null
-        // 分支）；绑有楼栋时才校验一楼一在职楼长，编辑改名等操作不受历史数据阻塞。
-        // 一楼一在职楼长仅约束正式楼长：实习楼长可与正式楼长共存（招募审批同理）
-        if (
-          nextRole === 'building-manager' &&
-          nextBuildingId &&
-          (nextBuildingId !== before.buildingId || nextRole !== before.role)
-        ) {
-          const clash = await this.db.staff.findFirst({
-            where: {
-              buildingId: nextBuildingId,
-              role: 'building-manager',
-              status: { not: 'deleted' },
-              id: { not: id },
-            },
-          });
-          if (clash) throw new BadRequestException('该楼栋已有在职楼长');
-        }
-      }
-    }
-    if (body.buildingId !== undefined) {
-      if (body.buildingId === null) {
-        data.buildingRef = { disconnect: true };
-        // IKBW0E：快照列与 roleText 必须同步置「待分配」——此前只 disconnect 外键，
-        // building 残留旧楼名，列表/履约端看起来像「没解除」
-        data.building = '待分配';
-        buildingName = '待分配';
-      } else {
-        const building = await this.db.building.findFirst({
-          where: { id: body.buildingId, campusId: target.id },
-        });
-        if (!building) throw new BadRequestException('楼栋不存在');
-        data.buildingRef = { connect: { id: building.id } };
-        data.building = building.name;
-        buildingName = building.name;
-      }
-    }
-    if (body.role !== undefined || body.buildingId !== undefined) {
+
+  async updateStaff(id: string, body: UpdateStaffDto, operator: string, campusId?: string) {
+    const { before, after } = await withDepositReview(() => this.db.$transaction(async (tx) => {
+      await lockManagerAssignments(tx);
+      const before = await tx.staff.findFirst({
+        where: { id, ...(campusId !== undefined ? { campusId } : {}), status: { not: 'deleted' } },
+        include: { nightStores: { select: { id: true } } },
+      });
+      if (!before) throw new NotFoundException('员工不存在');
+      if (body.confirmDuties && (
+        before.dayDuty !== body.expectedDayDuty ||
+        before.buildingId !== body.expectedDayBuildingId ||
+        body.expectedNightStoreId === undefined
+      )) throw new ConflictException('该楼长的分工已变更，请刷新后重新核对');
+      if ((body.nightStoreId !== undefined || body.confirmDuties) && body.expectedNightStoreId !== undefined &&
+        (before.nightStores[0]?.id ?? null) !== body.expectedNightStoreId)
+        throw new ConflictException('该楼长负责的夜店已变更，请刷新后重试');
+      if (body.staffNo && body.staffNo !== before.staffNo &&
+        await tx.staff.findUnique({ where: { staffNo: body.staffNo }, select: { id: true } }))
+        throw new BadRequestException('工号已存在');
+      const target = await this.staffCampus(tx, body.campusId || before.campusId);
+      const campusChanged = target.id !== before.campusId;
       const role = body.role ?? before.role;
-      data.roleText =
-        role === 'building-manager'
-          ? `${buildingName}楼长`
-          : role === 'intern-building-manager'
-            ? `${buildingName}实习楼长`
-            : role === 'fulltime-rider'
-              ? '全职配送员'
-              : '兼职配送员';
-    }
-    const after = await this.db.staff.update({
-      where: { id, campusId: before.campusId },
-      data,
-    });
-    await this.audit(
-      operator,
-      'staff.update',
-      'staff',
-      id,
-      before,
-      after,
-      target.id,
-    );
+      const manager = ['building-manager', 'intern-building-manager'].includes(role);
+      const dayDuty = body.dayDuty ?? (role === 'building-manager' ? before.dayDuty : true);
+      if (role !== 'building-manager' && (!dayDuty || body.nightStoreId))
+        throw new BadRequestException('夜店负责人须为正式楼长');
+      if (campusChanged && before.nightStores.length)
+        throw new BadRequestException('请先交接原校区夜店，再更改所属校区');
+      if (role !== 'building-manager' && before.nightStores.length && body.nightStoreId !== null)
+        throw new BadRequestException('请先交接夜店，再更改员工角色');
+      const nightStore = body.nightStoreId !== undefined ? body.nightStoreId : before.nightStores[0]?.id;
+      if (!dayDuty && !nightStore && (before.dayDuty || body.nightStoreId !== undefined))
+        throw new BadRequestException('仅夜店楼长必须指定负责的夜店');
+      if (body.buildingId && (!manager || !dayDuty))
+        throw new BadRequestException(!manager ? '配送员角色无需绑定楼栋' : '仅夜店楼长无需绑定白天楼栋');
+      let buildingId = body.buildingId === undefined ? before.buildingId : body.buildingId;
+      if (!dayDuty || !manager || (campusChanged && body.buildingId === undefined)) buildingId = null;
+      if (dayDuty && manager && !before.dayDuty && !buildingId) throw new BadRequestException('请绑定白天负责的楼栋');
+      const assignmentChanged = campusChanged || role !== before.role || dayDuty !== before.dayDuty || buildingId !== before.buildingId;
+      if (campusChanged || before.buildingId !== buildingId || !dayDuty || !manager)
+        await this.assertDayHandover(tx, before);
+      let building = before.building;
+      if (assignmentChanged || body.buildingId !== undefined) {
+        building = buildingId
+          ? await this.staffBuilding(tx, target.id, buildingId, role, id)
+          : (manager ? '待分配' : target.name);
+      }
+      const inventory = new NightInventoryService(this.db);
+      if (body.nightStoreId !== undefined) {
+        for (const old of before.nightStores) {
+          if (old.id !== body.nightStoreId) await setNightStoreManager(tx, inventory, old.id, before.campusId, null, false);
+        }
+      }
+      const after = await tx.staff.update({ where: { id }, data: {
+        campusId: target.id, role, dayDuty, buildingId, building,
+        ...(body.confirmDuties || assignmentChanged || body.nightStoreId !== undefined && (before.nightStores[0]?.id ?? null) !== body.nightStoreId
+          ? { dutyReviewPending: false } : {}),
+        ...(assignmentChanged || body.buildingId !== undefined ? { roleText: this.staffRoleText(role, building, dayDuty) } : {}),
+        name: body.name, staffNo: body.staffNo, status: body.status,
+        ...(body.phone !== undefined ? { phone: body.phone ?? '' } : {}),
+      } });
+      if (body.nightStoreId && !before.nightStores.some(s => s.id === body.nightStoreId))
+        await setNightStoreManager(tx, inventory, body.nightStoreId, target.id, id, false);
+      return { before, after };
+    }, { timeout: 20000 }), this.nightOrders);
+    await this.audit(operator, 'staff.update', 'staff', id, before, { ...after, nightStoreId: body.nightStoreId }, after.campusId);
     return after;
   }
+
   async deleteStaff(id: string, operator: string, campusId?: string) {
-    // Only a matching platform grant may omit the source campus filter.
-    const before = await this.db.staff.findFirst({
-      where: { id, ...(campusId !== undefined ? { campusId } : {}) },
+    const { before, after } = await this.db.$transaction(async (tx) => {
+      await lockManagerAssignments(tx);
+      const before = await tx.staff.findFirst({ where: { id, ...(campusId !== undefined ? { campusId } : {}), status: { not: 'deleted' } } });
+      if (!before) throw new NotFoundException('员工不存在');
+      const boundStores = await staffNightStoreNames(tx, id);
+      if (boundStores.length) throw new BadRequestException(
+        `该楼长名下有 ${boundStores.length} 家夜宵店（${boundStores.join('、')}），请先在夜宵店铺中更换楼长或完成退出清算后再删除`);
+      await this.assertDayHandover(tx, before);
+      const after = await tx.staff.update({ where: { id }, data: { status: 'deleted' } });
+      return { before, after };
     });
-    if (!before || before.status === 'deleted')
-      throw new NotFoundException('员工不存在');
-    // IKX2Z7 删除楼长前校验夜宵店绑定：楼长被删会让夜宵店悬空到已删除
-    // 人员身上（营业判定零容忍）——有绑定一律阻断，先换楼长或退出清算
-    const boundStores = await staffNightStoreNames(this.db, id);
-    if (boundStores.length)
-      throw new BadRequestException(
-        `该楼长名下有 ${boundStores.length} 家夜宵店（${boundStores.join('、')}），请先在夜宵店铺中更换楼长或完成退出清算后再删除`,
-      );
-    const after = await this.db.staff.update({
-      where: { id, campusId: before.campusId },
-      data: { status: 'deleted' },
-    });
-    await this.audit(
-      operator,
-      'staff.delete',
-      'staff',
-      id,
-      before,
-      after,
-      before.campusId,
-    );
+    await this.audit(operator, 'staff.delete', 'staff', id, before, after, before.campusId);
     return { id, deleted: true };
   }
   /** IK9SO6：配送费/起送门槛按校园配置（business.cart/checkout 已按此生效）。
@@ -6124,7 +6062,7 @@ export class AdminService {
       where: { campusId },
       include: {
         _count: { select: { rooms: true } },
-        staff: { where: { status: { not: 'deleted' } } },
+        staff: { where: { dayDuty: true, status: { not: 'deleted' } } },
       },
       orderBy: { createdAt: 'asc' },
     });
@@ -7579,20 +7517,22 @@ export class AdminService {
         s.id,
         period,
       );
-      const baseSalary = s.role === 'building-manager' ? managerBaseSalary : 0;
-      const payable = baseSalary + commissionTotal + adjustment;
       const existing = await this.db.bmBill.findUnique({
         where: { staffId_period: { staffId: s.id, period } },
       });
+      const baseSalary = !isCurrentPeriod && existing ? existing.baseSalary
+        : s.dayDuty && s.role === 'building-manager' ? managerBaseSalary : 0;
+      const payable = baseSalary + commissionTotal + adjustment;
       if (
-        !isCurrentPeriod &&
+        (!isCurrentPeriod || !s.dayDuty) &&
         !existing &&
         commissionTotal === 0 &&
         adjustment === 0
       )
         continue;
       if (!existing) {
-        await this.db.bmBill.create({
+        await this.db.bmBill.createMany({
+          skipDuplicates: true,
           data: {
             staffId: s.id,
             campusId,
@@ -7605,8 +7545,8 @@ export class AdminService {
           },
         });
       } else if (existing.status === 'pending-review') {
-        await this.db.bmBill.update({
-          where: { id: existing.id },
+        await this.db.bmBill.updateMany({
+          where: { id: existing.id, status: 'pending-review' },
           data: { baseSalary, commissionTotal, adjustment, payable },
         });
       }
@@ -8618,8 +8558,8 @@ export class AdminService {
     });
     if (!staff || staff.status === 'deleted')
       throw new NotFoundException('目标员工不存在');
-    if (staff.role !== 'building-manager')
-      throw new BadRequestException('调配目标必须是楼长');
+    if (staff.role !== 'building-manager' || !staff.dayDuty)
+      throw new BadRequestException('调配目标必须是楼长且负责白天配送');
     const building = await this.db.building.findFirst({
       where: { id: body.buildingId, campusId },
     });

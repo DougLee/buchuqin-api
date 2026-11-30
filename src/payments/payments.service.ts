@@ -395,6 +395,12 @@ export class PaymentsService implements OrderPayHooks {
    * 共用；amount 为整数分。业务校验（订单归属/状态、押金档位）由调用方
    * （night 服务）完成，这里只做凭证路由与微信交互。
    */
+  async nightDepositRoute(campusId: string, payerAppId?: string) {
+    const creds = await this.campusCreds(campusId);
+    if (!creds) throw new HttpException('微信支付未配置', HttpStatus.NOT_IMPLEMENTED);
+    return { payMerchantId: creds.mchId, payAppId: payerAppId || creds.appId };
+  }
+
   async nightPrepay(opts: {
     campusId: string;
     outTradeNo: string;
@@ -407,6 +413,7 @@ export class PaymentsService implements OrderPayHooks {
     payerAppId?: string;
     expectedMerchantId?: string;
     expectedAppId?: string;
+    timeExpire?: Date;
   }) {
     const creds = await this.campusCreds(opts.campusId);
     if (!creds)
@@ -423,11 +430,14 @@ export class PaymentsService implements OrderPayHooks {
   async nightTradeState(
     outTradeNo: string,
     campusId: string,
+    expectedMerchantId?: string | null,
   ): Promise<{ tradeState?: string; transactionId?: string }> {
     const creds = await this.campusCreds(campusId);
     if (!creds)
       throw new HttpException('微信支付未配置', HttpStatus.NOT_IMPLEMENTED);
-    const trade = await this.queryWechatTrade(outTradeNo, creds);
+    if (expectedMerchantId && creds.mchId !== expectedMerchantId)
+      throw new BadRequestException('原支付单商户配置已变化，请联系平台核对');
+    const trade = await this.queryWechatTrade(outTradeNo, creds, outTradeNo.startsWith('ND'));
     if (trade.trade_state === 'SUCCESS') await this.assertNightTrade(outTradeNo, trade, campusId);
     return { tradeState: trade.trade_state, transactionId: trade.transaction_id };
   }
@@ -934,9 +944,9 @@ export class PaymentsService implements OrderPayHooks {
   async closeWechatOrder(order: {
     orderNo: string;
     campusId: string;
-  }): Promise<void> {
+  }, expectedMerchantId?: string): Promise<void> {
     const creds = await this.campusCreds(order.campusId).catch(() => null);
-    if (!creds) return;
+    if (!creds || (expectedMerchantId && creds.mchId !== expectedMerchantId)) return;
     const urlPath = `/v3/pay/transactions/out-trade-no/${order.orderNo}/close`;
     const body = JSON.stringify({ mchid: creds.mchId });
     let response: Response;
@@ -970,7 +980,7 @@ export class PaymentsService implements OrderPayHooks {
    * 签名串的 url 必须带 query（微信 v3 规范），失败抛错由调用方决定兜底。
    * IKKRMT：凭证按订单所属组织路由（mchid 取对应商户号）。
    */
-  private async queryWechatTrade(orderNo: string, override?: WxPayCreds): Promise<WechatTrade> {
+  private async queryWechatTrade(orderNo: string, override?: WxPayCreds, verifyMissing = false): Promise<WechatTrade> {
     const creds = override ?? await this.orderCreds(orderNo);
     if (!creds)
       throw new HttpException('微信支付未配置', HttpStatus.NOT_IMPLEMENTED);
@@ -987,8 +997,14 @@ export class PaymentsService implements OrderPayHooks {
     } catch {
       throw new HttpException('微信查单服务暂不可用', HttpStatus.BAD_GATEWAY);
     }
-    if (response.status === 404)
-      return { trade_state: 'NOTFOUND' }; // 微信侧无此单（未拉起过支付）
+    if (response.status === 404) {
+      if (verifyMissing) {
+        const detail = await response.json().catch(() => null) as { code?: string } | null;
+        if (detail?.code !== 'ORDER_NOT_EXIST' && detail?.code !== 'ORDERNOTEXIST')
+          throw new HttpException('微信未能确认该押金单状态', HttpStatus.BAD_GATEWAY);
+      }
+      return { trade_state: 'NOTFOUND' };
+    }
     if (!response.ok)
       throw new HttpException(
         `微信查单失败（${response.status}）`,

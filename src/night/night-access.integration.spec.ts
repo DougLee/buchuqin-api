@@ -76,7 +76,7 @@ integration('组织授权与校区开通（独立PostgreSQL）', () => {
     expect((await user.stores(campusId)).stores).toEqual([]);
     expect(await new NightRiderService(db, {} as NightOrderService).businessContext(staffId)).toMatchObject({ nightEnabled: false, canSwitchWorkspace: false });
     await expect(new NightCampusEnabledGuard(db).canActivate(context({ user: { campusId, role: 'building-manager' } }))).rejects.toThrow('未开通');
-    await expect(new NightRiderAccessGuard(db).canActivate(context({ user: { id: staffId, campusId } }))).rejects.toThrow('未开通');
+    await expect(new NightRiderAccessGuard(db).canActivate(context({ user: { id: staffId, campusId, role: 'building-manager' } }))).rejects.toThrow('未开通');
     await expect(inventory.stockPool(staffId)).rejects.toThrow('未开通');
     expect((await rbac.buildMeResponse(account, campusId)).menus.some(m => m.code.startsWith('night-'))).toBe(false);
   });
@@ -117,7 +117,7 @@ integration('组织授权与校区开通（独立PostgreSQL）', () => {
     await db.nightStore.update({ where: { id: storeId }, data: { status: 'open' } });
     await controller.updateCampus(await req(), campusId, { nightEnabled: false });
     expect((await db.nightStore.findUniqueOrThrow({ where: { id: storeId } })).status).toBe('closed');
-    expect(await new NightRiderAccessGuard(db).canActivate(context({ user: { id: staffId, campusId } }))).toBe(true);
+    expect(await new NightRiderAccessGuard(db).canActivate(context({ user: { id: staffId, campusId, role: 'building-manager' } }))).toBe(true);
     await expect(inventory.stockPool(staffId)).rejects.toThrow('未开通');
     await expect(nightAdmin.assertAccess(campusId, 'GET', '/admin/night/orders')).resolves.toBeUndefined();
     await expect(nightAdmin.assertAccess(campusId, 'POST', `/admin/night/stores/${storeId}/products`)).rejects.toThrow('未开通');

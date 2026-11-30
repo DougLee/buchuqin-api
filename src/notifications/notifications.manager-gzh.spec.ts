@@ -48,7 +48,7 @@ describe('楼长推送服务号通道（IKXOTD）', () => {
       organization: { findUnique: jest.fn().mockResolvedValue(orgRow) },
       staff: {
         findMany: jest.fn().mockResolvedValue([
-          { id: 'm1', openid: 'oSub', gzhOpenid: 'oLegacy' },
+          { id: 'm1', role: 'building-manager', openid: 'oSub', gzhOpenid: 'oLegacy' },
         ]),
         update: jest.fn().mockResolvedValue({}),
       },
@@ -82,6 +82,7 @@ describe('楼长推送服务号通道（IKXOTD）', () => {
       }),
       expect.objectContaining({ appId: 'wx-gzh-app' }),
       'wx-delivery-app',
+      'pages/task/detail?id=task-building-manager-order-1',
     );
     expect(sub).not.toHaveBeenCalled();
   });
@@ -100,7 +101,7 @@ describe('楼长推送服务号通道（IKXOTD）', () => {
       .mockResolvedValue('ok');
     await runArrive(svc);
     expect(gzh).not.toHaveBeenCalled();
-    expect(sub).toHaveBeenCalledWith('m1', 'oSub', expect.anything(), expect.anything());
+    expect(sub).toHaveBeenCalledWith('m1', 'oSub', expect.anything(), expect.anything(), 'pages/task/detail?id=task-building-manager-order-1');
   });
 
   it('服务号发送失败：warn 后订阅消息兜底', async () => {
@@ -117,6 +118,31 @@ describe('楼长推送服务号通道（IKXOTD）', () => {
       .mockResolvedValue('ok');
     await runArrive(svc);
     expect(sub).toHaveBeenCalled();
+  });
+
+  it('企微到楼提醒只投递给该员工单独绑定的账号', async () => {
+    const env = { ...process.env };
+    Object.assign(process.env, {
+      WECOM_CORPID: 'test-corp', WECOM_CORPSECRET: 'offline', WECOM_AGENTID: '1',
+      WECOM_TEST_USERID: 'unrelated', WECOM_STAFF_USERIDS: JSON.stringify({ day: 'day-wecom', multi: 'a|b', all: '@all' }),
+    });
+    const send = jest.spyOn(global, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ access_token: 'offline' })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ errcode: 0 })));
+    try {
+      const service = makeService(makeDb(false));
+      for (const id of ['unbound', 'multi', 'all']) await service.wecomToStaff(id, '到楼');
+      expect(send).not.toHaveBeenCalled();
+      await service.wecomToStaff('day', '到楼');
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(String(send.mock.calls[1][1]?.body))).toMatchObject({ touser: 'day-wecom' });
+    } finally {
+      send.mockRestore();
+      for (const key of ['WECOM_CORPID', 'WECOM_CORPSECRET', 'WECOM_AGENTID', 'WECOM_TEST_USERID', 'WECOM_STAFF_USERIDS']) {
+        if (env[key] === undefined) delete process.env[key];
+        else process.env[key] = env[key];
+      }
+    }
   });
 
   it('组织未配 gzh 四项：不查绑定，直接订阅消息（现状零变化）', async () => {

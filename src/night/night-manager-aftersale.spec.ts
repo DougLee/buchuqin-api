@@ -74,8 +74,9 @@ const makeService = (db: PrismaService) =>
 
 describe('楼长售后处理（IKXW9K）', () => {
   describe('角色与归属门槛', () => {
-    it('实习楼长同意/拒绝均被拒（仅可转交）', async () => {
+    it('实习楼长不能处理本店售后', async () => {
       const svc = makeService(makeDb());
+      await expect(svc.managerEscalateAfterSale(INTERN, ORDER_ID)).rejects.toThrow(ForbiddenException);
       await expect(svc.managerApproveAfterSale(INTERN, ORDER_ID)).rejects.toThrow(ForbiddenException);
       await expect(svc.managerRejectAfterSale(INTERN, ORDER_ID, '理由')).rejects.toThrow(ForbiddenException);
     });
@@ -106,7 +107,7 @@ describe('楼长售后处理（IKXW9K）', () => {
         productAmount: 1099,
         restock: false,
         reason: '楼长同意售后退款',
-      });
+      }, MANAGER);
       expect(res).toMatchObject({ id: ORDER_ID, afterSaleStatus: 'refund-processing' });
     });
 
@@ -133,13 +134,24 @@ describe('楼长售后处理（IKXW9K）', () => {
     });
   });
 
+  it('进门时有权、锁店时已交接，旧负责人不能同意、拒绝或转交售后', async () => {
+    const db = makeDb();
+    (db.nightStore.findUnique as jest.Mock).mockResolvedValue({ id: STORE_ID, managerStaffId: 'new-manager' });
+    db.nightOrder.findUniqueOrThrow = jest.fn().mockResolvedValue({ id: ORDER_ID, storeId: STORE_ID });
+    const svc = makeService(db);
+    await expect(svc.managerApproveAfterSale(MANAGER, ORDER_ID)).rejects.toThrow('经营资格已变化');
+    await expect(svc.managerRejectAfterSale(MANAGER, ORDER_ID, '请核对')).rejects.toThrow('经营资格已变化');
+    await expect(svc.managerEscalateAfterSale(MANAGER, ORDER_ID)).rejects.toThrow('经营资格已变化');
+    expect(db.nightOrder.update).not.toHaveBeenCalled();
+  });
+
   describe('managerRejectAfterSale', () => {
     it('复用后台驳回逻辑（operatorId=楼长）', async () => {
       const db = makeDb();
       const svc = makeService(db);
       const reject = jest.spyOn(svc as unknown as { rejectAfterSale: jest.Mock }, 'rejectAfterSale').mockResolvedValue({});
       const res = await svc.managerRejectAfterSale(MANAGER, ORDER_ID, '商品已核对无破损');
-      expect(reject).toHaveBeenCalledWith(MANAGER, ORDER_ID, '商品已核对无破损');
+      expect(reject).toHaveBeenCalledWith(MANAGER, ORDER_ID, '商品已核对无破损', MANAGER);
       expect(res).toEqual({ id: ORDER_ID, afterSaleStatus: 'rejected' });
     });
   });
@@ -148,7 +160,7 @@ describe('楼长售后处理（IKXW9K）', () => {
     it('转交：timeline 打标 + 审计留痕，状态不变', async () => {
       const db = makeDb();
       const svc = makeService(db);
-      const res = await svc.managerEscalateAfterSale(INTERN, ORDER_ID);
+      const res = await svc.managerEscalateAfterSale(MANAGER, ORDER_ID);
       expect(res).toEqual({ id: ORDER_ID, escalated: true });
       const arg = (db.nightOrder.update as jest.Mock).mock.calls[0][0];
       expect(arg.data.timeline.at(-1).key).toBe('after-sale-escalated');
@@ -163,7 +175,7 @@ describe('楼长售后处理（IKXW9K）', () => {
         timeline: [AFTER_SALE_ENTRY, { key: 'after-sale-escalated', title: '已转交平台处理', time: '2026-11-24T13:00:00Z' }],
       });
       const svc = makeService(db);
-      const res = await svc.managerEscalateAfterSale(INTERN, ORDER_ID);
+      const res = await svc.managerEscalateAfterSale(MANAGER, ORDER_ID);
       expect(res).toEqual({ id: ORDER_ID, escalated: true });
       expect(db.nightOrder.update).not.toHaveBeenCalled();
     });

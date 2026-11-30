@@ -44,28 +44,30 @@ export class NightRiderService {
       where: { id: staffId },
       include: { campus: true },
     });
-    if (!staff) throw new NotFoundException('员工不存在');
+    if (!staff || staff.status === 'deleted') throw new NotFoundException('员工不存在');
     const campus = staff.campus;
     const enabled = (await nightAccess(this.db, campus.id)).enabled;
     const dayClosed =
       campus.manualClosed || inNightWindow(campus.closeStart, campus.closeEnd);
-    const store = ['building-manager', 'intern-building-manager'].includes(
-      staff.role,
-    )
+    const store = staff.role === 'building-manager'
       ? await this.db.nightStore.findFirst({
           where: { managerStaffId: staffId, campusId: staff.campusId },
         })
       : null;
     const nightWindow = store ? await nightOpeningAllowed(this.db, store, campus) : false;
     const hasNightHistory = !!store && !enabled && await hasCampusNightHistory(this.db, campus.id, staff.id);
+    const dayDuty = staff.role !== 'building-manager' || staff.dayDuty !== false;
+    const canManageNightStore = enabled && staff.role === 'building-manager' && Boolean(store);
+    const useNightWorkspace = canManageNightStore && (!dayDuty || (store?.status === 'open' && nightWindow));
     return {
       staffId: staff.id,
       staffRole: staff.role,
-      // 工作台手动切换仅向已绑定夜宵店的正式楼长开放。
-      canSwitchWorkspace: enabled && staff.role === 'building-manager' && Boolean(store),
+      dayDuty,
+      canManageNightStore,
+      canSwitchWorkspace: dayDuty && canManageNightStore,
       nightEnabled: enabled,
       hasNightHistory,
-      mode: store?.status === 'open' && nightWindow && staff.role === 'building-manager' ? 'night' : !dayClosed ? 'day' : 'rest',
+      mode: useNightWorkspace ? 'night' : dayDuty && !dayClosed ? 'day' : 'rest',
       hasNightStore: Boolean(store),
       campusName: campus.name,
       nightStartAt: enabled ? campus.nightStartAt : null,
@@ -184,6 +186,7 @@ export class NightRiderService {
       staff.openid,
       payerAppId,
       targetTier,
+      staffId,
     );
   }
 

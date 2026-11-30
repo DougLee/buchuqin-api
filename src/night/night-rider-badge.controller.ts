@@ -3,6 +3,7 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { StaffIdentityGuard } from '../auth/staff-identity.guard';
 import type { AuthRequest } from '../auth/jwt-auth.guard';
+import { nightAccess } from '../common/night-access';
 import { ok, type ApiResponse } from '../common/api-response';
 import { PrismaService } from '../database/prisma.service';
 import { NightRiderService } from './night-rider.service';
@@ -16,7 +17,7 @@ import { NightRiderService } from './night-rider.service';
  * 回前台都弹（前端 .catch 想静默被击穿）。
  * 本控制器接管同路径（app.module 注册顺序在本控制器之前）：非楼长系 /
  * 未开通校区一律返回全零空工作台（角标=0，页面永不弹错），楼长系且校区
- * 开通才进原 service（楼长未绑店仍是原 404「尚未绑定…」静默口径）。
+ * 开通且本人已被指定负责门店才加载实际工作台。
  */
 @ApiTags('楼长端-夜宵店')
 @ApiBearerAuth()
@@ -55,13 +56,14 @@ export class NightRiderBadgeController {
   @Get('night/dashboard')
   async dashboard(@Req() r: AuthRequest): Promise<ApiResponse<unknown>> {
     const user = r.user;
-    if (!['building-manager', 'intern-building-manager'].includes(user.role))
+    if (user.role !== 'building-manager')
       return ok(NightRiderBadgeController.emptyDashboard());
-    const campus = await this.db.campus.findUnique({
-      where: { id: user.campusId },
-      select: { nightEnabled: true },
+    if (!(await nightAccess(this.db, user.campusId)).enabled)
+      return ok(NightRiderBadgeController.emptyDashboard());
+    const store = await this.db.nightStore.findFirst({
+      where: { managerStaffId: user.id, campusId: user.campusId }, select: { id: true },
     });
-    if (!campus?.nightEnabled)
+    if (!store)
       return ok(NightRiderBadgeController.emptyDashboard());
     return ok(await this.service.dashboard(user.id));
   }

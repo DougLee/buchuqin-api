@@ -1,3 +1,4 @@
+import { lockManagerAssignments, setNightStoreManager, withDepositReview } from './night-store-assignment';
 import { assertNightEnabled, nightAccess, hasCampusNightHistory, isNightHistoryOperation } from '../common/night-access';
 import {
   BadRequestException,
@@ -103,20 +104,16 @@ export class NightAdminService {
     await this.campusGuard(campusId);
     if (building.campusId !== campusId)
       throw new BadRequestException('楼栋不属于该校区');
-    const exists = await this.db.nightStore.findUnique({
-      where: { buildingId: body.buildingId },
-    });
-    if (exists) throw new BadRequestException('该楼栋已存在夜宵店');
-    if (body.managerStaffId)
-      await this.assertManager(campusId, body.managerStaffId);
-    const store = await this.db.nightStore.create({
-      data: {
-        campusId,
-        buildingId: body.buildingId,
-        managerStaffId: body.managerStaffId ?? null,
-        commissionRate: body.commissionRate,
-        status: 'closed',
-      },
+    const store = await this.db.$transaction(async (tx) => {
+      await lockManagerAssignments(tx);
+      if (await tx.nightStore.findUnique({ where: { buildingId: body.buildingId } }))
+        throw new BadRequestException('该楼栋已存在夜宵店');
+      const created = await tx.nightStore.create({
+        data: { campusId, buildingId: body.buildingId, commissionRate: body.commissionRate, status: 'closed' },
+      });
+      if (!body.managerStaffId) return created;
+      await setNightStoreManager(tx, this.inventory, created.id, campusId, body.managerStaffId, false);
+      return tx.nightStore.findUniqueOrThrow({ where: { id: created.id } });
     });
     await this.audit(
       operator,
@@ -128,23 +125,6 @@ export class NightAdminService {
       campusId,
     );
     return store;
-  }
-
-  /** 楼长必须是本校区在职正式楼长角色（building-manager；实习楼长不可经营夜宵店）。 */
-  private async assertManager(campusId: string, staffId: string) {
-    const staff = await this.db.staff.findFirst({
-      where: {
-        id: staffId,
-        campusId,
-        role: 'building-manager',
-        status: { not: 'deleted' },
-      },
-    });
-    if (!staff)
-      throw new BadRequestException(
-        '楼长不存在或不属于该校区（须为在职正式楼长）',
-      );
-    return staff;
   }
 
   /**
@@ -162,64 +142,20 @@ export class NightAdminService {
         );
       data.status = body.status;
     }
-    if (body.managerStaffId !== undefined) {
-      if (body.managerStaffId === null || body.managerStaffId === '') {
-        data.managerStaff = { disconnect: true };
-      } else {
-        await this.assertManager(store.campusId, body.managerStaffId);
-        data.managerStaff = { connect: { id: body.managerStaffId } };
-      }
-    }
     if (body.commissionRate !== undefined)
       data.commissionRate = body.commissionRate;
-    const after = await this.db.$transaction(
+    const after = await withDepositReview(() => this.db.$transaction(
       async (tx) => {
-        const inventory = this.inventory;
-        const fresh = await inventory.lockStore(tx, id);
-        if (
-          body.managerStaffId !== undefined &&
-          (body.managerStaffId || null) !== fresh.managerStaffId
-        ) {
-          const [quota, stock, requests, reports, orders] = await Promise.all([
-            inventory.summary(id, tx),
-            tx.nightProduct.count({
-              where: {
-                storeId: id,
-                OR: [{ stock: { gt: 0 } }, { frozenStock: { gt: 0 } }],
-              },
-            }),
-            tx.nightStockOrder.count({
-              where: {
-                storeId: id,
-                status: { in: ['requested', 'approved', 'shipped'] },
-              },
-            }),
-            tx.nightInventoryReport.count({
-              where: { storeId: id, status: 'pending' },
-            }),
-            tx.nightOrder.count({
-              where: {
-                storeId: id,
-                status: {
-                  in: [
-                    'pending-payment',
-                    'pending-accept',
-                    'delivering',
-                    'delivered',
-                  ],
-                },
-              },
-            }),
-          ]);
-          if (quota.usedQuota || stock || requests || reports || orders)
-            throw new BadRequestException(
-              '请先清点库存、处理未完备货/订单和盘点报损，再交接楼长',
-            );
+        if (body.managerStaffId !== undefined) {
+          await lockManagerAssignments(tx);
+          await setNightStoreManager(tx, this.inventory, id, store.campusId, body.managerStaffId || null, true, body.expectedManagerStaffId);
+        } else {
+          await this.inventory.lockStore(tx, id);
         }
         return tx.nightStore.update({ where: { id }, data });
       },
       { timeout: 20000 },
-    );
+    ), this.orders);
     await this.audit(
       operator,
       'night.store.update',
