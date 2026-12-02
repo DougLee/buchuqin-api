@@ -23,6 +23,15 @@ export type Input = Record<string, unknown>;
 export function snapshot(order: ParcelOrder) {
   return order.snapshot as unknown as OrderSnapshot;
 }
+export function hasCurrentDelivery(o: ParcelOrder) {
+  return (
+    o.status === 'delivered' &&
+    !!o.runnerId &&
+    o.custodianId === o.runnerId &&
+    !!o.deliveredAt &&
+    !!o.deliveryPhoto
+  );
+}
 export async function event(
   tx: Tx,
   o: ParcelOrder,
@@ -420,7 +429,7 @@ export class ParcelOrdersService {
       throw new NotFoundException('订单不在可见范围');
     const publicRow = Object.fromEntries(
       Object.keys(publicSelect).map((k) => [k, o[k as keyof ParcelOrder]]),
-    );
+    ) as Pick<ParcelOrder, keyof typeof publicSelect>;
     const actions: string[] = [];
     const beforePickup = ['pending_payment', 'waiting', 'accepted'].includes(
       o.status,
@@ -439,7 +448,7 @@ export class ParcelOrdersService {
         !o.tip
       )
         actions.push('tip');
-      if (o.status === 'delivered') actions.push('confirm');
+      if (hasCurrentDelivery(o)) actions.push('confirm');
     } else if (allowed && o.status === 'waiting' && o.acceptBy! > new Date())
       actions.push('accept');
     if (invited && allowed) actions.push('handoff-accept');
@@ -447,7 +456,7 @@ export class ParcelOrdersService {
       actions.push('handoff-ready');
     if (runner && o.status === 'accepted') actions.push('pickup');
     if (runner && o.status === 'delivering') actions.push('deliver');
-    if (runner && o.status === 'delivered') actions.push('verify');
+    if (runner && hasCurrentDelivery(o)) actions.push('verify');
     if (
       (buyer || runner || wasRunner) &&
       (live ||
@@ -602,6 +611,9 @@ export class ParcelOrdersService {
             pickupBy,
             status: o.pickedAt ? 'delivering' : 'accepted',
             custodianId: o.pickedAt ? userId : null,
+            deliveredAt: null,
+            deliveryPhoto: null,
+            receiptRemindedAt: null,
             codeFailures: 0,
             codeBlockedUntil: null,
           },
@@ -645,7 +657,8 @@ export class ParcelOrdersService {
       } else if (action === 'pickup' || action === 'deliver') {
         requireThat(runner, '仅当前接单人可操作');
         const picking = action === 'pickup';
-        if (picking ? !!o.pickedAt : !!o.deliveredAt) return;
+        if (picking ? !!o.pickedAt : o.deliveredAt && o.status !== 'delivering')
+          return;
         requireThat(
           o.status === (picking ? 'accepted' : 'delivering'),
           '订单状态已变化',
@@ -666,15 +679,17 @@ export class ParcelOrdersService {
                 pickupPhoto: photo,
                 custodianId: userId,
               }
-            : { status: 'delivered', deliveredAt: now, deliveryPhoto: photo },
+            : {
+                status: 'delivered',
+                deliveredAt: now,
+                deliveryPhoto: photo,
+                receiptRemindedAt: null,
+              },
         });
       } else if (action === 'confirm' || action === 'verify') {
         requireThat(action === 'confirm' ? buyer : runner, '无权确认此订单');
         if (o.status === 'completed') return;
-        requireThat(
-          o.status === 'delivered' && o.deliveryPhoto,
-          '请先实际交付并记录凭证',
-        );
+        requireThat(hasCurrentDelivery(o), '请先实际交付并记录凭证');
         if (action === 'verify') {
           requireThat(
             !o.codeBlockedUntil || o.codeBlockedUntil <= now,
@@ -769,7 +784,15 @@ export class ParcelOrdersService {
   ) {
     const id = stringValue(value, '照片标识');
     const found = await tx.parcelPhoto.findFirst({
-      where: { id, orderId: o.id, actorId, stage },
+      where: {
+        id,
+        orderId: o.id,
+        actorId,
+        stage,
+        ...(stage === 'delivery' && o.acceptedAt
+          ? { createdAt: { gte: o.acceptedAt } }
+          : {}),
+      },
       select: { id: true },
     });
     requireThat(found, '请先成功上传本单现场照片');

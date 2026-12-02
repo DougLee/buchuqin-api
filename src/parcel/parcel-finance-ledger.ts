@@ -1,5 +1,9 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common';
-import { ParcelOrder, Prisma } from '@prisma/client';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
+import { ParcelFinanceState, ParcelOrder, Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { ParcelCouponService, cents, fields } from './parcel-finance-coupons';
 
@@ -12,6 +16,7 @@ type Net = {
 };
 const zero = (): Net => ({ runner: 0, station: 0, campus: 0, platform: 0 });
 const roles = ['runner', 'station', 'campus', 'platform'] as const;
+type RefundLiability = { payer: keyof Net; goodwill: boolean };
 const day = 86400000;
 export type CloseOptions = {
   cause?: 'unaccepted' | 'before_pickup' | 'consumer' | 'provider';
@@ -99,6 +104,7 @@ export abstract class ParcelLedger extends ParcelCouponService {
         where: { id: bill.id },
         data: {
           amount: { decrement: reduction },
+          issuedPayable: bill.issuedPayable ?? bill.payable,
           payable: { decrement: reduction },
           ...(bill.payable === reduction ? { status: 'no_payment' } : {}),
         },
@@ -137,6 +143,9 @@ export abstract class ParcelLedger extends ParcelCouponService {
     await tx.parcelFinanceState.update({
       where: { orderId: order.id },
       data: {
+        ...(!financial && state.pendingAllocation != null
+          ? { pendingIndependentIssue: true }
+          : {}),
         review: financial
           ? reason
           : state.review && !state.review.startsWith('履约异常：')
@@ -154,6 +163,14 @@ export abstract class ParcelLedger extends ParcelCouponService {
     await tx.parcelFinanceState.updateMany({
       where: { orderId: order.id, review: { startsWith: '履约异常：' } },
       data: { review: null },
+    });
+    await tx.parcelFinanceState.updateMany({
+      where: {
+        orderId: order.id,
+        pendingAllocation: null,
+        pendingIndependentIssue: true,
+      },
+      data: { pendingIndependentIssue: false },
     });
   }
 
@@ -303,6 +320,7 @@ export abstract class ParcelLedger extends ParcelCouponService {
     amount: number,
     reason: string,
     allocations?: unknown,
+    liability?: RefundLiability,
   ) {
     const state = await this.state(tx, order);
     const trades = await tx.parcelTrade.findMany({
@@ -311,6 +329,8 @@ export abstract class ParcelLedger extends ParcelCouponService {
     const total = trades.reduce((sum, trade) => sum + trade.amount, 0);
     if (amount > total || amount < state.requestedRefund)
       throw new BadRequestException('累计现金退款须介于已核定退款与实付之间');
+    if (state.pendingAllocation != null && amount < state.pendingAllocation)
+      throw new BadRequestException('累计退款不符，不能低于待分配的核定金额');
     if (amount === 0) return true;
     const targets: Record<string, number> = {};
     if (amount === total) for (const t of trades) targets[t.kind] = t.amount;
@@ -325,12 +345,34 @@ export abstract class ParcelLedger extends ParcelCouponService {
     } else if (amount === state.requestedRefund) {
       return true;
     } else {
-      await this.hold(
-        tx,
-        order,
-        '部分退款涉及两笔交易，待核原服务费及加价退款分配：' + amount + '分',
-        true,
-      );
+      const review =
+        '部分退款涉及两笔交易，待核原服务费及加价退款分配：' + amount + '分';
+      await this.hold(tx, order, review, true);
+      await tx.parcelFinanceState.update({
+        where: { orderId: order.id },
+        data: {
+          pendingAllocation: amount,
+          ...(liability && {
+            pendingRefundPayer: liability.payer,
+            pendingRefundGoodwill: liability.goodwill,
+          }),
+        },
+      });
+      await tx.parcelOrder.update({
+        where: { id: order.id },
+        data: {
+          issueStatus: 'open',
+          ...(!state.pendingIndependentIssue && { issueReason: review }),
+          ...(order.issueStatus === 'open'
+            ? {}
+            : {
+                issueAt: new Date(),
+                issueRespondedAt: null,
+                issuePlanAt: null,
+                needsHandoffAt: null,
+              }),
+        },
+      });
       return false;
     }
     for (const t of trades) {
@@ -344,7 +386,12 @@ export abstract class ParcelLedger extends ParcelCouponService {
     });
     await tx.parcelFinanceState.update({
       where: { orderId: order.id },
-      data: { requestedRefund: amount },
+      data: {
+        requestedRefund: amount,
+        pendingAllocation: null,
+        pendingRefundPayer: null,
+        pendingRefundGoodwill: null,
+      },
     });
     return true;
   }
@@ -431,6 +478,62 @@ export abstract class ParcelLedger extends ParcelCouponService {
     });
   }
 
+  private refundLiability(
+    input: Record<string, unknown>,
+    state: ParcelFinanceState,
+  ): RefundLiability {
+    let declared = input.payer;
+    let goodwill = input.goodwill === true;
+    if (state.pendingAllocation != null) {
+      if (
+        state.pendingRefundPayer != null &&
+        state.pendingRefundGoodwill != null
+      ) {
+        if (
+          (declared !== undefined && declared !== state.pendingRefundPayer) ||
+          (input.goodwill !== undefined &&
+            input.goodwill !== state.pendingRefundGoodwill)
+        )
+          throw new BadRequestException('请按原核定的承担方及关怀口径办理分配');
+        declared = state.pendingRefundPayer;
+        goodwill = state.pendingRefundGoodwill;
+      } else if (
+        typeof input.goodwill !== 'boolean' ||
+        input.confirmLiability !== true
+      ) {
+        throw new BadRequestException(
+          '历史待分配退款须明确本次承担方和关怀口径',
+        );
+      }
+    }
+    const payer = roles.find(
+      (role) => role === (goodwill ? 'platform' : declared),
+    );
+    if (!payer) throw new BadRequestException('部分退款须明确承担方');
+    return { payer, goodwill };
+  }
+
+  private async checkRecordedAllocation(
+    tx: Tx,
+    orderId: string,
+    input: unknown,
+  ) {
+    const parts = fields(input);
+    const base = cents(parts.base, '原服务费累计退款');
+    const tip = cents(parts.tip, '加价累计退款');
+    const recorded = await tx.$queryRaw<
+      { kind: string; amount: number }[]
+    >`SELECT t.kind,
+      COALESCE(MAX(r.cumulative),0)::integer AS amount FROM "ParcelTrade" t
+      LEFT JOIN "ParcelRefundLine" r ON r."tradeId" = t.id
+      WHERE t."orderId" = ${orderId} AND t.status = 'paid' GROUP BY t.kind`;
+    if (
+      recorded.find((t) => t.kind === 'base')?.amount !== base ||
+      recorded.find((t) => t.kind === 'tip')?.amount !== tip
+    )
+      throw new BadRequestException('已核定的原交易退款分配不能重写');
+  }
+
   async aftersale(tx: Tx, order: ParcelOrder, raw: unknown) {
     const input = fields(raw),
       reason = typeof input.reason === 'string' ? input.reason.trim() : '';
@@ -444,8 +547,20 @@ export abstract class ParcelLedger extends ParcelCouponService {
     if (input.full === true && amount !== total)
       throw new BadRequestException('全退金额与实付不符');
     const state = await this.state(tx, order);
+    const full = input.full === true && input.goodwill !== true;
+    if (state.pendingAllocation == null && amount === state.requestedRefund) {
+      const unchanged =
+        order.status === 'completed'
+          ? !full || state.returnVoucher
+          : order.status === 'closed' && input.allocations != null;
+      if (unchanged) {
+        if (input.allocations != null && !full)
+          await this.checkRecordedAllocation(tx, order.id, input.allocations);
+        return { unchanged: true };
+      }
+    }
     if (order.status !== 'completed') {
-      if (order.status !== 'closed' || !state.review?.includes('两笔交易'))
+      if (order.status !== 'closed' || state.pendingAllocation == null)
         throw new BadRequestException(
           '仅已完成或分笔退款待核的已关闭订单可办理',
         );
@@ -459,50 +574,104 @@ export abstract class ParcelLedger extends ParcelCouponService {
       if (amount !== total - retainedCash)
         throw new BadRequestException('分笔退款合计与终止时核定的累计退款不符');
     }
-    if (!(await this.refunds(tx, order, amount, reason, input.allocations)))
+    if (state.pendingAllocation != null && amount < state.pendingAllocation)
+      throw new BadRequestException('累计退款不符，不能低于待分配的核定金额');
+    const liability =
+      order.status === 'completed' && !full
+        ? this.refundLiability(input, state)
+        : undefined;
+    if (
+      amount === state.pendingAllocation &&
+      !input.allocations &&
+      !full &&
+      (order.status === 'closed' ||
+        (liability &&
+          state.pendingRefundPayer === liability.payer &&
+          state.pendingRefundGoodwill === liability.goodwill))
+    )
+      return { unchanged: true };
+    if (
+      !(await this.refunds(
+        tx,
+        order,
+        amount,
+        reason,
+        input.allocations,
+        liability,
+      ))
+    )
       return { review: true };
+    const keepIssue =
+      state.pendingIndependentIssue && order.issueStatus === 'open';
+    const remainingReview = keepIssue
+      ? '履约异常：' + (order.issueReason || '待核实的履约反馈')
+      : null;
     if (order.status === 'closed') {
       await tx.parcelFinanceState.update({
         where: { orderId: order.id },
-        data: { review: null },
+        data: { review: remainingReview },
       });
       await this.restoreVoucher(tx, order);
-      return { amount };
+      return { amount, keepIssue };
     }
-    const full = input.full === true && input.goodwill !== true;
     const prior = fields(state.targets);
     const net = zero();
     let campus = 0,
       platform = 0;
-    if (!full) {
-      const payer = input.goodwill === true ? 'platform' : input.payer;
-      if (!roles.some((k) => k === payer))
-        throw new BadRequestException('部分退款须明确承担方');
+    if (liability) {
       for (const role of roles) net[role] = Number(prior[role] || 0);
-      net[payer as keyof Net] -= amount - state.requestedRefund;
+      net[liability.payer] -= amount - state.requestedRefund;
       campus = state.campusCost;
       platform = state.platformCost;
     }
     await this.target(tx, order, net, { campus, platform }, reason);
     await tx.parcelFinanceState.update({
       where: { orderId: order.id },
-      data: { review: null, ...(full ? { returnVoucher: true } : {}) },
+      data: {
+        review: remainingReview,
+        ...(full ? { returnVoucher: true } : {}),
+      },
     });
     await this.restoreVoucher(tx, order);
-    return { amount, full };
+    return { amount, full, keepIssue };
   }
 
-  async earnings(userId: string, page = 1) {
-    page = Math.max(1, Math.trunc(Number(page)) || 1);
+  async earnings(userId: string, page = 1, view = 'orders') {
+    page = Number.isSafeInteger(page) && page > 0 ? page : 1;
+    if (view === 'bills') {
+      const [list, total] = await Promise.all([
+        this.db.$queryRaw<Record<string, unknown>[]>`
+          SELECT b.id, b."campusId", c.name AS "campusName", b.period, b.status,
+                 b.payable, b."transferAmount", b."paidAt", b."transferRecordedAt", b."carryIn", b."carryOut",
+                 next.period AS "differencePeriod",
+                 COALESCE((
+                   SELECT json_agg(json_build_object('period', source.period,
+                     'amount', source.payable - source."transferAmount") ORDER BY source.period)
+                   FROM "ParcelBill" source WHERE source."differenceBillId" = b.id
+                     AND source.status='paid' AND source."transferAmount" IS NOT NULL
+                     AND source."campusId" = b."campusId" AND source.role = b.role AND source.payee = b.payee
+                 ), '[]'::json) AS "differenceSources"
+          FROM "ParcelBill" b LEFT JOIN "Campus" c ON c.id = b."campusId"
+          LEFT JOIN "ParcelBill" next ON b."differenceBillId" = next.id
+            AND next."campusId" = b."campusId" AND next.role = b.role AND next.payee = b.payee
+          WHERE b.role = 'runner' AND b.payee = ${userId}
+          ORDER BY b.period DESC, b.id DESC LIMIT 30 OFFSET ${(page - 1) * 30}`,
+        this.db.parcelBill.count({ where: { role: 'runner', payee: userId } }),
+      ]);
+      return { list, total, page, pageSize: 30 };
+    }
+    // A bank difference belongs to the weekly statement; a single posting has no known cash allocation.
     const union = Prisma.sql`
       SELECT p.id, p."campusId", p."orderId", p.amount, p.reason, p."createdAt", p."billId",
-        COALESCE(b.status, CASE WHEN p."eligibleAt" IS NULL THEN 'frozen' ELSE 'eligible' END) AS status,
-        b."paidAt"
+        CASE WHEN b.status='paid' AND b."transferAmount" IS DISTINCT FROM b.payable THEN 'unknown'
+             ELSE COALESCE(b.status, CASE WHEN p."eligibleAt" IS NULL THEN 'frozen' ELSE 'eligible' END) END AS status,
+        b."paidAt", b.period AS "billPeriod"
       FROM "ParcelPosting" p LEFT JOIN "ParcelBill" b ON b.id=p."billId"
+        AND b."campusId"=p."campusId" AND b.role=p.role AND b.payee=p.payee
       WHERE p.role='runner' AND p.payee=${userId}
       UNION ALL
       SELECT o.id,o."campusId",o.id AS "orderId",(o.reward+o.tip) AS amount,'预计代拿报酬',
-        COALESCE(o."acceptedAt",o."createdAt") AS "createdAt",NULL,'estimated',NULL
+        COALESCE(o."acceptedAt",o."createdAt") AS "createdAt",NULL,'estimated',NULL,NULL
       FROM "ParcelOrder" o WHERE o."runnerId"=${userId} AND o.status IN ('accepted','delivering','delivered')
     `;
     const [list, count] = await Promise.all([
@@ -514,6 +683,14 @@ export abstract class ParcelLedger extends ParcelCouponService {
       ),
     ]);
     return { list, total: Number(count[0].n), page, pageSize: 30 };
+  }
+
+  private lockPayee(
+    tx: Tx,
+    account: { campusId: string; role: string; payee: string },
+  ) {
+    const { campusId, role, payee } = account;
+    return tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${JSON.stringify({ campusId, role, payee })}))::text`;
   }
 
   async bills(campusId: string, page = 1) {
@@ -528,13 +705,31 @@ export abstract class ParcelLedger extends ParcelCouponService {
       }),
       this.db.parcelBill.count({ where }),
     ]);
+    const sources = await this.db.parcelBill.findMany({
+      where: { differenceBillId: { in: list.map((bill) => bill.id) } },
+      select: {
+        id: true,
+        differenceBillId: true,
+        period: true,
+        payable: true,
+        transferAmount: true,
+      },
+    });
     return {
       list: list.map((bill) => {
-        if (bill.role !== 'campus') return bill;
+        const differenceSources = sources
+          .filter((s) => s.differenceBillId === bill.id)
+          .map((s) => ({
+            id: s.id,
+            period: s.period,
+            amount: s.payable - s.transferAmount!,
+          }));
+        if (bill.role !== 'campus') return { ...bill, differenceSources };
         const oldAdvance = Math.max(0, -bill.carryIn),
           outstandingAdvance = Math.max(0, -bill.carryOut);
         return {
           ...bill,
+          differenceSources,
           advanceAdded: Math.max(0, outstandingAdvance - oldAdvance),
           advanceRecovered: Math.max(0, oldAdvance - outstandingAdvance),
           outstandingAdvance,
@@ -552,6 +747,12 @@ export abstract class ParcelLedger extends ParcelCouponService {
     actor: string,
     reference: string,
     result: string = 'paid',
+    payment: {
+      actualAmount?: unknown;
+      attemptId?: unknown;
+      expectedPayable?: unknown;
+      reconciled?: unknown;
+    } = {},
   ) {
     if (
       typeof reference !== 'string' ||
@@ -560,110 +761,235 @@ export abstract class ParcelLedger extends ParcelCouponService {
       !['paid', 'processing', 'failed'].includes(result)
     )
       throw new BadRequestException('请填写实际付款凭证或查询依据、核实结果');
-    return this.db.$transaction(async (tx) => {
-      if (!(await tx.parcelBill.count({ where: { id, campusId } })))
-        throw new NotFoundException('账单不存在');
-      const rows = await tx.parcelPosting.findMany({
-        where: { billId: id },
-        select: { orderId: true },
-      });
-      for (const orderId of [...new Set(rows.map((row) => row.orderId))].sort())
-        await this.lockOrder(tx, orderId);
-      await tx.$queryRaw`SELECT id FROM "ParcelBill" WHERE id = ${id} FOR UPDATE`;
-      const bill = await tx.parcelBill.findFirstOrThrow({
-        where: { id, campusId },
-      });
-      if (bill.status === result && bill.reference === reference.trim())
-        return bill;
-      if (
-        !['payable', 'processing'].includes(bill.status) ||
-        bill.payable <= 0 ||
-        bill.role === 'platform'
-      )
-        throw new BadRequestException('此账单不能登记付款');
-      if (bill.status === 'processing' && result === 'processing')
-        throw new BadRequestException('人工付款结果待核，请勿重复打款');
-      if (result === 'failed' && bill.status !== 'processing')
-        throw new BadRequestException('仅可登记已发起付款的核对结果');
-      if (bill.status !== 'processing') {
-        const grouped = await tx.parcelPosting.groupBy({
-          by: ['orderId'],
-          where: { billId: id },
-          _sum: { amount: true },
+    const transferAmount =
+      result === 'failed' ? 0 : cents(payment.actualAmount, '银行流水金额', 1);
+    if (
+      result === 'failed' &&
+      payment.actualAmount != null &&
+      payment.actualAmount !== 0
+    )
+      throw new BadRequestException('核实未到账的实付金额须为零');
+    const expected =
+      payment.expectedPayable == null
+        ? undefined
+        : cents(payment.expectedPayable, '页面应付款');
+    const attemptId = payment.attemptId;
+    if (
+      attemptId != null &&
+      (typeof attemptId !== 'string' ||
+        !attemptId.trim() ||
+        attemptId.length > 100)
+    )
+      throw new BadRequestException('付款尝试编号无效');
+    reference = reference.trim();
+    return this.db.$transaction(
+      async (tx) => {
+        const account = await tx.parcelBill.findFirst({
+          where: { id, campusId },
+          select: { campusId: true, role: true, payee: true },
         });
-        for (const row of grouped)
+        if (!account) throw new NotFoundException('账单不存在');
+        // Weekly billing locks the same payee before orders. A transfer committed
+        // across a week boundary must land in exactly one later bill.
+        await this.lockPayee(tx, account);
+        const rows = await tx.$queryRaw<{ orderId: string }[]>`
+        SELECT o.id AS "orderId" FROM "ParcelOrder" o WHERE EXISTS (
+          SELECT 1 FROM "ParcelPosting" p WHERE p."billId"=${id} AND p."orderId"=o.id
+        ) ORDER BY o.id FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM "ParcelBill" WHERE id = ${id} FOR UPDATE`;
+        const bill = await tx.parcelBill.findFirstOrThrow({
+          where: { id, campusId },
+        });
+        const sameAttempt =
+          attemptId != null && attemptId === bill.transferAttemptId;
+        const sameEvidence =
+          bill.reference === reference &&
+          bill.transferAmount === transferAmount;
+        if (
+          sameEvidence &&
+          ((result === 'paid' && bill.status === 'paid') ||
+            (sameAttempt &&
+              (bill.status === result ||
+                (result === 'failed' &&
+                  ['payable', 'no_payment'].includes(bill.status)))))
+        )
+          return bill;
+        if (bill.status === 'processing' && !sameAttempt)
+          throw new BadRequestException(
+            '当前付款尝试已变化，请刷新后核对对应银行流水',
+          );
+        if (result === 'processing' && !attemptId)
+          throw new BadRequestException(
+            '请重新打开付款登记，获取本次付款尝试编号',
+          );
+        // An old browser can replay a request even after a different attempt failed.
+        // An attempt that has ended cannot be revived by a delayed status update.
+        if (
+          bill.status !== 'processing' &&
+          bill.transferAttemptId &&
+          attemptId &&
+          (sameAttempt ||
+            (await tx.auditLog.findFirst({
+              where: {
+                entityType: 'parcelBill',
+                entityId: id,
+                action: 'parcel.bill.processing',
+                after: { path: ['attemptId'], equals: attemptId },
+              },
+              select: { id: true },
+            })))
+        )
+          throw new BadRequestException('该付款尝试已结束，请重新核对当前账单');
+        const auditAction = 'parcel.bill.' + result;
+        const previouslyPayable = (bill.issuedPayable ?? bill.payable) > 0;
+        const historicReceipt =
+          bill.status === 'paid' &&
+          bill.transferAmount == null &&
+          bill.issuedPayable != null &&
+          bill.issuedPayable > bill.payable;
+        const canRecord = historicReceipt
+          ? result === 'paid'
+          : ['payable', 'processing', 'no_payment'].includes(bill.status);
+        if (!canRecord || !previouslyPayable || bill.role === 'platform')
+          throw new BadRequestException('此账单不能登记付款');
+        if (bill.status === 'processing' && result === 'processing')
+          throw new BadRequestException('人工付款结果待核，请勿重复打款');
+        if (result === 'failed' && bill.status !== 'processing')
+          throw new BadRequestException('仅可登记已发起付款的核对结果');
+        if (result !== 'failed' && payment.reconciled !== true) {
+          const pendingAmount =
+            bill.status === 'processing' ? bill.transferAmount : null;
           if (
-            Number(row._sum.amount) > 0 &&
-            (await this.blocked(tx, row.orderId))
-          )
-            throw new BadRequestException('关联订单有未核对的金额，请刷新账单');
-      }
-      const status = result === 'failed' ? 'payable' : result;
-      const updated = await tx.parcelBill.update({
-        where: { id },
-        data: {
-          status,
-          paidAt: result === 'paid' ? new Date() : null,
-          actor,
-          reference: reference.trim(),
-        },
-      });
-      if (result === 'paid') {
-        if (bill.role === 'runner')
-          await tx.notification.create({
-            data: {
-              businessType: 'parcel',
-              userId: bill.payee,
-              type: 'settlement',
-              title: '代拿报酬已打款',
-              content:
-                bill.period +
-                ' 周账已核实付款 ¥' +
+            (expected != null && expected !== bill.payable) ||
+            transferAmount !== (pendingAmount ?? bill.payable)
+          ) {
+            throw new ConflictException(
+              '当前账单应付 ¥' +
                 (bill.payable / 100).toFixed(2) +
-                '。',
-            },
+                '，银行流水金额 ¥' +
+                (transferAmount / 100).toFixed(2) +
+                '。请复核流水，差额将计入同一收款方后续周账。',
+            );
+          }
+        }
+        if (bill.status !== 'processing' && payment.reconciled !== true) {
+          const grouped = await tx.parcelPosting.groupBy({
+            by: ['orderId'],
+            where: { billId: id },
+            _sum: { amount: true },
           });
-        return updated;
-      }
-      if (result !== 'failed') return updated;
-      // A verified failed transfer never left the account. Apply any reductions
-      // received while the bank's result was still unknown to this unpaid bill.
-      const orderIds = [...new Set(rows.map((row) => row.orderId))];
-      for (const orderId of orderIds) {
-        const order = await tx.parcelOrder.findUniqueOrThrow({
-          where: { id: orderId },
-        });
-        const changes = await tx.parcelPosting.findMany({
-          where: {
-            orderId,
-            role: bill.role,
-            payee: bill.payee,
-            billId: null,
-            amount: { lt: 0 },
+          for (const row of grouped)
+            if (
+              Number(row._sum.amount) > 0 &&
+              (await this.blocked(tx, row.orderId))
+            )
+              throw new ConflictException(
+                '关联订单有待核款项，请先核对银行流水。已实际发起或到账的转账可据实登记。',
+              );
+        }
+        const status =
+          result === 'failed'
+            ? bill.payable > 0
+              ? 'payable'
+              : 'no_payment'
+            : result;
+        const recordedAt = new Date();
+        const updated = await tx.parcelBill.update({
+          where: { id },
+          data: {
+            status,
+            paidAt: historicReceipt
+              ? bill.paidAt
+              : result === 'paid'
+                ? recordedAt
+                : null,
+            transferRecordedAt: result === 'paid' ? recordedAt : null,
+            actor: historicReceipt ? bill.actor : actor,
+            reference,
+            transferAmount,
+            transferAttemptId: attemptId ?? randomUUID(),
           },
         });
-        for (const change of changes) {
-          const applied = await this.reduceUnpaidBill(
-            tx,
-            order,
-            bill.role as keyof Net,
-            bill.payee,
-            -change.amount,
-            change.reason,
-          );
-          if (applied)
-            await tx.parcelPosting.update({
-              where: { id: change.id },
-              data: { amount: { increment: applied } },
-            });
-        }
-        const state = await tx.parcelFinanceState.findUnique({
-          where: { orderId },
+        await tx.auditLog.create({
+          data: {
+            campusId,
+            operator: actor,
+            entityType: 'parcelBill',
+            entityId: id,
+            action: auditAction,
+            before: {
+              status: bill.status,
+              payable: bill.payable,
+              transferAmount: bill.transferAmount,
+              reference: bill.reference,
+            },
+            after: {
+              status,
+              transferAmount,
+              reference,
+              attemptId: updated.transferAttemptId,
+              expectedPayable: expected ?? null,
+              reconciled: payment.reconciled === true,
+            },
+          },
         });
-        if (state?.review) await this.hold(tx, order, state.review, true);
-      }
-      return tx.parcelBill.findUniqueOrThrow({ where: { id } });
-    });
+        if (result === 'paid') {
+          if (bill.role === 'runner' && !historicReceipt)
+            await tx.notification.create({
+              data: {
+                businessType: 'parcel',
+                userId: bill.payee,
+                type: 'settlement',
+                title: '代拿报酬已打款',
+                content:
+                  bill.period +
+                  ' 周账已核实付款 ¥' +
+                  (transferAmount / 100).toFixed(2) +
+                  '。',
+              },
+            });
+          return updated;
+        }
+        if (result !== 'failed') return updated;
+        // A verified failed transfer never left the account. Apply any reductions
+        // received while the bank's result was still unknown to this unpaid bill.
+        for (const { orderId } of rows) {
+          const order = await tx.parcelOrder.findUniqueOrThrow({
+            where: { id: orderId },
+          });
+          const changes = await tx.parcelPosting.findMany({
+            where: {
+              orderId,
+              role: bill.role,
+              payee: bill.payee,
+              billId: null,
+              amount: { lt: 0 },
+            },
+          });
+          for (const change of changes) {
+            const applied = await this.reduceUnpaidBill(
+              tx,
+              order,
+              bill.role as keyof Net,
+              bill.payee,
+              -change.amount,
+              change.reason,
+            );
+            if (applied)
+              await tx.parcelPosting.update({
+                where: { id: change.id },
+                data: { amount: { increment: applied } },
+              });
+          }
+          const state = await tx.parcelFinanceState.findUnique({
+            where: { orderId },
+          });
+          if (state?.review) await this.hold(tx, order, state.review, true);
+        }
+        return tx.parcelBill.findUniqueOrThrow({ where: { id } });
+      },
+      { timeout: 30000 },
+    );
   }
 
   private async unsettledTransfer(tx: Tx, orderId: string) {
@@ -682,6 +1008,10 @@ export abstract class ParcelLedger extends ParcelCouponService {
       !state?.frozenUntil ||
       state.frozenUntil > new Date() ||
       !!state.review ||
+      state.pendingAllocation != null ||
+      (await tx.parcelOrder.count({
+        where: { id: orderId, issueStatus: 'open' },
+      })) > 0 ||
       (checkTransfers && (await this.unsettledTransfer(tx, orderId))) ||
       (await tx.parcelRefundLine.count({
         where: { orderId, status: { not: 'succeeded' } },
@@ -693,7 +1023,9 @@ export abstract class ParcelLedger extends ParcelCouponService {
     // Selection excludes blocked rows before LIMIT so a long dispute cannot starve later orders.
     const eligible = await this.db.$queryRaw<{ orderId: string }[]>`
       SELECT DISTINCT p."orderId" FROM "ParcelPosting" p JOIN "ParcelFinanceState" s ON s."orderId"=p."orderId"
+      JOIN "ParcelOrder" o ON o.id=p."orderId"
       WHERE p."eligibleAt" IS NULL AND p."billId" IS NULL AND s."frozenUntil" <= NOW() AND s.review IS NULL
+      AND s."pendingAllocation" IS NULL AND o."issueStatus" IS DISTINCT FROM 'open'
       AND NOT EXISTS (SELECT 1 FROM "ParcelRefundLine" r WHERE r."orderId"=p."orderId" AND r.status <> 'succeeded')
       AND NOT EXISTS (SELECT 1 FROM "ParcelPosting" x JOIN "ParcelBill" b ON b.id=x."billId" WHERE x."orderId"=p."orderId" AND b.status='processing')
       ORDER BY p."orderId" LIMIT 100`;
@@ -711,12 +1043,17 @@ export abstract class ParcelLedger extends ParcelCouponService {
       { campusId: string; role: string; payee: string; period: string }[]
     >`
       SELECT DISTINCT "campusId", role, payee, to_char(date_trunc('week', "eligibleAt" + interval '8 hours'), 'YYYY-MM-DD') AS period
-      FROM "ParcelPosting" WHERE "billId" IS NULL AND "eligibleAt" < ${start}
+      FROM "ParcelPosting" p WHERE "billId" IS NULL AND "eligibleAt" < ${start}
+        AND NOT EXISTS (SELECT 1 FROM "ParcelOrder" o WHERE o.id=p."orderId" AND o."issueStatus"='open')
+      UNION
+      SELECT "campusId", role, payee, to_char(date_trunc('week', "transferRecordedAt" + interval '8 hours'), 'YYYY-MM-DD') AS period
+      FROM "ParcelBill" WHERE status='paid' AND "differenceBillId" IS NULL AND "transferRecordedAt" < ${start}
+        AND "transferAmount" <> payable
       ORDER BY period, "campusId",role,payee LIMIT 100`;
     for (const group of groups)
       await this.db.$transaction(async (tx) => {
         const { period, ...account } = group;
-        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${JSON.stringify(account)}))::text`;
+        await this.lockPayee(tx, account);
         const from = new Date(period + 'T00:00:00+08:00');
         const until = new Date(+from + 7 * day);
         // A dispute or refund can be entered after a posting matures. Serialize
@@ -726,15 +1063,23 @@ export abstract class ParcelLedger extends ParcelCouponService {
           AND p.role=${account.role} AND p.payee=${account.payee} AND p."billId" IS NULL
           AND p."eligibleAt">=${from} AND p."eligibleAt"<${until}
         ) ORDER BY o.id FOR UPDATE`;
-        const items = await tx.parcelPosting.findMany({
-          where: {
-            ...account,
-            billId: null,
-            eligibleAt: { gte: from, lt: new Date(+from + 7 * day) },
-          },
-        });
-        if (!items.length) return;
-        const subtotal = items.reduce((sum, line) => sum + line.amount, 0);
+        const items = await tx.$queryRaw<{ id: string; amount: number }[]>`
+          SELECT p.id, p.amount FROM "ParcelPosting" p JOIN "ParcelOrder" o ON o.id=p."orderId"
+          WHERE p."campusId"=${account.campusId} AND p.role=${account.role} AND p.payee=${account.payee}
+            AND p."billId" IS NULL AND p."eligibleAt" >= ${from} AND p."eligibleAt" < ${until}
+            AND o."issueStatus" IS DISTINCT FROM 'open'`;
+        const differences = await tx.$queryRaw<
+          { id: string; amount: number }[]
+        >`
+          SELECT id, payable - "transferAmount" AS amount FROM "ParcelBill"
+          WHERE "campusId"=${account.campusId} AND role=${account.role} AND payee=${account.payee}
+            AND status='paid' AND "differenceBillId" IS NULL AND "transferAmount" <> payable
+            AND "transferRecordedAt">=${from} AND "transferRecordedAt"<${until} FOR UPDATE`;
+        if (!items.length && !differences.length) return;
+        const subtotal = [...items, ...differences].reduce(
+          (sum, line) => sum + line.amount,
+          0,
+        );
         const key = { campusId_role_payee: account };
         const balance = await tx.parcelPayeeBalance.upsert({
           where: key,
@@ -752,6 +1097,7 @@ export abstract class ParcelLedger extends ParcelCouponService {
             carryIn: balance.balance,
             carryOut,
             payable,
+            issuedPayable: payable,
             status:
               account.role === 'platform'
                 ? 'reconciled'
@@ -764,6 +1110,11 @@ export abstract class ParcelLedger extends ParcelCouponService {
           where: key,
           data: { balance: account.role === 'platform' ? 0 : carryOut },
         });
+        if (differences.length)
+          await tx.parcelBill.updateMany({
+            where: { id: { in: differences.map((item) => item.id) } },
+            data: { differenceBillId: bill.id },
+          });
         await tx.parcelPosting.updateMany({
           where: { id: { in: items.map((i) => i.id) } },
           data: { billId: bill.id },

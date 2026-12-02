@@ -186,7 +186,7 @@ export class PaymentsService implements OrderPayHooks {
     const creds = await this.campusCreds(campusId);
     if (!creds || creds.mchId !== trade.merchantId || creds.appId !== trade.appId)
       throw new BadRequestException('原支付商户配置已变化');
-    return this.queryWechatTrade(trade.id, creds);
+    return this.queryWechatTrade(trade.id, creds, true);
   }
 
   async dispatchParcelRefund(refundNo: string) {
@@ -975,9 +975,10 @@ export class PaymentsService implements OrderPayHooks {
   async closeWechatOrder(order: {
     orderNo: string;
     campusId: string;
+    expectedMerchantId?: string;
   }): Promise<void> {
     const creds = await this.campusCreds(order.campusId).catch(() => null);
-    if (!creds) return;
+    if (!creds || (order.expectedMerchantId && order.expectedMerchantId !== creds.mchId)) return;
     const urlPath = `/v3/pay/transactions/out-trade-no/${order.orderNo}/close`;
     const body = JSON.stringify({ mchid: creds.mchId });
     let response: Response;
@@ -1011,7 +1012,7 @@ export class PaymentsService implements OrderPayHooks {
    * 签名串的 url 必须带 query（微信 v3 规范），失败抛错由调用方决定兜底。
    * IKKRMT：凭证按订单所属组织路由（mchid 取对应商户号）。
    */
-  private async queryWechatTrade(orderNo: string, override?: WxPayCreds): Promise<WechatTrade> {
+  private async queryWechatTrade(orderNo: string, override?: WxPayCreds, verifyNotFound = false): Promise<WechatTrade> {
     const creds = override ?? await this.orderCreds(orderNo);
     if (!creds)
       throw new HttpException('微信支付未配置', HttpStatus.NOT_IMPLEMENTED);
@@ -1028,8 +1029,14 @@ export class PaymentsService implements OrderPayHooks {
     } catch {
       throw new HttpException('微信查单服务暂不可用', HttpStatus.BAD_GATEWAY);
     }
-    if (response.status === 404)
-      return { trade_state: 'NOTFOUND' }; // 微信侧无此单（未拉起过支付）
+    if (response.status === 404) {
+      if (verifyNotFound) {
+        const error = (await response.json()) as { code?: string };
+        if (error.code !== 'ORDER_NOT_EXIST')
+          throw new HttpException('微信未能确认原交易是否存在', HttpStatus.BAD_GATEWAY);
+      }
+      return { trade_state: 'NOTFOUND' };
+    }
     if (!response.ok)
       throw new HttpException(
         `微信查单失败（${response.status}）`,

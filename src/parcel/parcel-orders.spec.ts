@@ -251,6 +251,158 @@ describe('用户端快递代拿订单和实物交接', () => {
       await photos.read(proof.id, { orderId: id, actorId: buyer }),
     ).toBeTruthy();
   });
+  it('已送达后运营接管：旧凭证归档，实物重交接、重新送达后才可签收，收益仅记最终配送人', async () => {
+    const id = String((await free()).id);
+    const row = () => db.parcelOrder.findUniqueOrThrow({ where: { id } });
+    const action = (actor: string, name: string, body = {}) =>
+      orders.mutate(campusId, actor, id, name, body);
+    const operate = (name: string, body = {}) =>
+      admin.action(campusId, id, 'ops', {
+        action: name,
+        reason: '核实实物',
+        ...body,
+      });
+    const reminders = () =>
+      db.parcelEvent.count({
+        where: { orderId: id, kind: 'receipt-reminder' },
+      });
+    const timeout = new ParcelTimeoutService(db, orders);
+    const ageDelivery = () =>
+      db.parcelOrder.update({
+        where: { id },
+        data: { deliveredAt: new Date(Date.now() - 25 * 3600000) },
+      });
+
+    await action(first, 'accept');
+    const pickup = await photos.upload(first, id, 'pickup', file);
+    await action(first, 'pickup', { photo: pickup.id });
+    const oldPhoto = await photos.upload(first, id, 'delivery', file);
+    await action(first, 'deliver', { photo: oldPhoto.id });
+    await ageDelivery();
+    await timeout.sweep(campusId);
+    expect(await reminders()).toBe(1);
+
+    await operate('takeover', {
+      place: '校区服务台',
+      reference: '保管人双方当场核对',
+    });
+    expect(await row()).toMatchObject({
+      status: 'delivering',
+      runnerId: null,
+      custodianId: 'ops',
+      deliveredAt: null,
+      deliveryPhoto: null,
+      receiptRemindedAt: null,
+      pickupPhoto: pickup.id,
+      issueStatus: 'open',
+    });
+    expect(
+      (
+        await db.parcelFinanceState.findUniqueOrThrow({
+          where: { orderId: id },
+        })
+      ).review,
+    ).toContain('履约异常');
+    const history = await admin.detail(campusId, id);
+    expect(history.events.find((e) => e.kind === 'takeover')?.note).toContain(
+      oldPhoto.id,
+    );
+    expect(history.photos.map((p) => p.id)).toContain(oldPhoto.id);
+    expect((await orders.detail(campusId, buyer, id)).actions).not.toContain(
+      'confirm',
+    );
+    await expect(action(buyer, 'confirm')).rejects.toThrow('请先实际交付');
+    await expect(operate('confirm')).rejects.toThrow('实际交付');
+
+    await operate('assign', { runnerId: second });
+    await expect(
+      action(second, 'handoff-accept', { received: true }),
+    ).rejects.toThrow('实物交接');
+    await operate('handoff-ready', { reference: '服务台当面交接' });
+    await action(second, 'handoff-accept', { received: true });
+    expect(await row()).toMatchObject({
+      status: 'delivering',
+      runnerId: second,
+      custodianId: second,
+    });
+    await expect(operate('confirm')).rejects.toThrow('重新送达');
+    await expect(action(buyer, 'confirm')).rejects.toThrow('请先实际交付');
+    await expect(
+      action(second, 'verify', { code: (await row()).receiptCode }),
+    ).rejects.toThrow('请先实际交付');
+    await expect(
+      action(second, 'deliver', { photo: oldPhoto.id }),
+    ).rejects.toThrow('现场照片');
+    await expect(
+      action(first, 'deliver', { photo: oldPhoto.id }),
+    ).rejects.toThrow('当前接单人');
+
+    const proof = await photos.upload(second, id, 'delivery', file);
+    await action(second, 'deliver', { photo: proof.id });
+    expect(await row()).toMatchObject({
+      status: 'delivered',
+      deliveryPhoto: proof.id,
+    });
+    await ageDelivery();
+    await timeout.sweep(campusId);
+    await timeout.sweep(campusId);
+    expect(await reminders()).toBe(2);
+    await Promise.all([action(buyer, 'confirm'), operate('confirm')]);
+    expect(await row()).toMatchObject({
+      status: 'completed',
+      runnerId: second,
+    });
+    expect(
+      await db.parcelPosting.findMany({
+        where: { orderId: id, role: 'runner' },
+        select: { payee: true, amount: true },
+      }),
+    ).toEqual([{ payee: second, amount: 180 }]);
+    expect(
+      await db.parcelEvent.count({ where: { orderId: id, kind: 'deliver' } }),
+    ).toBe(2);
+  }, 90000);
+  it('原配送人再次接回实物时须重新拍照，不能重复使用上轮本人拍摄的送达凭证', async () => {
+    const id = String((await free()).id);
+    await orders.mutate(campusId, first, id, 'accept', {});
+    const pickup = await photos.upload(first, id, 'pickup', file);
+    await orders.mutate(campusId, first, id, 'pickup', { photo: pickup.id });
+    const old = await photos.upload(first, id, 'delivery', file);
+    await orders.mutate(campusId, first, id, 'deliver', { photo: old.id });
+    await admin.action(campusId, id, 'ops', {
+      action: 'takeover',
+      place: '服务台',
+      reason: '收回包裹',
+      reference: '线下登记',
+    });
+    await admin.action(campusId, id, 'ops', {
+      action: 'assign',
+      runnerId: first,
+      reason: '原配送人已返回',
+    });
+    await admin.action(campusId, id, 'ops', {
+      action: 'handoff-ready',
+      reason: '交给原配送人',
+      reference: '线下登记',
+    });
+    await orders.mutate(campusId, first, id, 'handoff-accept', {
+      received: true,
+    });
+    await expect(
+      orders.mutate(campusId, first, id, 'deliver', { photo: old.id }),
+    ).rejects.toThrow('现场照片');
+    const fresh = await photos.upload(first, id, 'delivery', file);
+    await orders.mutate(campusId, first, id, 'deliver', { photo: fresh.id });
+    const result = await admin.action(campusId, id, 'ops', {
+      action: 'confirm',
+      reason: '电话核实消费者本人收到',
+    });
+    expect(result).toMatchObject({
+      status: 'completed',
+      runnerId: first,
+      deliveryPhoto: fresh.id,
+    });
+  }, 60000);
   it('第10分钟出现自愿加价，原期限到时无人接单自动关单并退回原券', async () => {
     const service = new ParcelTimeoutService(db, orders);
     const waiting = await free();

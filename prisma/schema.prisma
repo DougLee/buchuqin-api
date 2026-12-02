@@ -1952,6 +1952,7 @@ model ParcelOrder {
   pickupBy DateTime?
   pickedAt DateTime?
   deliveredAt DateTime?
+  receiptRemindedAt DateTime?
   completedAt DateTime?
   closedAt DateTime?
   createdAt DateTime @default(now())
@@ -2050,6 +2051,8 @@ model ParcelRefundLine {
   reason        String
   status        String    @default("requested")
   gatewayId     String?
+  merchantRefundNo String? @unique
+  gatewayStatus String?
   attempts      Int       @default(0)
   nextCheckAt   DateTime  @default(now())
   createdAt     DateTime  @default(now())
@@ -2064,6 +2067,10 @@ model ParcelFinanceState {
   campusId         String
   targets          Json
   requestedRefund  Int       @default(0)
+  pendingAllocation Int?
+  pendingRefundPayer String?
+  pendingRefundGoodwill Boolean?
+  pendingIndependentIssue Boolean @default(false)
   campusCost       Int       @default(0)
   platformCost     Int       @default(0)
   returnVoucher    Boolean   @default(false)
@@ -2099,6 +2106,16 @@ model ParcelBill {
   carryIn     Int
   carryOut    Int
   payable     Int
+  /// Original payable before a dispute reduced an outstanding bill.
+  issuedPayable Int?
+  /// Bank amount submitted (processing), received (paid), or zero when confirmed failed.
+  transferAmount Int?
+  /// Identifies one reported transfer across pending, failed and confirmed results.
+  transferAttemptId String?
+  /// Date the bank amount was confirmed, including later verification of a historic receipt.
+  transferRecordedAt DateTime?
+  /// The later bill that settled payable minus the confirmed transfer amount.
+  differenceBillId String?
   status      String
   reference   String?
   actor       String?
@@ -2106,6 +2123,7 @@ model ParcelBill {
   createdAt   DateTime  @default(now())
   @@unique([campusId, role, payee, period])
   @@index([campusId, createdAt])
+  @@index([status, differenceBillId, transferRecordedAt])
 }
 
 model ParcelPayeeBalance {

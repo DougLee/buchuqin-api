@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
 import {
   ParcelOrdersService,
@@ -14,13 +15,51 @@ export class ParcelTimeoutService {
     readonly db: PrismaService,
     readonly orders: ParcelOrdersService,
   ) {}
+  private async expirePayments(now: Date, campusId?: string) {
+    // Leave unknown gateway results queued at their own retry time so other
+    // unpaid orders can still release their coupons.
+    const unpaid = await this.db.$queryRaw<
+      { id: string }[]
+    >`SELECT o.id FROM "ParcelOrder" o
+      WHERE o.status='pending_payment' AND o."payBy" <= ${now}
+      ${campusId ? Prisma.sql`AND o."campusId" = ${campusId}` : Prisma.empty}
+      AND NOT EXISTS (
+        SELECT 1 FROM "ParcelTrade" t WHERE t."orderId"=o.id AND t.kind='base'
+        AND t.status='pending' AND t."nextCheckAt" > ${now}
+      )
+      ORDER BY o."payBy",o.id LIMIT 100`;
+    for (const { id } of unpaid) {
+      try {
+        await this.orders.finance.checkExpiredBase(id);
+        await this.db.$transaction(async (tx) => {
+          const o = await lockedOrder(tx, id);
+          if (o.status !== 'pending_payment' || o.payBy > now) return;
+          const unknown = await tx.parcelTrade.count({
+            where: { orderId: id, kind: 'base', status: 'pending' },
+          });
+          if (!unknown)
+            await this.orders.close(tx, o, 'system', '未支付超时', {
+              cause: 'unaccepted',
+            });
+        });
+      } catch (error) {
+        this.log.warn('代拿支付时限待核对 ' + id + ' ' + (error as Error).name);
+      }
+    }
+  }
   @Cron('*/20 * * * * *')
   async sweep(campusId?: string) {
     const now = new Date();
+    await Promise.all([
+      this.expirePayments(now, campusId),
+      this.sweepFulfilment(now, campusId),
+    ]);
+  }
+
+  private async sweepFulfilment(now: Date, campusId?: string) {
     const where = {
       ...(campusId ? { campusId } : {}),
       OR: [
-        { status: 'pending_payment', payBy: { lte: now } },
         { status: 'waiting', acceptBy: { lte: now } },
         {
           status: 'waiting',
@@ -35,7 +74,7 @@ export class ParcelTimeoutService {
         {
           status: 'delivered',
           deliveredAt: { lte: new Date(+now - 86400000) },
-          events: { none: { kind: 'receipt-reminder' } },
+          receiptRemindedAt: null,
         },
       ],
     };
@@ -50,17 +89,10 @@ export class ParcelTimeoutService {
         await this.db.$transaction(async (tx) => {
           const o = await lockedOrder(tx, id),
             now = new Date();
-          if (
-            (o.status === 'waiting' && o.acceptBy! <= now) ||
-            (o.status === 'pending_payment' && o.payBy <= now)
-          ) {
-            await this.orders.close(
-              tx,
-              o,
-              'system',
-              o.status === 'waiting' ? '无人接单超时' : '未支付超时',
-              { cause: 'unaccepted' },
-            );
+          if (o.status === 'waiting' && o.acceptBy! <= now) {
+            await this.orders.close(tx, o, 'system', '无人接单超时', {
+              cause: 'unaccepted',
+            });
             return;
           }
           let kind = '',
@@ -82,6 +114,7 @@ export class ParcelTimeoutService {
           if (
             o.status === 'delivered' &&
             o.deliveredAt &&
+            !o.receiptRemindedAt &&
             +now - +o.deliveredAt >= 86400000
           ) {
             kind = 'receipt-reminder';
@@ -89,10 +122,19 @@ export class ParcelTimeoutService {
           }
           if (
             !kind ||
-            (await tx.parcelEvent.findFirst({ where: { orderId: id, kind } }))
+            (kind !== 'receipt-reminder' &&
+              (await tx.parcelEvent.findFirst({
+                where: { orderId: id, kind },
+              })))
           )
             return;
-          if (kind !== 'tip-reminder' && o.issueStatus !== 'open')
+          if (kind === 'receipt-reminder') {
+            await tx.parcelOrder.update({
+              where: { id },
+              data: { receiptRemindedAt: now },
+            });
+          }
+          if (kind !== 'tip-reminder' && o.issueStatus !== 'open') {
             await tx.parcelOrder.update({
               where: { id },
               data: {
@@ -103,6 +145,8 @@ export class ParcelTimeoutService {
                 issueRespondedAt: null,
               },
             });
+            await this.orders.finance.hold(tx, o, title);
+          }
           await event(tx, o, 'system', kind, title);
           await tx.notification.create({
             data: {

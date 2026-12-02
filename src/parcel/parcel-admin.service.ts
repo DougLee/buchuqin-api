@@ -9,6 +9,7 @@ import {
   ParcelOrdersService,
   Input,
   event,
+  hasCurrentDelivery,
   lockedOrder,
   snapshot,
 } from './parcel-orders.service';
@@ -144,6 +145,17 @@ export class ParcelAdminService {
   async action(campusId: string, id: string, actor: string, body: Input) {
     const reason = stringValue(body.reason, '核实依据或原因', 1000),
       action = String(body.action);
+    if (action === 'retry-refund') {
+      await this.finance.retryClosedRefund(
+        campusId,
+        id,
+        stringValue(body.lineId, '退款记录'),
+        actor,
+        stringValue(body.expectedRefundNo, '原退款单号'),
+        reason,
+      );
+      return this.detail(campusId, id);
+    }
     await this.db.$transaction(async (tx) => {
       let o = await lockedOrder(tx, id);
       if (o.campusId !== campusId)
@@ -210,6 +222,10 @@ export class ParcelAdminService {
           await tx.parcelOrder.update({
             where: { id },
             data: {
+              status: 'delivering',
+              deliveredAt: null,
+              deliveryPhoto: null,
+              receiptRemindedAt: null,
               custodianId: actor,
               runnerId: null,
               handoffTo: null,
@@ -220,12 +236,21 @@ export class ParcelAdminService {
               issueReason: reason,
             },
           });
+          await this.finance.hold(tx, o, reason);
           await event(
             tx,
             o,
             actor,
             'takeover',
-            [place, reason, handoffProof].join(' · '),
+            [
+              place,
+              reason,
+              handoffProof,
+              o.deliveredAt && '原送达时间 ' + o.deliveredAt.toISOString(),
+              o.deliveryPhoto && '原送达凭证 ' + o.deliveryPhoto,
+            ]
+              .filter(Boolean)
+              .join(' · '),
           );
           break;
         }
@@ -246,10 +271,19 @@ export class ParcelAdminService {
         }
         case 'confirm': {
           if (o.status === 'completed') return;
-          requireThat(
-            !!o.runnerId && ['delivering', 'delivered'].includes(o.status),
-            '请先核实已取件并已实际交付',
-          );
+          if (!hasCurrentDelivery(o)) {
+            requireThat(
+              o.status === 'delivering' &&
+                !!o.runnerId &&
+                o.runnerId === o.custodianId,
+              '请先核实已取件并已实际交付',
+            );
+            const takeover = await tx.parcelEvent.findFirst({
+              where: { orderId: id, kind: 'takeover' },
+              select: { id: true },
+            });
+            requireThat(!takeover, '接管后须由最终配送人重新送达并留证');
+          }
           await this.orders.complete(tx, o, actor, 'admin-confirm', reason);
           break;
         }
@@ -331,11 +365,17 @@ export class ParcelAdminService {
             o.status === 'completed' || o.status === 'closed',
             '请先完成或关闭订单',
           );
-          await this.finance.aftersale(tx, o, body);
-          await tx.parcelOrder.update({
-            where: { id },
-            data: { issueStatus: 'resolved' },
-          });
+          const result = await this.finance.aftersale(tx, o, body);
+          if ('unchanged' in result) break;
+          if ('review' in result) {
+            await event(tx, o, actor, 'refund-allocation-pending', reason);
+            break;
+          }
+          if (!result.keepIssue)
+            await tx.parcelOrder.update({
+              where: { id },
+              data: { issueStatus: 'resolved' },
+            });
           await event(tx, o, actor, 'refund', reason);
           break;
         }
@@ -344,6 +384,13 @@ export class ParcelAdminService {
         case 'resolve': {
           requireThat(o.issueStatus === 'open', '没有待处理异常');
           if (action === 'resolve') {
+            const finance = await tx.parcelFinanceState.findUnique({
+              where: { orderId: id },
+            });
+            requireThat(
+              finance?.pendingAllocation == null,
+              '请先核定两笔原交易的退款分配',
+            );
             await this.finance.releaseHold(tx, o);
           }
           await tx.parcelOrder.update({

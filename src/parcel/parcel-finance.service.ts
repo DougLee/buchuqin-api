@@ -15,6 +15,8 @@ import { ParcelLedger } from './parcel-finance-ledger';
 import { platformOf, settingsOf, stationHours } from './parcel-rules';
 
 const minute = 60_000;
+const refundHold = '微信原路退款未完成，须核对原交易';
+const refundReviews = [refundHold, '履约异常：' + refundHold];
 const makeTradeNo = () => 'PFT' + randomUUID().replaceAll('-', '').slice(0, 28);
 
 @Injectable()
@@ -29,7 +31,7 @@ export class ParcelFinanceService extends ParcelLedger {
     payments.registerParcelHandler({
       paid: (event) => this.onPaid(event),
       // A notification wakes the original merchant's query. Only its verified result applies.
-      refund: (id) => this.reconcileRefund(id, true),
+      refund: (no) => this.onRefundNotice(no),
     });
   }
 
@@ -116,6 +118,7 @@ export class ParcelFinanceService extends ParcelLedger {
       await this.payments.closeWechatOrder({
         orderNo: previous.id,
         campusId: previous.campusId,
+        expectedMerchantId: previous.merchantId,
       });
       event = await this.payments.parcelTradeState(previous.campusId, previous);
     }
@@ -264,12 +267,15 @@ export class ParcelFinanceService extends ParcelLedger {
         where: { id: trade.orderId },
       });
       const now = new Date();
+      const paidAt = new Date(event.success_time || '');
+      if (!Number.isFinite(+paidAt))
+        throw new BadRequestException('微信支付成功时间待核对');
       const effective =
         trade.kind === 'base'
-          ? await this.validBase(tx, order, now)
+          ? await this.validBase(tx, order, paidAt)
           : trade.kind === 'tip' &&
             trade.status !== 'expired' &&
-            this.validTip(order, now);
+            this.validTip(order, paidAt);
       await tx.parcelTrade.update({
         where: { id: no },
         data: {
@@ -284,8 +290,8 @@ export class ParcelFinanceService extends ParcelLedger {
           where: { id: order.id },
           data: {
             status: 'waiting',
-            effectiveAt: now,
-            acceptBy: new Date(+now + 15 * minute),
+            effectiveAt: paidAt,
+            acceptBy: new Date(+paidAt + 15 * minute),
           },
         });
       } else if (effective) {
@@ -351,15 +357,25 @@ export class ParcelFinanceService extends ParcelLedger {
         .catch(() => this.log.warn('代拿支付订阅通知未送达'));
   }
 
-  private async reconcileTrade(trade: ParcelTrade) {
-    const event = await this.payments.parcelTradeState(trade.campusId, trade);
-    if (event.trade_state === 'SUCCESS') return this.onPaid(event);
+  private async reconcileTrade(trade: ParcelTrade, lease: Date) {
     const age = Date.now() - trade.expiresAt.getTime();
+    let event = await this.payments.parcelTradeState(trade.campusId, trade);
+    if (trade.kind === 'base' && age >= 0 && event.trade_state === 'NOTPAY') {
+      await this.payments.closeWechatOrder({
+        orderNo: trade.id,
+        campusId: trade.campusId,
+        expectedMerchantId: trade.merchantId,
+      });
+      // The customer can finish paying between the first query and close.
+      event = await this.payments.parcelTradeState(trade.campusId, trade);
+    }
+    if (event.trade_state === 'SUCCESS') return this.onPaid(event);
     const final =
       ['CLOSED', 'REVOKED', 'PAYERROR'].includes(event.trade_state || '') ||
-      (age > 3 * 86400000 && event.trade_state === 'NOTFOUND');
+      (event.trade_state === 'NOTFOUND' &&
+        age >= (trade.kind === 'base' ? minute : 3 * 86400000));
     await this.db.parcelTrade.updateMany({
-      where: { id: trade.id, status: 'pending' },
+      where: { id: trade.id, status: 'pending', nextCheckAt: lease },
       data: final
         ? {
             status: 'expired',
@@ -368,14 +384,167 @@ export class ParcelFinanceService extends ParcelLedger {
               ? { kind: 'retired_tip_' + trade.id }
               : {}),
           }
-        : { nextCheckAt: new Date(Date.now() + (age > 0 ? 30 : 1) * minute) },
+        : {
+            nextCheckAt: new Date(
+              Date.now() + (age > 0 && trade.kind !== 'base' ? 30 : 1) * minute,
+            ),
+          },
     });
   }
 
-  private async reconcileRefund(id: string, notify = false) {
+  private async checkTrade(trade: ParcelTrade) {
+    const lease = new Date(Date.now() + minute);
+    const claim = await this.db.parcelTrade.updateMany({
+      where: {
+        id: trade.id,
+        status: 'pending',
+        nextCheckAt: trade.nextCheckAt,
+      },
+      data: { nextCheckAt: lease },
+    });
+    if (!claim.count) return;
+    try {
+      await this.reconcileTrade(trade, lease);
+    } catch {
+      await this.db.parcelTrade.updateMany({
+        where: { id: trade.id, status: 'pending', nextCheckAt: lease },
+        data: { nextCheckAt: new Date(Date.now() + 5 * minute) },
+      });
+    }
+  }
+
+  async checkExpiredBase(orderId: string) {
+    const trade = await this.db.parcelTrade.findFirst({
+      where: { orderId, kind: 'base', status: 'pending' },
+    });
+    if (trade && (!trade.nextCheckAt || trade.nextCheckAt <= new Date()))
+      await this.checkTrade(trade);
+  }
+
+  async retryClosedRefund(
+    campusId: string,
+    orderId: string,
+    lineId: string,
+    actor: string,
+    expectedRefundNo: string,
+    reason: string,
+  ) {
+    if (
+      typeof reason !== 'string' ||
+      !reason.trim() ||
+      reason.trim().length > 1000
+    )
+      throw new BadRequestException('请填写重办退款的核实依据');
+    const original = await this.db.parcelRefundLine.findFirst({
+      where: { id: lineId, orderId },
+    });
+    if (!original) throw new NotFoundException('未找到这笔退款');
+    const trade = await this.db.parcelTrade.findFirst({
+      where: { id: original.tradeId, campusId, orderId },
+    });
+    if (!trade) throw new NotFoundException('未找到本校区的退款交易');
+    if (
+      original.status !== 'failed' ||
+      (original.merchantRefundNo ?? original.id) !== expectedRefundNo
+    )
+      throw new BadRequestException('退款状态已变化，请刷新后核对');
+    const result = await this.payments.queryWechatRefund(
+      expectedRefundNo,
+      campusId,
+      {
+        preserveUnknown: true,
+        expectedMerchantId: trade.merchantId,
+      },
+    );
+    if (result.status === 'SUCCESS') {
+      // Record the already-issued refund through the same idempotent path as its notification.
+      await this.onRefundNotice(expectedRefundNo);
+      throw new BadRequestException('原商户显示退款已成功，请刷新核对');
+    }
+    if (
+      result.status !== 'CLOSED' ||
+      !result.refundId ||
+      (original.gatewayId && result.refundId !== original.gatewayId)
+    )
+      throw new BadRequestException('原商户尚未确认该笔退款已关闭，不能重办');
+    return this.db.$transaction(async (tx) => {
+      await this.lockOrder(tx, orderId);
+      const refundNo = 'PFR' + randomUUID().replaceAll('-', '').slice(0, 28);
+      const changed = await tx.parcelRefundLine.updateMany({
+        where: {
+          id: lineId,
+          status: 'failed',
+          attempts: original.attempts,
+          updatedAt: original.updatedAt,
+          merchantRefundNo: original.merchantRefundNo,
+        },
+        data: {
+          status: 'requested',
+          merchantRefundNo: refundNo,
+          gatewayId: null,
+          gatewayStatus: null,
+          attempts: 0,
+          nextCheckAt: new Date(),
+        },
+      });
+      if (!changed.count)
+        throw new BadRequestException('退款状态已变化，请刷新后核对');
+      await tx.auditLog.create({
+        data: {
+          campusId,
+          operator: actor,
+          entityType: 'parcelRefund',
+          entityId: lineId,
+          action: 'parcel.refund.retry',
+          before: {
+            merchantRefundNo: expectedRefundNo,
+            gatewayId: result.refundId,
+            gatewayStatus: result.status,
+          },
+          after: {
+            merchantRefundNo: refundNo,
+            orderId,
+            tradeId: trade.id,
+            amount: original.amount,
+            reason: reason.trim(),
+          },
+        },
+      });
+      await tx.parcelEvent.create({
+        data: {
+          orderId,
+          actorId: actor,
+          kind: 'retry-refund',
+          note: reason.trim(),
+        },
+      });
+      return { id: lineId, merchantRefundNo: refundNo, status: 'requested' };
+    });
+  }
+
+  private async onRefundNotice(refundNo: string) {
+    const line = await this.db.parcelRefundLine.findFirst({
+      where: {
+        OR: [
+          { id: refundNo, merchantRefundNo: null },
+          { merchantRefundNo: refundNo },
+        ],
+      },
+      select: { id: true },
+    });
+    if (line) await this.reconcileRefund(line.id, true, refundNo);
+  }
+
+  private async reconcileRefund(
+    id: string,
+    notify = false,
+    notifiedNo?: string,
+  ) {
     const started = new Date();
     const line = await this.db.parcelRefundLine.findUnique({ where: { id } });
     if (!line || line.status === 'succeeded') return;
+    const refundNo = line.merchantRefundNo ?? line.id;
+    if (notifiedNo && notifiedNo !== refundNo) return;
     if (!notify && line.nextCheckAt > started) return;
     // A refunded delta follows earlier deltas against the same trade only after their result is known.
     if (
@@ -389,7 +558,12 @@ export class ParcelFinanceService extends ParcelLedger {
     )
       return;
     const won = await this.db.parcelRefundLine.updateMany({
-      where: { id, status: line.status, updatedAt: line.updatedAt },
+      where: {
+        id,
+        status: line.status,
+        attempts: line.attempts,
+        merchantRefundNo: line.merchantRefundNo,
+      },
       data: {
         status: 'processing',
         nextCheckAt: new Date(+started + minute),
@@ -407,16 +581,20 @@ export class ParcelFinanceService extends ParcelLedger {
           trade.id,
           trade.amount,
           line.amount,
-          line.id,
+          refundNo,
           line.reason,
           trade.campusId,
           trade.merchantId,
         );
       } else {
-        result = await this.payments.queryWechatRefund(id, trade.campusId, {
-          preserveUnknown: true,
-          expectedMerchantId: trade.merchantId,
-        });
+        result = await this.payments.queryWechatRefund(
+          refundNo,
+          trade.campusId,
+          {
+            preserveUnknown: true,
+            expectedMerchantId: trade.merchantId,
+          },
+        );
         if (
           result.status === 'NOTFOUND' &&
           !line.gatewayId &&
@@ -427,16 +605,27 @@ export class ParcelFinanceService extends ParcelLedger {
             trade.id,
             trade.amount,
             line.amount,
-            line.id,
+            refundNo,
             line.reason,
             trade.campusId,
             trade.merchantId,
           );
         }
       }
+      if (
+        line.gatewayId &&
+        result.refundId &&
+        line.gatewayId !== result.refundId
+      )
+        throw new Error('微信退款回执编号与原退款不一致');
     } catch {
       await this.db.parcelRefundLine.updateMany({
-        where: { id, status: 'processing' },
+        where: {
+          id,
+          status: 'processing',
+          attempts: line.attempts + 1,
+          merchantRefundNo: line.merchantRefundNo,
+        },
         data: {
           status: 'unknown',
           nextCheckAt: new Date(
@@ -451,7 +640,12 @@ export class ParcelFinanceService extends ParcelLedger {
       const current = await tx.parcelRefundLine.findUniqueOrThrow({
         where: { id },
       });
-      if (current.status === 'succeeded') return;
+      if (
+        current.status === 'succeeded' ||
+        current.merchantRefundNo !== line.merchantRefundNo ||
+        current.attempts !== line.attempts + 1
+      )
+        return;
       const status =
         result.status === 'SUCCESS' && result.refundId
           ? 'succeeded'
@@ -462,6 +656,7 @@ export class ParcelFinanceService extends ParcelLedger {
         where: { id },
         data: {
           status,
+          gatewayStatus: result.status,
           ...(result.refundId ? { gatewayId: result.refundId } : {}),
           nextCheckAt: new Date(
             Date.now() + (status === 'failed' ? 24 * 60 : 1) * minute,
@@ -472,6 +667,14 @@ export class ParcelFinanceService extends ParcelLedger {
         where: { id: line.orderId },
       });
       if (status === 'succeeded') {
+        const pending = await tx.parcelRefundLine.count({
+          where: { orderId: order.id, status: { not: 'succeeded' } },
+        });
+        if (!pending)
+          await tx.parcelFinanceState.updateMany({
+            where: { orderId: order.id, review: { in: refundReviews } },
+            data: { review: null },
+          });
         await this.restoreVoucher(tx, order);
         await tx.notification.create({
           data: {
@@ -485,9 +688,24 @@ export class ParcelFinanceService extends ParcelLedger {
           },
         });
       }
-      if (status === 'failed')
-        await this.hold(tx, order, '微信原路退款未完成，须核对原交易');
+      if (status === 'failed') {
+        const state = await this.state(tx, order);
+        if (!state.review || refundReviews.includes(state.review))
+          await this.hold(tx, order, refundHold, true);
+      }
     });
+  }
+
+  private dueRefunds(now: Date) {
+    return this.db.$queryRaw<
+      { id: string }[]
+    >`SELECT r.id FROM "ParcelRefundLine" r
+      WHERE r.status <> 'succeeded' AND r."nextCheckAt" <= ${now}
+      AND NOT EXISTS (
+        SELECT 1 FROM "ParcelRefundLine" prior WHERE prior."tradeId" = r."tradeId"
+        AND prior.cumulative < r.cumulative AND prior.status <> 'succeeded'
+      )
+      ORDER BY r."nextCheckAt", r.id LIMIT 50`;
   }
 
   @Cron('*/30 * * * * *')
@@ -498,21 +716,8 @@ export class ParcelFinanceService extends ParcelLedger {
       orderBy: { nextCheckAt: 'asc' },
       take: 40,
     });
-    for (const trade of trades) {
-      try {
-        await this.reconcileTrade(trade);
-      } catch {
-        await this.db.parcelTrade.updateMany({
-          where: { id: trade.id, status: 'pending' },
-          data: { nextCheckAt: new Date(+now + 5 * minute) },
-        });
-      }
-    }
-    const lines = await this.db.parcelRefundLine.findMany({
-      where: { status: { not: 'succeeded' }, nextCheckAt: { lte: now } },
-      orderBy: { nextCheckAt: 'asc' },
-      take: 50,
-    });
+    for (const trade of trades) await this.checkTrade(trade);
+    const lines = await this.dueRefunds(now);
     for (const line of lines) {
       try {
         await this.reconcileRefund(line.id);

@@ -3,6 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../database/prisma.service';
 import { PaymentsService, WechatTrade } from '../payments/payments.service';
 import { ParcelFinanceService } from './parcel-finance.service';
+import { ParcelConfigService } from './parcel-config.service';
+import { ParcelOrdersService } from './parcel-orders.service';
+import { ParcelTimeoutService } from './parcel-timeout.service';
+import { ParcelAdminService } from './parcel-admin.service';
 
 describe('代拿资金、两笔微信交易和四方结算', () => {
   jest.setTimeout(90000);
@@ -23,6 +27,9 @@ describe('代拿资金、两笔微信交易和四方结算', () => {
     applyWechatRefund: jest.fn(),
   };
   const f = new ParcelFinanceService(db, gateway as unknown as PaymentsService);
+  const config = new ParcelConfigService(db);
+  const orders = new ParcelOrdersService(db, config, f);
+  const admin = new ParcelAdminService(db, orders, config, f);
   const platform = {
     enabled: true,
     campusCouponBps: 7000,
@@ -68,6 +75,7 @@ describe('代拿资金、两笔微信交易和四方结算', () => {
   const paid = (id: string, amount: number): WechatTrade => ({
     out_trade_no: id,
     transaction_id: 'tx-' + id,
+    success_time: new Date().toISOString(),
     trade_state: 'SUCCESS',
     appid: 'app',
     mchid: 'merchant',
@@ -126,7 +134,9 @@ describe('代拿资金、两笔微信交易和四方结算', () => {
         select: { id: true },
       });
       const orderFilter = { orderId: { in: orders.map((o) => o.id) } };
+      await db.auditLog.deleteMany({ where: { campusId } });
       await db.parcelEvent.deleteMany({ where: orderFilter });
+      await db.auditLog.deleteMany({ where: { campusId } });
       await db.parcelPosting.deleteMany({ where: { campusId } });
       await db.parcelBill.deleteMany({ where: { campusId } });
       await db.parcelPayeeBalance.deleteMany({ where: { campusId } });
@@ -213,6 +223,349 @@ describe('代拿资金、两笔微信交易和四方结算', () => {
       (await db.parcelVoucher.findUniqueOrThrow({ where: { id: voucher.id } }))
         .status,
     ).toBe('available');
+  });
+
+  const financeTrade = (
+    orderId: string,
+    status: 'paid' | 'pending',
+    expiresAt = new Date(),
+  ) =>
+    db.parcelTrade.create({
+      data: {
+        id: 'PFT' + randomUUID(),
+        orderId,
+        campusId,
+        kind: 'base',
+        status,
+        amount: 1000,
+        merchantId: 'merchant',
+        appId: 'app',
+        expiresAt,
+        nextCheckAt: new Date(0),
+      },
+    });
+
+  it('超时关单先查原商户，支付中的券继续锁定，查实截止前到账沿用微信生效时间', async () => {
+    const timeout = new ParcelTimeoutService(
+      db,
+      new ParcelOrdersService(db, new ParcelConfigService(db), f),
+    );
+    const deadline = new Date(Date.now() - 120000);
+    const template = await f.createCoupon(campusId, {
+      name: '核对支付保留券',
+      amount: 100,
+      minSpend: 0,
+      stock: 1,
+      perUser: 1,
+      public: true,
+      startsAt: new Date(Date.now() - 86400000).toISOString(),
+      endsAt: new Date(Date.now() + 86400000).toISOString(),
+    });
+    const voucher = await f.claim(buyerId, campusId, template.id);
+    const o = await seed({
+      payBy: deadline,
+      fee: 1100,
+      discount: 100,
+      couponId: voucher.id,
+    });
+    await f.lockCoupon(db, o);
+    const t = await financeTrade(o.id, 'pending', deadline);
+    gateway.parcelTradeState.mockResolvedValueOnce({
+      trade_state: 'USERPAYING',
+    });
+    await timeout.sweep(campusId);
+    expect(
+      (await db.parcelOrder.findUniqueOrThrow({ where: { id: o.id } })).status,
+    ).toBe('pending_payment');
+    expect(
+      (await db.parcelVoucher.findUniqueOrThrow({ where: { id: voucher.id } }))
+        .status,
+    ).toBe('locked');
+    await db.parcelTrade.update({
+      where: { id: t.id },
+      data: { nextCheckAt: new Date(0) },
+    });
+    const successAt = new Date(+deadline - 1000);
+    const receipt = {
+      ...paid(t.id, 1000),
+      success_time: successAt.toISOString(),
+    };
+    gateway.parcelTradeState
+      .mockResolvedValueOnce({ trade_state: 'NOTPAY' })
+      .mockResolvedValueOnce(receipt);
+    await timeout.sweep(campusId);
+    expect(gateway.closeWechatOrder).toHaveBeenCalledWith({
+      orderNo: t.id,
+      campusId,
+      expectedMerchantId: 'merchant',
+    });
+    await f.onPaid(receipt);
+    expect(
+      await db.parcelOrder.findUniqueOrThrow({ where: { id: o.id } }),
+    ).toMatchObject({
+      status: 'waiting',
+      effectiveAt: successAt,
+      acceptBy: new Date(+successAt + 900000),
+    });
+    expect(
+      (await db.parcelVoucher.findUniqueOrThrow({ where: { id: voucher.id } }))
+        .status,
+    ).toBe('used');
+    expect(
+      await db.parcelEvent.count({ where: { orderId: o.id, kind: 'paid' } }),
+    ).toBe(1);
+    expect(await db.parcelRefundLine.count({ where: { orderId: o.id } })).toBe(
+      0,
+    );
+  });
+
+  it('真实支付在截止后则退回，网关超时先保留订单，明确未付才关闭', async () => {
+    const timeout = new ParcelTimeoutService(
+      db,
+      new ParcelOrdersService(db, new ParcelConfigService(db), f),
+    );
+    const deadline = new Date(Date.now() - 120000);
+    const o = await seed({ payBy: deadline });
+    const t = await financeTrade(o.id, 'pending', deadline);
+    await expect(
+      f.onPaid({ ...paid(t.id, 1000), success_time: undefined }),
+    ).rejects.toThrow('成功时间');
+    await f.onPaid({
+      ...paid(t.id, 1000),
+      success_time: new Date(+deadline + 1000).toISOString(),
+    });
+    expect(
+      (await db.parcelOrder.findUniqueOrThrow({ where: { id: o.id } })).status,
+    ).toBe('closed');
+    expect(
+      (await db.parcelRefundLine.findFirstOrThrow({ where: { orderId: o.id } }))
+        .amount,
+    ).toBe(1000);
+    const pending = await seed({ payBy: deadline });
+    const original = await financeTrade(pending.id, 'pending', deadline);
+    gateway.parcelTradeState.mockRejectedValueOnce(
+      new Error('offline timeout'),
+    );
+    await timeout.sweep(campusId);
+    expect(
+      (await db.parcelOrder.findUniqueOrThrow({ where: { id: pending.id } }))
+        .status,
+    ).toBe('pending_payment');
+    await db.parcelTrade.update({
+      where: { id: original.id },
+      data: { nextCheckAt: new Date(0) },
+    });
+    gateway.parcelTradeState.mockResolvedValueOnce({ trade_state: 'CLOSED' });
+    await timeout.sweep(campusId);
+    expect(
+      (await db.parcelOrder.findUniqueOrThrow({ where: { id: pending.id } }))
+        .status,
+    ).toBe('closed');
+  });
+
+  it('仅允许原商户已核实 CLOSED 的退款重办；并发重办、旧通知和新号成功均幂等', async () => {
+    const order = await seed({
+      status: 'completed',
+      runnerId,
+      completedAt: new Date(),
+    });
+    await financeTrade(order.id, 'paid');
+    await tx((client) => f.onCompleted(client, order));
+    await tx((client) =>
+      f.aftersale(client, order, {
+        amount: 200,
+        payer: 'platform',
+        reason: '核定退二元',
+      }),
+    );
+    const line = await db.parcelRefundLine.findFirstOrThrow({
+      where: { orderId: order.id },
+    });
+    const oldId = 'gw-old-' + line.id;
+    gateway.applyWechatRefund.mockResolvedValueOnce({
+      status: 'ABNORMAL',
+      refundId: oldId,
+    });
+    await f['reconcileRefund'](line.id);
+    const retry = () =>
+      f.retryClosedRefund(
+        campusId,
+        order.id,
+        line.id,
+        'finance',
+        line.id,
+        '核对原商户',
+      );
+    gateway.queryWechatRefund.mockResolvedValueOnce({
+      status: 'ABNORMAL',
+      refundId: oldId,
+    });
+    await expect(retry()).rejects.toThrow('尚未确认');
+    gateway.queryWechatRefund.mockResolvedValueOnce({ status: 'NOTFOUND' });
+    await expect(retry()).rejects.toThrow('尚未确认');
+    gateway.queryWechatRefund.mockResolvedValue({
+      status: 'CLOSED',
+      refundId: oldId,
+    });
+    const approvals = await Promise.allSettled([retry(), retry()]);
+    expect(
+      approvals.filter((result) => result.status === 'fulfilled'),
+    ).toHaveLength(1);
+    const renewed = await db.parcelRefundLine.findUniqueOrThrow({
+      where: { id: line.id },
+    });
+    expect(renewed.amount).toBe(200);
+    expect(renewed.merchantRefundNo).toMatch(/^PFR/);
+    expect(renewed.merchantRefundNo).not.toBe(line.id);
+    const calls = gateway.queryWechatRefund.mock.calls.length;
+    await f['onRefundNotice'](line.id);
+    expect(gateway.queryWechatRefund.mock.calls.length).toBe(calls);
+    const newId = 'gw-new-' + line.id;
+    gateway.applyWechatRefund.mockResolvedValueOnce({
+      status: 'PROCESSING',
+      refundId: newId,
+    });
+    await f['reconcileRefund'](line.id);
+    expect(gateway.applyWechatRefund).toHaveBeenLastCalledWith(
+      renewed.tradeId,
+      1000,
+      200,
+      renewed.merchantRefundNo,
+      '核定退二元',
+      campusId,
+      'merchant',
+    );
+    gateway.queryWechatRefund.mockResolvedValue({
+      status: 'SUCCESS',
+      refundId: newId,
+    });
+    await Promise.all([
+      f['onRefundNotice'](renewed.merchantRefundNo!),
+      f['onRefundNotice'](renewed.merchantRefundNo!),
+    ]);
+    expect(
+      (await db.parcelRefundLine.findUniqueOrThrow({ where: { id: line.id } }))
+        .status,
+    ).toBe('succeeded');
+    expect(
+      await db.notification.count({
+        where: { orderId: order.id, type: 'refund' },
+      }),
+    ).toBe(1);
+    expect(
+      (
+        await db.parcelFinanceState.findUniqueOrThrow({
+          where: { orderId: order.id },
+        })
+      ).review,
+    ).toBeNull();
+    expect(
+      await db.parcelEvent.count({
+        where: { orderId: order.id, kind: 'retry-refund', actorId: 'finance' },
+      }),
+    ).toBe(1);
+    expect(
+      await db.auditLog.count({
+        where: { entityId: line.id, action: 'parcel.refund.retry' },
+      }),
+    ).toBe(1);
+    expect(
+      await db.parcelRefundLine.count({ where: { orderId: order.id } }),
+    ).toBe(1);
+    gateway.queryWechatRefund.mockReset();
+  });
+
+  it('退款状态核对保留同一订单已有的履约待核原因', async () => {
+    const order = await seed({
+      status: 'completed',
+      runnerId,
+      completedAt: new Date(),
+    });
+    await financeTrade(order.id, 'paid');
+    await tx((client) => f.onCompleted(client, order));
+    await tx((client) =>
+      f.aftersale(client, order, {
+        amount: 200,
+        payer: 'platform',
+        reason: '核定退款',
+      }),
+    );
+    await tx((client) => f.hold(client, order, '收件人反馈破损'));
+    const line = await db.parcelRefundLine.findFirstOrThrow({
+      where: { orderId: order.id },
+    });
+    const refundId = 'gw-' + line.id;
+    gateway.applyWechatRefund.mockResolvedValueOnce({
+      status: 'ABNORMAL',
+      refundId,
+    });
+    await f['reconcileRefund'](line.id);
+    gateway.queryWechatRefund.mockResolvedValueOnce({
+      status: 'SUCCESS',
+      refundId,
+    });
+    await f['onRefundNotice'](line.id);
+    expect(
+      (await db.parcelRefundLine.findUniqueOrThrow({ where: { id: line.id } }))
+        .status,
+    ).toBe('succeeded');
+    expect(
+      (
+        await db.parcelFinanceState.findUniqueOrThrow({
+          where: { orderId: order.id },
+        })
+      ).review,
+    ).toBe('履约异常：收件人反馈破损');
+  });
+
+  it('有50条阻塞差额时独立退款仍可被首批调度，前序成功才放行下一条', async () => {
+    const firstOrder = await seed(),
+      otherOrder = await seed();
+    const prior = await financeTrade(firstOrder.id, 'paid'),
+      other = await financeTrade(otherOrder.id, 'paid');
+    const threshold = new Date('2002-01-02T00:00:00Z');
+    const blocked = Array.from({ length: 51 }, (_, i) => ({
+      id: randomUUID(),
+      orderId: firstOrder.id,
+      tradeId: prior.id,
+      amount: 1,
+      cumulative: i + 1,
+      reason: '隔离调度',
+      status: i === 0 ? 'failed' : 'requested',
+      nextCheckAt: new Date(i === 0 ? +threshold + 60000 : +threshold - 60000),
+    }));
+    const ready = {
+      id: randomUUID(),
+      orderId: otherOrder.id,
+      tradeId: other.id,
+      amount: 1,
+      cumulative: 1,
+      reason: '独立退款',
+      nextCheckAt: threshold,
+    };
+    await db.parcelRefundLine.createMany({ data: [...blocked, ready] });
+    const selected = await f['dueRefunds'](threshold);
+    expect(selected.map((row) => row.id)).toContain(ready.id);
+    expect(selected.some((row) => blocked.some((b) => b.id === row.id))).toBe(
+      false,
+    );
+    gateway.applyWechatRefund.mockResolvedValueOnce({
+      status: 'SUCCESS',
+      refundId: 'gw-independent',
+    });
+    await f['reconcileRefund'](ready.id);
+    expect(
+      (await db.parcelRefundLine.findUniqueOrThrow({ where: { id: ready.id } }))
+        .status,
+    ).toBe('succeeded');
+    await db.parcelRefundLine.update({
+      where: { id: blocked[0].id },
+      data: { status: 'succeeded' },
+    });
+    const next = await f['dueRefunds'](threshold);
+    expect(next.filter((row) => blocked.some((b) => b.id === row.id))).toEqual([
+      { id: blocked[1].id },
+    ]);
   });
 
   it('以原交易核对生效，抢单在先时加价迟到退回，重复通知幂等', async () => {
@@ -412,6 +765,24 @@ describe('代拿资金、两笔微信交易和四方结算', () => {
     });
     expect(state.review).toBe(null);
     expect(state.requestedRefund).toBe(500);
+    await expect(
+      tx((t) =>
+        f.aftersale(t, closed, {
+          amount: 500,
+          reason: '原分配重试',
+          allocations: { base: 400, tip: 100 },
+        }),
+      ),
+    ).resolves.toMatchObject({ unchanged: true });
+    await expect(
+      tx((t) =>
+        f.aftersale(t, closed, {
+          amount: 500,
+          reason: '试图重写原分配',
+          allocations: { base: 350, tip: 150 },
+        }),
+      ),
+    ).rejects.toThrow('不能重写');
     expect(
       await db.parcelRefundLine.count({ where: { tradeId: baseId } }),
     ).toBe(1);
@@ -510,13 +881,34 @@ describe('代拿资金、两笔微信交易和四方结算', () => {
       });
     }
     await tx((t) => f.onCompleted(t, o));
-    await tx((t) =>
-      f.aftersale(t, o, {
-        amount: 300,
-        payer: 'platform',
-        reason: '先核定总额',
-      }),
+    const pending = await admin.action(campusId, o.id, 'ops', {
+      action: 'refund',
+      amount: 300,
+      payer: 'platform',
+      reason: '先核定总额',
+    });
+    expect(pending.issueStatus).toBe('open');
+    expect(pending.finance?.pendingAllocation).toBe(300);
+    expect(pending.events.map((e) => e.kind)).toContain(
+      'refund-allocation-pending',
     );
+    expect((await admin.list(campusId, { issue: 'open', q: o.id })).total).toBe(
+      1,
+    );
+    await expect(
+      admin.action(campusId, o.id, 'ops', {
+        action: 'resolve',
+        reason: '分配未核',
+      }),
+    ).rejects.toThrow('先核定');
+    await expect(
+      admin.action(campusId, o.id, 'ops', {
+        action: 'refund',
+        amount: 0,
+        payer: 'platform',
+        reason: '重复提交',
+      }),
+    ).rejects.toThrow('不能低于');
     expect(
       (
         await db.parcelFinanceState.findUniqueOrThrow({
@@ -527,13 +919,18 @@ describe('代拿资金、两笔微信交易和四方结算', () => {
     expect(await db.parcelRefundLine.count({ where: { orderId: o.id } })).toBe(
       0,
     );
-    await tx((t) =>
-      f.aftersale(t, o, {
-        amount: 300,
-        payer: 'platform',
-        reason: '已核对分笔',
-        allocations: { base: 250, tip: 50 },
-      }),
+    const allocated = await admin.action(campusId, o.id, 'ops', {
+      action: 'refund',
+      amount: 300,
+      payer: 'platform',
+      reason: '已核对分笔',
+      allocations: { base: 250, tip: 50 },
+    });
+    expect(allocated.issueStatus).toBe('resolved');
+    expect(allocated.finance?.pendingAllocation).toBeNull();
+    expect(allocated.refunds).toHaveLength(2);
+    expect((await admin.list(campusId, { issue: 'open', q: o.id })).total).toBe(
+      0,
     );
     await tx((t) =>
       f.aftersale(t, o, { amount: 1200, full: true, reason: '追加全退' }),
@@ -545,6 +942,231 @@ describe('代拿资金、两笔微信交易和四方结算', () => {
       50, 150, 250, 750,
     ]);
     expect(all.reduce((sum, r) => sum + r.amount, 0)).toBe(1200);
+  });
+  async function twoPaymentOrder() {
+    const order = await seed({
+      tip: 200,
+      status: 'completed',
+      runnerId,
+      completedAt: new Date(),
+    });
+    await financeTrade(order.id, 'paid');
+    await db.parcelTrade.create({
+      data: {
+        id: randomUUID(),
+        orderId: order.id,
+        campusId,
+        kind: 'tip',
+        status: 'paid',
+        amount: 200,
+        merchantId: 'merchant',
+        appId: 'app',
+        expiresAt: new Date(),
+      },
+    });
+    await tx((client) => f.onCompleted(client, order));
+    return order;
+  }
+
+  it('重放旧退款或首次请求零元部分退均不会关掉后来独立反馈；部分转服务全退仍调账', async () => {
+    const order = await seed({
+      status: 'completed',
+      runnerId,
+      completedAt: new Date(),
+    });
+    await financeTrade(order.id, 'paid');
+    await tx((client) => f.onCompleted(client, order));
+    const refund = (amount: number, extras: Record<string, unknown> = {}) =>
+      admin.action(campusId, order.id, 'ops', {
+        action: 'refund',
+        amount,
+        payer: 'platform',
+        reason: '核实退款',
+        ...extras,
+      });
+    await orders.mutate(campusId, buyerId, order.id, 'report', {
+      reason: '实物问题一',
+    });
+    expect((await refund(0)).issueStatus).toBe('open');
+    expect(
+      await db.parcelEvent.count({
+        where: { orderId: order.id, kind: 'refund' },
+      }),
+    ).toBe(0);
+    const partial = await refund(1000, { goodwill: true });
+    expect(partial.finance?.targets).toMatchObject({
+      runner: 600,
+      platform: -900,
+    });
+    const line = partial.refunds[0];
+    gateway.applyWechatRefund.mockResolvedValueOnce({
+      status: 'SUCCESS',
+      refundId: 'gw-' + line.id,
+    });
+    await f['reconcileRefund'](line.id);
+    await orders.mutate(campusId, buyerId, order.id, 'report', {
+      reason: '新反馈：外包装破损',
+    });
+    const repost = await refund(1000, { goodwill: true });
+    expect(repost.issueStatus).toBe('open');
+    expect(repost.finance?.review).toContain('外包装破损');
+    expect(
+      repost.events.filter((event) => event.kind === 'refund'),
+    ).toHaveLength(1);
+    expect(repost.refunds).toHaveLength(1);
+    const full = await refund(1000, { full: true });
+    expect(full.finance?.targets).toEqual({
+      runner: 0,
+      station: 0,
+      campus: 0,
+      platform: 0,
+    });
+    expect(full.finance?.returnVoucher).toBe(true);
+    expect(full.refunds).toHaveLength(1);
+    await orders.mutate(campusId, buyerId, order.id, 'report', {
+      reason: '全退之后的新反馈',
+    });
+    expect((await refund(1000, { full: true })).issueStatus).toBe('open');
+  });
+
+  it('待分配保留首次核定承担方；后来履约反馈在补分配及微信退款后继续冻结', async () => {
+    const order = await twoPaymentOrder();
+    const action = (body: Record<string, unknown>) =>
+      admin.action(campusId, order.id, 'ops', {
+        action: 'refund',
+        amount: 300,
+        reason: '按核定补分配',
+        ...body,
+      });
+    const initial = await action({ payer: 'runner' });
+    expect(initial.finance).toMatchObject({
+      pendingRefundPayer: 'runner',
+      pendingRefundGoodwill: false,
+      pendingIndependentIssue: false,
+    });
+    await orders.mutate(campusId, buyerId, order.id, 'report', {
+      reason: '新反馈：包裹损坏',
+    });
+    const args = { allocations: { base: 200, tip: 100 } };
+    await expect(action({ ...args, payer: 'platform' })).rejects.toThrow(
+      '原核定',
+    );
+    await expect(action({ ...args, goodwill: true })).rejects.toThrow('原核定');
+    const repeat = await action({ payer: 'runner' });
+    expect(repeat.issueReason).toBe('新反馈：包裹损坏');
+    expect(
+      repeat.events.filter((e) => e.kind === 'refund-allocation-pending'),
+    ).toHaveLength(1);
+    const allocated = await action(args);
+    expect(allocated.issueStatus).toBe('open');
+    expect(allocated.finance).toMatchObject({
+      pendingAllocation: null,
+      pendingIndependentIssue: true,
+      pendingRefundPayer: null,
+      pendingRefundGoodwill: null,
+      targets: { runner: 500, station: 100, campus: 200, platform: 100 },
+    });
+    expect(allocated.finance?.review).toContain('包裹损坏');
+    for (const line of allocated.refunds) {
+      gateway.applyWechatRefund.mockResolvedValueOnce({
+        status: 'SUCCESS',
+        refundId: 'gw-' + line.id,
+      });
+      await f['reconcileRefund'](line.id);
+    }
+    await db.parcelFinanceState.update({
+      where: { orderId: order.id },
+      data: { frozenUntil: new Date(0) },
+    });
+    expect(await f['blocked'](db, order.id)).toBe(true);
+    const completed = await admin.action(campusId, order.id, 'ops', {
+      action: 'resolve',
+      reason: '已核实实物反馈',
+    });
+    expect(completed.finance?.pendingIndependentIssue).toBe(false);
+    expect(await f['blocked'](db, order.id)).toBe(false);
+  });
+
+  it('旧待分配单需主动核定关怀和责任，已核定的平台关怀可不重传口径', async () => {
+    const order = await twoPaymentOrder();
+    const action = (body: Record<string, unknown>) =>
+      admin.action(campusId, order.id, 'ops', {
+        action: 'refund',
+        amount: 300,
+        reason: '核定来源',
+        ...body,
+      });
+    await action({ payer: 'station' });
+    await db.parcelFinanceState.update({
+      where: { orderId: order.id },
+      data: { pendingRefundPayer: null, pendingRefundGoodwill: null },
+    });
+    const args = { allocations: { base: 250, tip: 50 } };
+    await expect(
+      action({ ...args, payer: 'platform', goodwill: false }),
+    ).rejects.toThrow('历史');
+    await expect(
+      action({ ...args, confirmLiability: true, goodwill: false }),
+    ).rejects.toThrow('承担方');
+    const repaired = await action({ confirmLiability: true, goodwill: true });
+    expect(repaired.finance).toMatchObject({
+      pendingRefundPayer: 'platform',
+      pendingRefundGoodwill: true,
+    });
+    await expect(
+      action({ ...args, payer: 'platform', goodwill: false }),
+    ).rejects.toThrow('原核定');
+    const complete = await action(args);
+    expect(complete.issueStatus).toBe('resolved');
+    expect(complete.finance?.targets).toEqual({
+      runner: 800,
+      station: 100,
+      campus: 200,
+      platform: -200,
+    });
+  });
+
+  it('自动异常在确认收货后继续阻断到期与出账，运营结案后解冻', async () => {
+    const past = new Date(Date.now() - 8 * 86400000);
+    const order = await seed({
+      status: 'delivered',
+      runnerId,
+      custodianId: runnerId,
+      pickedAt: past,
+      deliveredAt: past,
+      deliveryPhoto: '交付凭证',
+    });
+    await new ParcelTimeoutService(db, orders).sweep(campusId);
+    expect((await admin.detail(campusId, order.id)).issueStatus).toBe('open');
+    await orders.mutate(campusId, buyerId, order.id, 'confirm', {});
+    await db.parcelFinanceState.update({
+      where: { orderId: order.id },
+      data: { frozenUntil: past, review: null },
+    }); // 历史自动异常曾经没有财务冻结标记。
+    await f['matureAndBill']();
+    const where = { orderId: order.id };
+    const frozen = await db.parcelPosting.findMany({ where });
+    expect(frozen.length).toBeGreaterThan(0);
+    expect(
+      frozen.every((p) => p.eligibleAt === null && p.billId === null),
+    ).toBe(true);
+    // 已经计入上周待结算、尚未出账的历史记录同样受阻。
+    await db.parcelPosting.updateMany({ where, data: { eligibleAt: past } });
+    await f['matureAndBill']();
+    expect(
+      await db.parcelPosting.count({
+        where: { ...where, billId: { not: null } },
+      }),
+    ).toBe(0);
+    await db.parcelPosting.updateMany({ where, data: { eligibleAt: null } });
+    await admin.action(campusId, order.id, 'ops', {
+      action: 'resolve',
+      reason: '已核实实际签收',
+    });
+    await f['matureAndBill']();
+    expect(
+      await db.parcelPosting.count({ where: { ...where, eligibleAt: null } }),
+    ).toBe(0);
   });
   it('校区关停后未付单迟到到账只退款，原待接单仍可完成已有有效加价', async () => {
     const unpaid = await seed();
@@ -662,9 +1284,16 @@ describe('代拿资金、两笔微信交易和四方结算', () => {
       'finance',
       '银行流水一',
       'processing',
+      { actualAmount: 600, attemptId: 'spec-bank-transfer' },
     );
-    await f.recordPayment(campusId, bill.id, 'finance', '银行流水一', 'paid');
-    await f.recordPayment(campusId, bill.id, 'finance', '银行流水一', 'paid');
+    await f.recordPayment(campusId, bill.id, 'finance', '银行流水一', 'paid', {
+      actualAmount: 600,
+      attemptId: 'spec-bank-transfer',
+    });
+    await f.recordPayment(campusId, bill.id, 'finance', '银行流水一', 'paid', {
+      actualAmount: 600,
+      attemptId: 'spec-bank-transfer',
+    });
     await tx((t) =>
       f.aftersale(t, o, { amount: 1000, full: true, reason: '完成后全额退款' }),
     );

@@ -76,6 +76,51 @@ describe('代拿微信支付/退款业务分流', () => {
       },
     };
   }
+  it('关单查原商户仅将明确的 ORDER_NOT_EXIST 视作未创建', async () => {
+    const localMerchant = {
+      campus: { findUnique: () => ({ organizationId: org.id }) },
+      organization: {
+        findUnique: () => ({
+          ...org,
+          wxAppId: 'mock-app',
+          wxSecret: 'mock-secret',
+          mchId: 'mock-merchant',
+          serialNo: 'mock-serial',
+          privateKey: keys.privateKey,
+          notifyDomain: 'https://example.invalid',
+        }),
+      },
+    };
+    const payments = new PaymentsService(
+      localMerchant as unknown as PrismaService,
+      {} as BusinessService,
+    );
+    const trade = {
+      id: 'PFTtest',
+      merchantId: 'mock-merchant',
+      appId: 'mock-app',
+    };
+    const request = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        Response.json({ code: 'ROUTE_NOT_FOUND' }, { status: 404 }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ code: 'ORDER_NOT_EXIST' }, { status: 404 }),
+      );
+    await expect(payments.parcelTradeState('campus', trade)).rejects.toThrow(
+      '未能确认',
+    );
+    await expect(payments.parcelTradeState('campus', trade)).resolves.toEqual({
+      trade_state: 'NOTFOUND',
+    });
+    await payments.closeWechatOrder({
+      campusId: 'campus',
+      orderNo: trade.id,
+      expectedMerchantId: 'another-merchant',
+    });
+    expect(request).toHaveBeenCalledTimes(2);
+  });
   it('签名验过且成功的代拿交易只交由代拿资金服务', async () => {
     const event = {
       trade_state: 'SUCCESS',

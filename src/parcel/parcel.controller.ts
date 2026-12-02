@@ -92,10 +92,9 @@ export class ParcelController {
   @Get('earnings') async earnings(
     @Req() r: AuthRequest,
     @Query('page') page?: string,
+    @Query('view') view?: string,
   ) {
-    return ok(
-      await this.finance.earnings(r.user.id, Math.max(1, Number(page) || 1)),
-    );
+    return ok(await this.finance.earnings(r.user.id, Number(page), view));
   }
   @Post('photos')
   @UseInterceptors(imageUpload)

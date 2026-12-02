@@ -219,6 +219,12 @@ export class ParcelAdminController {
         r.user.id,
         stringValue(b.reference, '付款凭证'),
         b.status,
+        {
+          attemptId: b.attemptId,
+          actualAmount: b.actualAmount,
+          expectedPayable: b.expectedPayable,
+          reconciled: b.reconciled,
+        },
       ),
     );
   }
