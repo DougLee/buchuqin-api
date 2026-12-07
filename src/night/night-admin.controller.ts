@@ -37,6 +37,8 @@ import {
   NightStoreProductAttachDto,
   NightStoreUpdateDto,
   NightCatalogImportDto,
+  NightCatalogSyncDto,
+  NightCatalogBatchStatusDto,
   NightReviewDto,
   NightInventoryReviewDto,
   NightReasonDto,
@@ -102,6 +104,14 @@ export class NightAdminController {
 
   /* ---------- 店铺管理 ---------- */
 
+  private assertAssignmentCampus(req: AuthRequest, campusId: string) {
+    // The guard computes platform for this exact operation. Campus grants apply
+    // only in the account's currently selected campus.
+    const ctx = this.ctx(req);
+    if (!ctx.super && !ctx.platform && campusId !== ctx.campusId)
+      throw new ForbiddenException('无该校区夜店负责人管理权限');
+  }
+
   @Post('stores')
   @ApiOperation({ summary: '建店（校区+楼栋+佣金比例+绑定楼长）' })
   async createStore(
@@ -110,6 +120,7 @@ export class NightAdminController {
   ) {
     if (!body.campusId) body.campusId = await this.campusScope(req);
     else await this.campusScope(req, body.campusId);
+    if (body.managerStaffId) this.assertAssignmentCampus(req, body.campusId);
     return ok(
       await this.service.createStore(req.user.id, body),
       '夜宵店已创建',
@@ -123,7 +134,8 @@ export class NightAdminController {
     @Param('id') id: string,
     @Body() body: NightStoreUpdateDto,
   ) {
-    await this.guardStoreCampus(req, id);
+    const campusId = await this.guardStoreCampus(req, id);
+    if (body.managerStaffId !== undefined) this.assertAssignmentCampus(req, campusId);
     return ok(await this.service.updateStore(req.user.id, id, body), '已更新');
   }
 
@@ -239,8 +251,7 @@ export class NightAdminController {
 
   @Get('catalog/candidates')
   @ApiOperation({
-    summary:
-      '夜宵导入候选（IKTVVJ：官方库全部可售行，含历史行；排除组织行与本校区夜主档已导入；IKTWMM 补 categoryId 过滤）',
+    summary: '夜宵导入候选（source=campus 从本校区选品，缺省为官方库）',
   })
   async catalogCandidates(
     @Req() req: AuthRequest,
@@ -249,8 +260,17 @@ export class NightAdminController {
     @Query('campus') campus?: string,
     @Query('page') page?: string,
     @Query('pageSize') pageSize?: string,
+    @Query('source') source?: string,
+    @Query('barcode') barcode?: string,
   ) {
     const campusId = await this.campusScope(req, campus);
+    if (source === 'campus') {
+      return ok(await this.inventory.campusCatalogCandidates(campusId, {
+        keyword, categoryId, page, pageSize, barcode,
+      }));
+    }
+    if (source !== undefined && source !== 'official')
+      throw new BadRequestException('无效的夜宵商品来源');
     // 类别字典来自全部候选，而非当前页或当前校区类别。
     const rows = await this.inventory.catalogCandidates(
       keyword,
@@ -273,13 +293,25 @@ export class NightAdminController {
     @Body() body: NightCatalogImportDto,
   ) {
     const campusId = await this.campusScope(req, body.campusId);
-    return ok(
-      await this.inventory.importCatalog(
-        req.user.id,
-        campusId,
-        body.productIds,
-      ),
-    );
+    const { source, productIds } = body;
+    const result = source === 'campus'
+      ? await this.inventory.importCampusCatalog(req.user.id, campusId, productIds)
+      : await this.inventory.importCatalog(req.user.id, campusId, productIds);
+    return ok(result);
+  }
+
+  @Post('catalog/sync-on-sale')
+  @ApiOperation({ summary: '将本校区在售商品补充到夜宵商品库' })
+  async syncOnSaleCatalog(@Req() req: AuthRequest, @Body() body: NightCatalogSyncDto) {
+    const campusId = await this.campusScope(req, body.campusId);
+    return ok(await this.inventory.syncOnSaleCampusCatalog(req.user.id, campusId));
+  }
+
+  @Post('catalog/batch-status')
+  @ApiOperation({ summary: '批量设置本校区夜宵商品上下架状态' })
+  async batchCatalogStatus(@Req() req: AuthRequest, @Body() body: NightCatalogBatchStatusDto) {
+    const campusId = await this.campusScope(req, body.campusId);
+    return ok(await this.service.batchCatalogStatus(req.user.id, campusId, body.productIds, body.status));
   }
 
   @Get('stock-orders')
@@ -661,7 +693,7 @@ export class NightAdminController {
 
   private async guardStoreCampus(req: AuthRequest, storeId: string) {
     const campusId = await this.service.storeCampus(storeId);
-    await this.campusScope(req, campusId);
+    return this.campusScope(req, campusId);
   }
 
   private async guardCatalogCampus(req: AuthRequest, productId: string) {

@@ -9,8 +9,8 @@
 | `/admin/night/stock-orders` | `keyword` 单号/商品/楼栋/楼长/说明；`storeId`；`status`；`from/to` |
 | `/admin/night/inventory-reports` | 同备货；另有 `kind=loss/stocktake/receipt-shortage/order-loss`，`status=pending/approved/rejected` |
 
-`catalog` 分页响应增加 `categories: [{id,name}]`，只返回当前校区有夜宵商品的分类。仓库可用库存沿用共享仓库的 `stock − lockedStock` 口径；夜宵审核已扣减 `stock` 预留，不重复扣减 `nightReservedStock`，未关联仓库单独筛选。`store-products` 返回扁平楼栋商品行：楼栋、楼长、分类、条码、夜宵售价、可售库存、冻结库存、历史货值、校区许可和楼长上架状态。冻结部分的占用保存在申报单中，不能用当前售价直接计算历史押金占用。
+`catalog` 分页响应增加 `categories: [{id,name}]`，只返回当前校区有夜宵商品的分类。共享仓的 `stock` 表示可用库存，已扣除白天订单锁定和夜宵备货预留。夜宵新申请提交时预留，未关联仓库单独筛选。`store-products` 返回扁平楼栋商品行，包含楼栋、楼长、分类、条码、夜宵售价、可售库存、冻结库存、历史货值、校区许可和楼长上架状态。冻结部分的占用保存在申报单中，并按历史货值计算。
 
 日期为 `YYYY-MM-DD`，包含北京时间开始日00:00至结束日23:59:59.999，非法日期或起止倒置返回400。备货/申报先按校区、状态、日期和关键词过滤，再返回最近500条；后台对这些匹配结果分页。
 
-配送商品池 `/night-rider/night/stock/pool` 增加 `barcode` 和 `categoryName`，用于本地搜索与分类。筛选只影响展示，不清空已选商品或改变服务端额度校验。
+配送商品池 `/night-rider/night/stock/pool` 的 `barcode` 和 `categoryName` 用于搜索与分类，`warehouseProductId` 用于对关联同一共享仓商品的选项合并限量。

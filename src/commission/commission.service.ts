@@ -1,3 +1,4 @@
+import { dayManagerForBuilding } from '../common/day-manager';
 import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
@@ -180,26 +181,11 @@ export class CommissionService {
     // IKRSIX #112：rate 模式下楼长系（building-manager/intern-building-manager）
     // 都可记提成（见习楼长独立扛楼的校区同样吃比例）；per-order 模式维持
     // 现状只认正式楼长。
-    const manager =
-      dims.buildingId || dims.buildingName
-        ? await tx.staff.findFirst({
-            where: {
-              campusId: String(order.campusId),
-              role: rateMode
-                ? { in: ['building-manager', 'intern-building-manager'] }
-                : 'building-manager',
-              status: { not: 'deleted' },
-              ...(dims.buildingId
-                ? {
-                    OR: [
-                      { buildingId: dims.buildingId },
-                      { building: dims.buildingName ?? '' },
-                    ],
-                  }
-                : { building: dims.buildingName ?? '' }),
-            },
-          })
-        : null;
+    const managerWhere = dayManagerForBuilding(String(order.campusId), dims.buildingId, dims.buildingName, rateMode);
+    const customerPickup = (order.package as JsonMap | null)?.lastMileMode === 'customer-pickup';
+    const manager = managerWhere && !customerPickup
+      ? await tx.staff.findFirst({ where: managerWhere, orderBy: [{ role: 'asc' }, { id: 'asc' }] })
+      : null;
     const targets = [
       ...new Set([order.riderId, manager?.id].filter(Boolean)),
     ] as string[];

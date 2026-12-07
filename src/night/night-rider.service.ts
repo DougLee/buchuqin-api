@@ -1,10 +1,12 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
+import { isFormalManagerRole } from '../auth/staff-roles';
 import { campusOrganizationId } from '../common/organization';
 import { nightOpeningAllowed } from './night-opening.service';
 import { nightAccess, hasCampusNightHistory } from '../common/night-access';
@@ -44,28 +46,33 @@ export class NightRiderService {
       where: { id: staffId },
       include: { campus: true },
     });
-    if (!staff) throw new NotFoundException('员工不存在');
+    if (!staff || staff.status === 'deleted') throw new NotFoundException('员工不存在');
     const campus = staff.campus;
     const enabled = (await nightAccess(this.db, campus.id)).enabled;
     const dayClosed =
       campus.manualClosed || inNightWindow(campus.closeStart, campus.closeEnd);
-    const store = ['building-manager', 'intern-building-manager'].includes(
-      staff.role,
-    )
+    const store = isFormalManagerRole(staff.role)
       ? await this.db.nightStore.findFirst({
           where: { managerStaffId: staffId, campusId: staff.campusId },
         })
       : null;
     const nightWindow = store ? await nightOpeningAllowed(this.db, store, campus) : false;
     const hasNightHistory = !!store && !enabled && await hasCampusNightHistory(this.db, campus.id, staff.id);
+    const dayDuty = staff.role !== 'building-manager' || staff.dayDuty !== false;
+    const canManageNightStore = enabled && staff.role === 'building-manager' && Boolean(store);
+    const useNightWorkspace = canManageNightStore && (!dayDuty || (store?.status === 'open' && nightWindow));
     return {
       staffId: staff.id,
       staffRole: staff.role,
-      // 工作台手动切换仅向已绑定夜宵店的正式楼长开放。
-      canSwitchWorkspace: enabled && staff.role === 'building-manager' && Boolean(store),
+      campusId: staff.campusId,
+      buildingId: staff.buildingId,
+      nightStoreId: store?.id ?? null,
+      dayDuty,
+      canManageNightStore,
+      canSwitchWorkspace: dayDuty && canManageNightStore,
       nightEnabled: enabled,
       hasNightHistory,
-      mode: store?.status === 'open' && nightWindow && staff.role === 'building-manager' ? 'night' : !dayClosed ? 'day' : 'rest',
+      mode: useNightWorkspace ? 'night' : dayDuty && !dayClosed ? 'day' : 'rest',
       hasNightStore: Boolean(store),
       campusName: campus.name,
       nightStartAt: enabled ? campus.nightStartAt : null,
@@ -91,11 +98,8 @@ export class NightRiderService {
 
   private async myStore(staffId: string) {
     const staff = await this.db.staff.findUnique({ where: { id: staffId } });
-    if (
-      !staff ||
-      !['building-manager', 'intern-building-manager'].includes(staff.role)
-    )
-      throw new NotFoundException('楼长账号不存在');
+    if (!staff || !isFormalManagerRole(staff.role))
+      throw new ForbiddenException('仅正式楼长可管理夜宵店');
     const store = await this.db.nightStore.findFirst({
       where: { managerStaffId: staffId, campusId: staff.campusId },
       include: {
@@ -184,6 +188,7 @@ export class NightRiderService {
       staff.openid,
       payerAppId,
       targetTier,
+      staffId,
     );
   }
 
@@ -218,9 +223,8 @@ export class NightRiderService {
   }
 
   /**
-   * 免费备货申请：按历史货值及在途、冻结占用校验押金额度，只创建备货单
-   * 并预占额度。校区审核预留共享仓库存，整单出库后由楼长确认实收，
-   * 实收才增加楼长库存；少收差异转报损，审核通过后释放对应额度。
+   * 备货申请提交即预留共享仓库存和押金额度。校区审核出库后由楼长确认实收入库。
+   * 少收差异转报损，审核通过后释放对应额度。
    */
   async createStockOrder(staffId: string, dto: NightStockOrderDto) {
     return this.inventory.createStockOrder(staffId, dto);
@@ -249,7 +253,7 @@ export class NightRiderService {
     return this.db.$transaction(async tx => {
       const store = await this.inventory.lockStore(tx, initial.id, staffId);
       const staff = await tx.staff.findUnique({ where: { id: staffId }, select: { role: true, campusId: true } });
-      if (!staff || !['building-manager', 'intern-building-manager'].includes(staff.role) || staff.campusId !== store.campusId) throw new NotFoundException('经营资格已变化，请刷新');
+      if (!staff || !isFormalManagerRole(staff.role) || staff.campusId !== store.campusId) throw new ForbiddenException('仅正式楼长可管理夜宵店');
       if (store.status === 'suspended') throw new BadRequestException('店铺已被平台停业，请联系运营');
       if (action === 'pause' && store.status !== 'open') throw new BadRequestException('当前不是营业中状态');
       if (action === 'resume' && store.status !== 'paused') throw new BadRequestException('当前不是暂停状态');

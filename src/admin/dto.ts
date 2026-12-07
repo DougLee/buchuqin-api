@@ -38,6 +38,27 @@ export class LookupBarcodeDto {
   barcode!: string;
 }
 
+export class InventoryTxnQueryDto {
+  @IsOptional() @IsString() campus?: string;
+  @IsOptional() @IsString() productId?: string;
+  @IsOptional() @IsString() keyword?: string;
+  @IsOptional() @IsString() page?: string;
+  @IsOptional() @IsString() pageSize?: string;
+  @IsOptional() @IsString() productName?: string;
+  @IsOptional() @IsString() type?: string;
+  @IsOptional() @IsString() operator?: string;
+
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  @IsDateString({ strict: true })
+  start?: string;
+
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  @IsDateString({ strict: true })
+  end?: string;
+}
+
 /** 校区从官方商品库导入（IKAJSO）：官方库商品 id 数组，批量多选。 */
 export class ImportProductsDto {
   @IsArray()
@@ -578,6 +599,8 @@ const STAFF_ROLES = [
   'parttime-rider',
 ] as const;
 export class CreateStaffDto {
+  @IsOptional() @IsBoolean() dayDuty?: boolean;
+  @IsOptional() @IsString() @MinLength(1) nightStoreId?: string | null;
   @IsString() @MaxLength(20) name!: string;
   @IsIn(STAFF_ROLES) role!: string;
   @IsString() @MaxLength(20) staffNo!: string;
@@ -592,6 +615,12 @@ export class CreateStaffDto {
   @IsOptional() @IsString() campusId?: string;
 }
 export class UpdateStaffDto {
+  @IsOptional() @IsBoolean() confirmDuties?: boolean;
+  @IsOptional() @IsBoolean() expectedDayDuty?: boolean;
+  @IsOptional() @IsString() @MinLength(1) expectedDayBuildingId?: string | null;
+  @IsOptional() @IsString() @MinLength(1) expectedNightStoreId?: string | null;
+  @IsOptional() @IsBoolean() dayDuty?: boolean;
+  @IsOptional() @IsString() @MinLength(1) nightStoreId?: string | null;
   @IsOptional() @IsString() @MaxLength(20) name?: string;
   @IsOptional()
   @IsIn(STAFF_ROLES)

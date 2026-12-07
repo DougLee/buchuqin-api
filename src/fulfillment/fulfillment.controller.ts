@@ -14,6 +14,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { StaffIdentityGuard } from '../auth/staff-identity.guard';
 import type { AuthRequest } from '../auth/jwt-auth.guard';
+import { isAnyManagerRole } from '../auth/staff-roles';
 import { ok } from '../common/api-response';
 import { paginate } from '../common/pagination';
 import { FulfillmentService } from './fulfillment.service';
@@ -114,8 +115,8 @@ export class FulfillmentController {
     @Query('buildingId') buildingId?: string,
   ) {
     const id = this.auth(r);
-    // 抢单池仅配送员角色（IK8W5U）；楼长的接货视图走 GET /fulfillment/tasks。
-    if (r.user.role === 'building-manager')
+    // 抢单池仅配送员角色（IK8W5U）；正式楼长与实习楼长统一走 GET /fulfillment/tasks。
+    if (isAnyManagerRole(r.user.role))
       throw new ForbiddenException('抢单池仅配送员可用');
     return ok(await this.service.availableTasks(id, buildingId));
   }

@@ -28,6 +28,7 @@ export class NightStoreCreateDto {
 }
 
 export class NightStoreUpdateDto {
+  @IsOptional() @IsString() expectedManagerStaffId?: string | null;
   /** suspended 停业 / closed 打烊（恢复走楼长开店） */
   @IsOptional() @IsIn(['closed', 'suspended']) status?: string;
   /** 换楼长：传新 Staff id（解绑重绑）；传 null=解绑（招募中） */
@@ -49,7 +50,7 @@ export class NightCatalogCreateDto {
   @IsOptional() @IsBoolean() featured?: boolean;
   @IsOptional() @IsInt() @Min(0) @Max(9999) featuredSort?: number;
   @IsOptional() @IsString() subtitle?: string;
-  /** 缺省自动挂本校区「夜宵专供」隐藏分类 */
+  /** 新实物商品必选；匹配到校区商品时由其分类决定。 */
   @IsOptional() @IsString() categoryId?: string;
   @IsOptional() @IsString() @MinLength(1) @MaxLength(20) retailUnit?: string;
   @IsOptional() @IsString() barcode?: string;
@@ -169,12 +170,25 @@ export class NightStockItemDto {
 
 export class NightCatalogImportDto {
   @IsOptional() @IsString() campusId?: string;
+  @IsOptional() @IsIn(['campus', 'official']) source?: 'campus' | 'official';
   @IsArray()
   @ArrayMinSize(1)
   @ArrayMaxSize(100)
   @IsString({ each: true })
   productIds!: string[];
 }
+
+export class NightCatalogSyncDto {
+  @IsOptional() @IsString() @MinLength(1) campusId?: string;
+}
+
+export class NightCatalogBatchStatusDto extends NightCatalogSyncDto {
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(500)
+  @IsString({ each: true }) @MinLength(1, { each: true })
+  productIds!: string[];
+  @IsIn(['on-sale', 'off-sale']) status!: 'on-sale' | 'off-sale';
+}
+
 export class NightReviewDto {
   @IsBoolean() approved!: boolean;
   @IsString() @MaxLength(500) reason!: string;

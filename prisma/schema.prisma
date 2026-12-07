@@ -539,9 +539,11 @@ model Product {
    * 夜宵统一售价（各校区独立一行，同校区统一价），资料（图/名/规格）供
    * NightProduct 楼栋行引用。与白天业务完全隔离：白天 C 端读路径
    * （home/listProducts/秒杀/推荐/详情/搜索/加购）与后台白天商品列表一律
-   * nightCatalog=false 过滤；夜宵行默认挂「夜宵专供」隐藏分类双保险。
+   * nightCatalog=false 过滤；已关联校区实物的夜宵行沿用其校区分类。
    */
   nightCatalog       Boolean               @default(false)
+  /// 标记从校区实物行导入的夜宵资料；其来源通过 warehouseProductId 追溯。
+  nightImportedFromCampus Boolean           @default(false)
   /// 夜宵渠道副本关联的校区实物 SKU；渠道行不另记仓库库存。
   warehouseProductId String?
   warehouseProduct   Product? @relation("NightWarehouse", fields: [warehouseProductId], references: [id])
@@ -651,6 +653,7 @@ model Product {
 
   nightCatalogProducts NightProduct[]
   @@unique([campusId, barcode])
+  @@index([warehouseProductId])
 }
 
 /**
@@ -1193,6 +1196,10 @@ model Staff {
    * 一条；匹配键（unionid, gzhAppId），权威数据源。
    */
   gzhBindings         StaffGzhBinding[]
+  /// 是否承担白天履约。夜店职责由 NightStore.managerStaffId 指定。
+  dayDuty             Boolean              @default(true)
+  /// Existing formal night managers retain their former day eligibility until reviewed.
+  dutyReviewPending Boolean @default(false)
   buildingId          String?
   buildingRef         Building?            @relation(fields: [buildingId], references: [id])
   building            String
@@ -1750,7 +1757,7 @@ model NightCommissionTxn {
   @@index([settleBatch])
 }
 
-/// 楼长备货申请：申请占额度、校区审核预留、出库后一次确认实收。
+/// 楼长备货申请：提交预占额度及仓库库存，审核出库后一次确认实收。
 model NightStockOrder {
   id             String     @id @default(cuid())
   storeId        String
@@ -1763,6 +1770,8 @@ model NightStockOrder {
   totalValue     Int
   /// 未收货预占。少收部分转入收货损耗报告，待审核才释放。
   heldValue      Int @default(0)
+  /// 新单提交时预留；存量单在审核通过时预留。
+  reservedOnRequest Boolean @default(false)
   /// requested / approved / shipped / received / rejected / cancelled；completed 为历史一步制单。
   status         String     @default("requested")
   reason         String @default("")
@@ -1849,7 +1858,7 @@ model NightDepositOrder {
   wxTransactionId String?
   /// 目标押金档位（分，留痕：50000/100000/…）
   targetTier Int
-  /// pending 待支付 / paid 已到账 / closed 已关闭（超时未付）
+  /// pending 待支付 / paid 已到账 / closed 本地被替代、仍需核对 / gateway-closed 已核实未付款终结
   status     String     @default("pending")
   paidAt     DateTime?
   createdAt  DateTime   @default(now())

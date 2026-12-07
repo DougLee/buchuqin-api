@@ -1,3 +1,4 @@
+import { dayManagerForBuilding } from '../common/day-manager';
 import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { PrismaService } from '../database/prisma.service';
@@ -230,19 +231,16 @@ export class NotificationsService {
       .replace('Z', '+08:00');
   }
 
-  /**
-   * 楼长企微关键节点推送（预留）：企微自建应用凭证 + 员工 userid 映射均未就绪，
-   * env 不齐时静默跳过。TODO(企微集成 issue)：Staff 增加 wecomUserId 字段后正式启用。
-   */
-  async wecomToStaff(staffNo: string, text: string): Promise<void> {
+  /** 企业微信账号按员工 ID 显式绑定，缺少绑定时跳过本渠道。 */
+  async wecomToStaff(staffId: string, text: string): Promise<void> {
     const corpId = process.env.WECOM_CORPID;
     const secret = process.env.WECOM_CORPSECRET;
     const agentId = process.env.WECOM_AGENTID;
-    if (!corpId || !secret || !agentId) {
-      this.logger.debug(`企微渠道未配置，跳过 → ${staffNo}: ${text}`);
-      return;
-    }
+    const mapping = process.env.WECOM_STAFF_USERIDS;
+    if (!corpId || !secret || !agentId || !mapping) return;
     try {
+      const receiver: unknown = JSON.parse(mapping)?.[staffId];
+      if (typeof receiver !== 'string' || !receiver.trim() || receiver.includes('|') || receiver.toLowerCase() === '@all') return;
       const tokenRes = await fetch(
         `https://qyapi.weixin.qq.com/cgi-bin/gettoken?corpid=${corpId}&corpsecret=${secret}`,
       );
@@ -252,14 +250,6 @@ export class NotificationsService {
       };
       if (!tokenBody.access_token)
         throw new Error(`gettoken ${tokenBody.errcode}`);
-      // TODO: userid 映射就绪前发到 env 配置的测试接收人，避免误发。
-      const receiver = process.env.WECOM_TEST_USERID;
-      if (!receiver) {
-        this.logger.debug(
-          `WECOM_TEST_USERID 未配置，跳过 → ${staffNo}: ${text}`,
-        );
-        return;
-      }
       const sendRes = await fetch(
         `https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token=${tokenBody.access_token}`,
         {
@@ -269,7 +259,7 @@ export class NotificationsService {
             touser: receiver,
             msgtype: 'text',
             agentid: Number(agentId),
-            text: { content: `[${staffNo}] ${text}` },
+            text: { content: text },
           }),
         },
       );
@@ -756,10 +746,14 @@ export class NotificationsService {
       const deliveryConfig = await this.deliveryWechatConfig(payload.campusId);
       if (!deliveryConfig) return;
       const staff = await this.db.staff.findUnique({
-        where: { id: payload.staffId },
+        where: {
+          id: payload.staffId, campusId: payload.campusId, role: 'building-manager',
+          nightStores: { some: { campusId: payload.campusId, orders: { some: { id: payload.orderId } } } },
+        },
         select: { id: true, openid: true, status: true, gzhOpenid: true },
       });
       if (!staff || staff.status === 'deleted') return;
+      const page = `pages/night/order-detail?id=${encodeURIComponent(payload.orderId)}`;
       const yuan = (payload.amountFen / 100).toFixed(2);
       const gzhCfg = await this.gzhConfig(payload.campusId);
       if (gzhCfg) {
@@ -780,6 +774,7 @@ export class NotificationsService {
               },
               gzhCfg,
               deliveryConfig.appId,
+              page,
             );
           } catch (error) {
             this.logger.warn(
@@ -800,7 +795,7 @@ export class NotificationsService {
             time8: { value: NotificationsService.fmtCn(new Date()) },
           },
           deliveryConfig,
-          `pages/night/order-detail?id=${encodeURIComponent(payload.orderId)}`,
+          page,
         );
       }
     } catch (error) {
@@ -837,19 +832,11 @@ export class NotificationsService {
       const buildingId = String(addr.buildingId ?? '');
       const buildingName = String(addr.buildingName ?? '');
       const room = String(addr.room ?? '');
+      const where = dayManagerForBuilding(order.campusId, buildingId, buildingName);
+      if (!where) return;
       const managers = await this.db.staff.findMany({
-        where: {
-          campusId: order.campusId,
-          role: { in: ['building-manager', 'intern-building-manager'] },
-          status: { not: 'deleted' },
-          openid: { not: null },
-          ...(buildingId
-            ? { buildingId }
-            : buildingName
-              ? { building: buildingName }
-              : {}),
-        },
-        select: { id: true, openid: true, gzhOpenid: true },
+        where,
+        select: { id: true, role: true, openid: true, gzhOpenid: true },
       });
       if (!managers.length) return;
       const data = {
@@ -867,6 +854,7 @@ export class NotificationsService {
       };
       await Promise.all(
         managers.map(async (m) => {
+          const page = `pages/task/detail?id=${encodeURIComponent(`task-${m.role}-${orderId}`)}`;
           if (gzhCfg) {
             // IKXOTD：服务号优先（绑定表 + 旧列垫片）——关注即可推、免额度；
             // 失败/未绑定回退订阅消息（与骑手派单同构）
@@ -882,6 +870,7 @@ export class NotificationsService {
                   gzhData,
                   gzhCfg,
                   deliveryConfig.appId,
+                  page,
                 );
                 return; // 服务号成功即触达，不发订阅消息
               } catch (error) {
@@ -891,11 +880,13 @@ export class NotificationsService {
               }
             }
           }
+          if (!m.openid) return;
           await this.sendStaffSubscribe(
             m.id,
-            m.openid as string,
+            m.openid,
             data,
             deliveryConfig,
+            page,
           );
         }),
       );
@@ -929,11 +920,15 @@ export class NotificationsService {
       const manager = await this.db.staff.findFirst({
         where: {
           id: order.store.managerStaffId,
+          campusId: order.store.campusId,
+          role: 'building-manager',
+          nightStores: { some: { orders: { some: { id: orderId } } } },
           status: { not: 'deleted' },
         },
         select: { id: true, openid: true, gzhOpenid: true },
       });
       if (!manager) return;
+      const page = 'pages/night/aftersales';
       const addr = (order.address ?? {}) as Record<string, unknown>;
       const data = {
         thing6: { value: '收到新的售后申请' },
@@ -956,7 +951,7 @@ export class NotificationsService {
         );
         if (bound) {
           try {
-            await this.sendGzhTemplate(bound, gzhData, gzhCfg, deliveryConfig.appId);
+            await this.sendGzhTemplate(bound, gzhData, gzhCfg, deliveryConfig.appId, page);
             return; // 服务号成功即触达，不发订阅消息
           } catch (error) {
             this.logger.warn(
@@ -971,6 +966,7 @@ export class NotificationsService {
         manager.openid,
         data,
         deliveryConfig,
+        page,
       );
     } catch (error) {
       this.logger.warn(`售后申请楼长通知失败（已忽略）: ${(error as Error).message}`);
@@ -1330,6 +1326,7 @@ export class NotificationsService {
     data: Record<string, { value: string }>,
     config: GzhWechatConfig,
     deliveryAppId: string,
+    page = 'pages/tasks/index',
   ): Promise<void> {
     const token = await this.gzhAccessToken(config);
     const res = await fetch(
@@ -1343,7 +1340,7 @@ export class NotificationsService {
           data,
           miniprogram: {
             appid: deliveryAppId,
-            pagepath: 'pages/tasks/index',
+            pagepath: page,
           },
         }),
         signal: AbortSignal.timeout(6000),

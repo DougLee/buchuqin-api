@@ -15,7 +15,9 @@ describe('NightRiderBadgeController', () => {
 
   const makeDb = (nightEnabled: boolean | null) =>
     ({
-      campus: { findUnique: jest.fn().mockResolvedValue(nightEnabled === null ? null : { nightEnabled }) },
+      campus: { findUnique: jest.fn().mockResolvedValue(nightEnabled === null ? null : { nightEnabled, organizationId: 'org' }) },
+      organization: { findUnique: jest.fn().mockResolvedValue({ nightEnabled: true, status: 'active' }) },
+      nightStore: { findFirst: jest.fn().mockResolvedValue({ id: 'store' }) },
     }) as unknown as PrismaService;
 
   const makeService = () => ({ dashboard: jest.fn().mockResolvedValue({ pendingOrders: 3 }) });
@@ -49,6 +51,15 @@ describe('NightRiderBadgeController', () => {
     const res = await ctl.dashboard(makeReq('building-manager', 'campus-x'));
     expect(res.data).toEqual({ pendingOrders: 3 });
     expect(service.dashboard).toHaveBeenCalledWith('staff-1');
+  });
+
+  it('仅白天负责人进入白天首页时，夜单角标为零', async () => {
+    const db = makeDb(true);
+    (db.nightStore.findFirst as jest.Mock).mockResolvedValue(null);
+    const service = makeService();
+    const res = await new NightRiderBadgeController(db, service as never).dashboard(makeReq('building-manager', 'campus-x'));
+    expect(res.data).toMatchObject({ pendingOrders: 0 });
+    expect(service.dashboard).not.toHaveBeenCalled();
   });
 
   it('守卫口径：类级仅 Jwt+StaffIdentity，方法不再挂 NightCampusEnabledGuard', () => {

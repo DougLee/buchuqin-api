@@ -1,3 +1,4 @@
+import { lockManagerAssignments, setNightStoreManager, withDepositReview } from './night-store-assignment';
 import { assertNightEnabled, nightAccess, hasCampusNightHistory, isNightHistoryOperation } from '../common/night-access';
 import {
   BadRequestException,
@@ -6,7 +7,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, type Product } from '@prisma/client';
 import { NightDepositRefundService } from './night-deposit-refund.service';
 import { NightReportingService } from './night-reporting.service';
 import { PrismaService } from '../database/prisma.service';
@@ -19,6 +20,7 @@ import {
 import { hhmmToMinutes, nextDepositTier } from './night.helpers';
 import {
   NightCatalogCreateDto,
+  NightCatalogBatchStatusDto,
   NightCatalogUpdateDto,
   NightConfigDto,
   NightDepositAddDto,
@@ -31,8 +33,14 @@ import {
   NightStoreUpdateDto,
 } from './night.dto';
 
-/** 夜宵主档默认分类名（隐藏，双保险隔离白天目录）。 */
-const NIGHT_CATEGORY_NAME = '夜宵专供';
+function validateCatalogSalePrice(
+  product: Pick<Product, 'nightImportedFromCampus' | 'price' | 'name'>,
+  status?: string,
+  price = product.price,
+) {
+  if (product.nightImportedFromCampus && status === 'on-sale' && price < 1)
+    throw new BadRequestException(`「${product.name}」请先填写大于 0 的夜宵售价`);
+}
 
 /**
  * 后台夜宵服务（IKSW1F /admin/night/*）：店铺/夜主档/楼栋商品/库存调整/
@@ -106,20 +114,16 @@ export class NightAdminService {
     await this.campusGuard(campusId);
     if (building.campusId !== campusId)
       throw new BadRequestException('楼栋不属于该校区');
-    const exists = await this.db.nightStore.findUnique({
-      where: { buildingId: body.buildingId },
-    });
-    if (exists) throw new BadRequestException('该楼栋已存在夜宵店');
-    if (body.managerStaffId)
-      await this.assertManager(campusId, body.managerStaffId);
-    const store = await this.db.nightStore.create({
-      data: {
-        campusId,
-        buildingId: body.buildingId,
-        managerStaffId: body.managerStaffId ?? null,
-        commissionRate: body.commissionRate,
-        status: 'closed',
-      },
+    const store = await this.db.$transaction(async (tx) => {
+      await lockManagerAssignments(tx);
+      if (await tx.nightStore.findUnique({ where: { buildingId: body.buildingId } }))
+        throw new BadRequestException('该楼栋已存在夜宵店');
+      const created = await tx.nightStore.create({
+        data: { campusId, buildingId: body.buildingId, commissionRate: body.commissionRate, status: 'closed' },
+      });
+      if (!body.managerStaffId) return created;
+      await setNightStoreManager(tx, this.inventory, created.id, campusId, body.managerStaffId, false);
+      return tx.nightStore.findUniqueOrThrow({ where: { id: created.id } });
     });
     await this.audit(
       operator,
@@ -131,23 +135,6 @@ export class NightAdminService {
       campusId,
     );
     return store;
-  }
-
-  /** 楼长必须是本校区在职正式楼长角色（building-manager；实习楼长不可经营夜宵店）。 */
-  private async assertManager(campusId: string, staffId: string) {
-    const staff = await this.db.staff.findFirst({
-      where: {
-        id: staffId,
-        campusId,
-        role: 'building-manager',
-        status: { not: 'deleted' },
-      },
-    });
-    if (!staff)
-      throw new BadRequestException(
-        '楼长不存在或不属于该校区（须为在职正式楼长）',
-      );
-    return staff;
   }
 
   /**
@@ -165,64 +152,20 @@ export class NightAdminService {
         );
       data.status = body.status;
     }
-    if (body.managerStaffId !== undefined) {
-      if (body.managerStaffId === null || body.managerStaffId === '') {
-        data.managerStaff = { disconnect: true };
-      } else {
-        await this.assertManager(store.campusId, body.managerStaffId);
-        data.managerStaff = { connect: { id: body.managerStaffId } };
-      }
-    }
     if (body.commissionRate !== undefined)
       data.commissionRate = body.commissionRate;
-    const after = await this.db.$transaction(
+    const after = await withDepositReview(() => this.db.$transaction(
       async (tx) => {
-        const inventory = this.inventory;
-        const fresh = await inventory.lockStore(tx, id);
-        if (
-          body.managerStaffId !== undefined &&
-          (body.managerStaffId || null) !== fresh.managerStaffId
-        ) {
-          const [quota, stock, requests, reports, orders] = await Promise.all([
-            inventory.summary(id, tx),
-            tx.nightProduct.count({
-              where: {
-                storeId: id,
-                OR: [{ stock: { gt: 0 } }, { frozenStock: { gt: 0 } }],
-              },
-            }),
-            tx.nightStockOrder.count({
-              where: {
-                storeId: id,
-                status: { in: ['requested', 'approved', 'shipped'] },
-              },
-            }),
-            tx.nightInventoryReport.count({
-              where: { storeId: id, status: 'pending' },
-            }),
-            tx.nightOrder.count({
-              where: {
-                storeId: id,
-                status: {
-                  in: [
-                    'pending-payment',
-                    'pending-accept',
-                    'delivering',
-                    'delivered',
-                  ],
-                },
-              },
-            }),
-          ]);
-          if (quota.usedQuota || stock || requests || reports || orders)
-            throw new BadRequestException(
-              '请先清点库存、处理未完备货/订单和盘点报损，再交接楼长',
-            );
+        if (body.managerStaffId !== undefined) {
+          await lockManagerAssignments(tx);
+          await setNightStoreManager(tx, this.inventory, id, store.campusId, body.managerStaffId || null, true, body.expectedManagerStaffId);
+        } else {
+          await this.inventory.lockStore(tx, id);
         }
         return tx.nightStore.update({ where: { id }, data });
       },
       { timeout: 20000 },
-    );
+    ), this.orders);
     await this.audit(
       operator,
       'night.store.update',
@@ -310,39 +253,17 @@ export class NightAdminService {
 
   /* ==================== 夜主档管理 ==================== */
 
-  /**
-   * 夜主档行创建：Product 表 nightCatalog=true 的新行（price 字段承载夜宵
-   * 统一售价）。缺省挂本校区「夜宵专供」隐藏分类（白天目录天然不可见，
-   * 与显式 nightCatalog=false 过滤双保险）。
-   */
+  /** 手工补充同码商品时沿用校区分类；新实物与夜宵商品在同一事务内建档。 */
   async createCatalogProduct(operator: string, body: NightCatalogCreateDto) {
     const campusId = body.campusId;
     if (!campusId) throw new BadRequestException('请指定校区');
     await this.campusGuard(campusId);
-    let categoryId = body.categoryId;
-    if (categoryId) {
-      const category = await this.db.category.findFirst({
-        where: { id: categoryId, campusId },
-      });
-      if (!category) throw new BadRequestException('分类不存在或不属于该校区');
-    } else {
-      const category = await this.db.category.upsert({
-        where: { campusId_name: { campusId, name: NIGHT_CATEGORY_NAME } },
-        update: {},
-        create: {
-          campusId,
-          name: NIGHT_CATEGORY_NAME,
-          sort: 9999,
-          hidden: true,
-        },
-      });
-      categoryId = category.id;
-    }
+    const barcode = body.barcode?.trim() || null;
     const product = await this.db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`night-catalog-${campusId}`}))::text`;
-      let warehouse = body.barcode
+      let warehouse = barcode
         ? await tx.product.findFirst({
-            where: { campusId, barcode: body.barcode, nightCatalog: false },
+            where: { campusId, barcode, catalogScope: 'campus', nightCatalog: false },
           })
         : null;
       if (
@@ -356,29 +277,37 @@ export class NightAdminService {
         }))
       )
         throw new BadRequestException('该实物商品已存在夜宵经营资料');
-      if (!warehouse)
+      if (!warehouse) {
+        if (!body.categoryId)
+          throw new BadRequestException('新增校区商品时请选择商品分类');
+        const category = await tx.category.findFirst({
+          where: { id: body.categoryId, campusId },
+          select: { id: true },
+        });
+        if (!category) throw new BadRequestException('分类不存在或不属于该校区');
         warehouse = await tx.product.create({
           data: {
             campusId,
-            categoryId,
+            categoryId: category.id,
             name: body.name,
             subtitle: body.subtitle ?? '',
             price: body.price,
             originalPrice: body.originalPrice ?? body.price,
             image: body.image ?? '',
-            barcode: body.barcode ?? null,
+            barcode,
             stock: 0,
             status: 'off-sale',
             tag: '',
             weight: 0,
           },
         });
+      }
       return tx.product.create({
         data: {
           campusId,
           catalogScope: 'campus',
           nightCatalog: true,
-          categoryId,
+          categoryId: warehouse.categoryId,
           retailUnit: body.retailUnit?.trim() || '件',
           name: body.name,
           subtitle: body.subtitle ?? '',
@@ -392,7 +321,7 @@ export class NightAdminService {
           purchaseLimit: body.purchaseLimit ?? 'none',
           purchaseLimitQty: body.purchaseLimitQty ?? 1,
           barcode: null,
-          nightBarcode: body.barcode ?? null,
+          nightBarcode: barcode,
           warehouseProductId: warehouse.id,
           stock: 0,
           status: 'on-sale',
@@ -420,10 +349,15 @@ export class NightAdminService {
   ) {
     const product = await this.db.product.findFirst({
       where: { id, nightCatalog: true },
+      include: { warehouseProduct: { select: { campusId: true, nightCatalog: true } } },
     });
     if (!product) throw new NotFoundException('夜主档商品不存在');
+    validateCatalogSalePrice(product, body.status, body.price);
     const data: Prisma.ProductUpdateInput = {};
-    if (body.categoryId !== undefined) {
+    const warehouse = product.warehouseProduct;
+    const followsWarehouse = warehouse?.campusId === product.campusId && !warehouse.nightCatalog;
+    // 旧后台保存售价时会一并回传打开表单时的分类。
+    if (body.categoryId !== undefined && !followsWarehouse) {
       const category = await this.db.category.findFirst({ where: { id: body.categoryId, campusId: product.campusId } });
       if (!category) throw new BadRequestException('分类不存在或不属于该校区');
       data.category = { connect: { id: category.id } };
@@ -456,6 +390,42 @@ export class NightAdminService {
       product.campusId,
     );
     return after;
+  }
+
+  async batchCatalogStatus(
+    operator: string,
+    campusId: string,
+    productIds: string[],
+    status: NightCatalogBatchStatusDto['status'],
+  ) {
+    const ids = [...new Set(productIds)];
+    if (!ids.length || ids.length > 500)
+      throw new BadRequestException('每次选择1至500种夜宵商品');
+    return this.db.$transaction(async (tx) => {
+      // 锁定同一批次的商品直至审计落库，避免并发改价、上下架时使用旧的价格或状态。
+      const products = await tx.$queryRaw<Pick<Product, 'id' | 'name' | 'price' | 'status' | 'nightImportedFromCampus'>[]>`
+        SELECT id, name, price, status, "nightImportedFromCampus"
+        FROM "Product"
+        WHERE "campusId" = ${campusId} AND "nightCatalog" AND id IN (${Prisma.join(ids)})
+        ORDER BY id FOR UPDATE
+      `;
+      if (products.length !== ids.length)
+        throw new BadRequestException('包含不属于本校区夜宵商品库的商品，请刷新');
+      const changed = products.filter(product => product.status !== status);
+      if (changed.length) {
+        for (const product of changed)
+          validateCatalogSalePrice(product, status);
+        await tx.product.updateMany({ where: { id: { in: changed.map(product => product.id) } }, data: { status } });
+        await tx.auditLog.createMany({
+          data: changed.map(product => ({
+            operator, campusId, action: 'night.catalog.update', entityType: 'product', entityId: product.id,
+            before: { price: product.price, status: product.status },
+            after: { price: product.price, status },
+          })),
+        });
+      }
+      return { updatedCount: changed.length, skippedCount: products.length - changed.length };
+    });
   }
 
   /** 夜主档列表。 */

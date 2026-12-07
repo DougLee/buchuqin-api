@@ -61,6 +61,7 @@ import {
   CreateRoomDto,
   CreateStaffDto,
   IssueCouponDto,
+  InventoryTxnQueryDto,
   StockInDto,
   StocktakeDto,
   CreateRestockBatchDto,
@@ -1525,26 +1526,12 @@ export class AdminController {
     );
   }
   @Get('inventory/txns')
-  @ApiOperation({ summary: '出入库流水（?page&pageSize 统一分页包裹）' })
+  @ApiOperation({ summary: '出入库流水（按商品名称、操作类型、操作人及北京时间日期范围筛选）' })
   async inventoryTxns(
     @Req() req: AuthRequest,
-    @Query('productId') productId?: string,
-    @Query('page') page?: string,
-    @Query('pageSize') pageSize?: string,
-    @Query('keyword') keyword?: string,
-    @Query('campus') campus?: string,
+    @Query() query: InventoryTxnQueryDto,
   ) {
-    return ok(
-      paginate(
-        await this.service.inventoryTxns(
-          productId,
-          await this.campusScope(req, campus),
-        ),
-        page,
-        pageSize,
-        keyword,
-      ),
-    );
+    return ok(await this.service.inventoryTxns(await this.campusScope(req, query.campus), query));
   }
   @Get('orders')
   @ApiOperation({
@@ -1884,6 +1871,8 @@ export class AdminController {
     @Query('status') status?: string,
     @Query('keyword') keyword?: string,
     @Query('role') role?: string,
+    @Query('duty') duty?: string,
+    @Query('dutyReview') dutyReview?: string,
   ) {
     return ok(
       // IKB5PA：status 过滤（在线/暂停/离线 Tab）；IKD6FG：角色筛选
@@ -1892,6 +1881,8 @@ export class AdminController {
           await this.scopedCampus(req),
           status,
           role || undefined,
+          duty,
+          dutyReview,
         ),
         page,
         pageSize,
@@ -1966,12 +1957,23 @@ export class AdminController {
       '调配邀请已取消',
     );
   }
+  private nightAssignmentCampus(req: AuthRequest, target?: string) {
+    const path = '/admin/night/stores/:id';
+    this.requireUrl(req, 'PATCH', path);
+    const ctx = this.ctx(req);
+    if (ctx.super || matchUrl(ctx.platformPatterns ?? [], 'PATCH', path)) return undefined;
+    if (!ctx.campusId || (target && target !== ctx.campusId))
+      throw new ForbiddenException('无该校区夜店负责人管理权限');
+    return ctx.campusId;
+  }
+
   @Post('staff') async createStaff(
     @Req() req: AuthRequest,
     @Body() body: CreateStaffDto,
   ) {
     // RBAC V1：目标校区必须在授权范围内（修复旧 resolveStaffCampus 只验存在不验授权）
     body.campusId = await this.assertCampusAllowed(req, body.campusId);
+    if (body.nightStoreId) this.nightAssignmentCampus(req, body.campusId);
     return ok(
       await this.service.createStaff(body, req.user.id, body.campusId),
       '员工已创建',
@@ -1985,18 +1987,11 @@ export class AdminController {
     const ctx = this.ctx(req);
     if (body.campusId !== undefined)
       body.campusId = await this.assertCampusAllowed(req, body.campusId);
-    return ok(
-      await this.service.updateStaff(
-        id,
-        body,
-        req.user.id,
-        this.orgBounded(ctx)
-          ? await this.scopedCampus(req)
-          : ctx.platform
-            ? undefined
-            : ctx.campusId,
-      ),
-    );
+    const sourceCampus = this.orgBounded(ctx) ? await this.scopedCampus(req) : ctx.platform ? undefined : ctx.campusId;
+    const nightCampus = body.nightStoreId !== undefined ? this.nightAssignmentCampus(req, body.campusId) : undefined;
+    if (nightCampus && sourceCampus && nightCampus !== sourceCampus)
+      throw new ForbiddenException('无该校区夜店负责人管理权限');
+    return ok(await this.service.updateStaff(id, body, req.user.id, sourceCampus ?? nightCampus));
   }
   @Delete('staff/:id') async deleteStaff(
     @Req() req: AuthRequest,

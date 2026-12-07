@@ -13,12 +13,13 @@ export class NightRefundService {
   private readonly logger = new Logger(NightRefundService.name);
   constructor(private readonly db: PrismaService, private readonly payments: PaymentsService, private readonly inventory: NightInventoryService, private readonly finalize: Finalize) {}
 
-  async request(orderId: string, input: Request) {
+  async request(orderId: string, input: Request, expectedManagerId?: string) {
     const raw = await this.db.nightOrder.findUnique({ where: { id: orderId } });
     if (!raw) throw new NotFoundException('订单不存在');
     const request = await this.db.$transaction(async tx => {
-      const store = await this.inventory.lockStore(tx, raw.storeId);
+      const store = await this.inventory.lockStore(tx, raw.storeId, expectedManagerId);
       const order = await tx.nightOrder.findUniqueOrThrow({ where: { id: orderId } });
+      if (expectedManagerId && order.afterSaleStatus !== 'requested') throw new BadRequestException('售后状态已变化，请刷新');
       if (!order.paidAt) throw new BadRequestException('订单未支付，无需退款');
       const productPaid = order.productAmount - order.couponDiscount;
       const productAmount = input.kind === 'cancel' ? productPaid : input.productAmount ?? productPaid;
