@@ -488,6 +488,42 @@ describe('用户端快递代拿订单和实物交接', () => {
     const o = await db.parcelOrder.findUniqueOrThrow({ where: { id } });
     expect(['closed', 'accepted']).toContain(o.status);
   });
+  it('不设置营业时间时仅通过开关控制营业与打烊，取件截止按接单时限计算', async () => {
+    const simpleSettings = {
+      ...settings,
+      open: true,
+      openAt: undefined,
+      closeAt: undefined,
+      stations: settings.stations.map(({ openAt, cutoffAt, closeAt, ...st }) => st),
+    };
+    await admin.save(campusId, 'settings', simpleSettings, 'admin');
+    const opened = await config.entry(buyer, campusId);
+    expect(opened.enabled).toBe(true);
+    expect(opened.open).toBe(true);
+    expect(opened.service.openAt).toBeUndefined();
+    const q = await orders.quote(campusId, buyer, {
+      stationId: 's',
+      buildingId,
+      size: 'small',
+      mode: 'downstairs',
+    });
+    expect(q.fee).toBe(300);
+
+    await admin.save(campusId, 'settings', { ...simpleSettings, open: false }, 'admin');
+    const closed = await config.entry(buyer, campusId);
+    expect(closed.enabled).toBe(true);
+    expect(closed.open).toBe(false);
+    await expect(
+      orders.quote(campusId, buyer, {
+        stationId: 's',
+        buildingId,
+        size: 'small',
+        mode: 'downstairs',
+      }),
+    ).rejects.toThrow('当前时段暂不接新单');
+
+    await admin.save(campusId, 'settings', settings, 'admin');
+  });
   afterAll(async () => {
     const where = { campusId },
       ids = (

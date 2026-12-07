@@ -122,14 +122,14 @@ export class ParcelConfigService {
         : [];
     return {
       enabled,
-      open: stations.some((x) => x.open),
+      open: enabled && s.open !== false && stations.some((x) => x.open),
       service: {
         stations,
         buildings: choices,
         prices: enabled ? s.prices : {},
         tips: enabled ? s.tips : [],
-        openAt: s.openAt,
-        closeAt: s.closeAt,
+        openAt: s.openAt || undefined,
+        closeAt: s.closeAt || undefined,
       },
       verified:
         !!user?.phoneVerifiedAt &&
@@ -183,7 +183,9 @@ export class ParcelConfigService {
         campusCouponBps: p.campusCouponBps ?? 0,
         platformCouponBps: p.platformCouponBps ?? 0,
         pickupMinutes: s.pickupMinutes,
-        stationCloseAt: hours.stationStop.toISOString(),
+        stationCloseAt: hours.stationStop
+          ? hours.stationStop.toISOString()
+          : null,
         originalFee: fee,
         originalMode: mode,
         originalPoint: b.point,

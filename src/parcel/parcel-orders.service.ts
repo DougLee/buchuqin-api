@@ -20,6 +20,11 @@ import {
 } from './parcel-rules';
 
 export type Input = Record<string, unknown>;
+function pickupDeadline(fromMs: number, snap: OrderSnapshot) {
+  const byMinutes = fromMs + snap.pickupMinutes * 60000;
+  if (!snap.stationCloseAt) return new Date(byMinutes);
+  return new Date(Math.min(byMinutes, new Date(snap.stationCloseAt).getTime()));
+}
 export function snapshot(order: ParcelOrder) {
   return order.snapshot as unknown as OrderSnapshot;
 }
@@ -205,7 +210,9 @@ export class ParcelOrdersService {
           receiptCode: String(randomInt(0, 1000000)).padStart(6, '0'),
           status: free ? 'waiting' : 'pending_payment',
           payBy: new Date(
-            Math.min(now.getTime() + 900000, q.hours.cutoff.getTime()),
+            q.hours.cutoff
+              ? Math.min(now.getTime() + 900000, q.hours.cutoff.getTime())
+              : now.getTime() + 900000,
           ),
           effectiveAt: free ? now : null,
           acceptBy: free ? new Date(now.getTime() + 900000) : null,
@@ -336,12 +343,7 @@ export class ParcelOrdersService {
         const snap = stored as unknown as OrderSnapshot;
         return {
           ...o,
-          pickupBy: new Date(
-            Math.min(
-              Date.now() + snap.pickupMinutes * 60000,
-              new Date(snap.stationCloseAt).getTime(),
-            ),
-          ),
+          pickupBy: pickupDeadline(Date.now(), snap),
           actions: ['accept'],
         };
       }),
@@ -498,12 +500,7 @@ export class ParcelOrdersService {
       pickupBy:
         o.pickupBy ??
         (o.status === 'waiting'
-          ? new Date(
-              Math.min(
-                Date.now() + snapshot(o).pickupMinutes * 60000,
-                new Date(snapshot(o).stationCloseAt).getTime(),
-              ),
-            )
+          ? pickupDeadline(Date.now(), snapshot(o))
           : null),
       ...(financeVisible
         ? {
@@ -595,12 +592,7 @@ export class ParcelOrdersService {
             '须由原保管人和接手人确认实物交接',
           );
         const snap = snapshot(o),
-          pickupBy = new Date(
-            Math.min(
-              now.getTime() + snap.pickupMinutes * 60000,
-              new Date(snap.stationCloseAt).getTime(),
-            ),
-          );
+          pickupBy = pickupDeadline(now.getTime(), snap);
         requireThat(!!o.pickedAt || pickupBy > now, '已过驿站取件时间');
         await tx.parcelOrder.update({
           where: { id },

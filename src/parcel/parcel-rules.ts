@@ -14,9 +14,9 @@ export type Station = {
   name: string;
   enabled: boolean;
   payee: string;
-  openAt: string;
-  cutoffAt: string;
-  closeAt: string;
+  openAt?: string;
+  cutoffAt?: string;
+  closeAt?: string;
   needName?: boolean;
   needPhone?: boolean;
 };
@@ -29,8 +29,9 @@ export type BuildingRule = {
   requirement?: string;
 };
 export type Settings = {
-  openAt: string;
-  closeAt: string;
+  open?: boolean;
+  openAt?: string;
+  closeAt?: string;
   pickupMinutes: number;
   limit: number;
   tips: number[];
@@ -57,7 +58,7 @@ export type OrderSnapshot = {
   campusCouponBps: number;
   platformCouponBps: number;
   pickupMinutes: number;
-  stationCloseAt: string;
+  stationCloseAt?: string | null;
   originalFee: number;
   originalMode: Mode;
   originalDiscount: number;
@@ -130,18 +131,37 @@ function bounds(start: string, end: string, now: Date) {
   return { from, until };
 }
 export function stationHours(s: Settings, station: Station, now = new Date()) {
-  const campus = bounds(s.openAt, s.closeAt, now),
-    st = bounds(station.openAt, station.closeAt, now);
-  const delta =
-    (minutes(station.cutoffAt) - minutes(station.openAt) + 1440) % 1440;
-  const end = Math.min(campus.until, st.from + delta * 60000);
+  if (s.open === false || !station.enabled) {
+    return {
+      open: false,
+      cutoff: null as Date | null,
+      stationStop: null as Date | null,
+    };
+  }
+  const hasCampus = Boolean(s.openAt && s.closeAt);
+  const hasStation = Boolean(station.openAt && station.cutoffAt && station.closeAt);
+  if (!hasCampus && !hasStation) {
+    return {
+      open: true,
+      cutoff: null as Date | null,
+      stationStop: null as Date | null,
+    };
+  }
+  const campus = hasCampus ? bounds(s.openAt!, s.closeAt!, now) : null;
+  const st = hasStation ? bounds(station.openAt!, station.closeAt!, now) : null;
+  const from = Math.max(campus?.from ?? -Infinity, st?.from ?? -Infinity);
+  const stEnd =
+    st && hasStation
+      ? st.from +
+        ((minutes(station.cutoffAt!) - minutes(station.openAt!) + 1440) %
+          1440) *
+          60000
+      : Infinity;
+  const end = Math.min(campus?.until ?? Infinity, stEnd);
   return {
-    open:
-      station.enabled &&
-      now.getTime() >= Math.max(campus.from, st.from) &&
-      now.getTime() < end,
-    cutoff: new Date(end),
-    stationStop: new Date(st.until),
+    open: now.getTime() >= from && now.getTime() < end,
+    cutoff: Number.isFinite(end) ? new Date(end) : null,
+    stationStop: st ? new Date(st.until) : null,
   };
 }
 export function computeSplit(
@@ -184,8 +204,14 @@ export function validateConfig(
   }
   // A disabled campus may save an incomplete draft before platform staff configure splits.
   if (!p.enabled) return;
-  minutes(s.openAt);
-  minutes(s.closeAt);
+  requireThat(
+    s.open === undefined || typeof s.open === 'boolean',
+    '营业开关无效',
+  );
+  if (s.openAt || s.closeAt) {
+    minutes(s.openAt ?? '');
+    minutes(s.closeAt ?? '');
+  }
   for (const n of [
     'pickupMinutes',
     'responseMinutes',
@@ -233,13 +259,15 @@ export function validateConfig(
     stringValue(st.id, '站点编号');
     stringValue(st.name, '站点名');
     stringValue(st.payee, '驿站收款主体');
-    const start = minutes(st.openAt),
-      stop = (minutes(st.closeAt) - start + 1440) % 1440 || 1440;
-    const cutoff = (minutes(st.cutoffAt) - start + 1440) % 1440;
-    requireThat(
-      cutoff > 0 && cutoff + 15 + s.pickupMinutes <= stop,
-      '停止接单后须留足接单与取件时间',
-    );
+    if (st.openAt || st.cutoffAt || st.closeAt) {
+      const start = minutes(st.openAt ?? ''),
+        stop = (minutes(st.closeAt ?? '') - start + 1440) % 1440 || 1440;
+      const cutoff = (minutes(st.cutoffAt ?? '') - start + 1440) % 1440;
+      requireThat(
+        cutoff > 0 && cutoff + 15 + s.pickupMinutes <= stop,
+        '停止接单后须留足接单与取件时间',
+      );
+    }
     for (const size of sizes)
       for (const mode of modes) {
         if (mode === 'room' && !s.buildings.some((b) => b.room)) continue;
