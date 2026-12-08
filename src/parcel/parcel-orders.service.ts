@@ -168,7 +168,7 @@ export class ParcelOrdersService {
           buildingName: q.name,
           mode: q.mode,
           size: q.size,
-          point: q.b.point,
+          point: q.b.point || '楼下门口',
           requirement: q.b.requirement || '',
           pickupCode: stringValue(body.pickupCode, '取件码'),
           pickupName: stringValue(
@@ -490,7 +490,14 @@ export class ParcelOrdersService {
           await this.db.parcelConfig.findUnique({
             where: { campusId: o.campusId },
           }),
-        ).primaryContact
+        ).primaryContact ||
+        (
+          await this.db.campus.findUnique({
+            where: { id: o.campusId },
+            select: { servicePhone: true },
+          })
+        )?.servicePhone ||
+        ''
       : undefined;
     return {
       ...publicRow,

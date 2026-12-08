@@ -4,6 +4,8 @@ import { PrismaService } from '../database/prisma.service';
 import {
   Platform,
   Settings,
+  DEFAULT_TIPS,
+  normalizeSettings,
   platformOf,
   settingsOf,
   requireThat,
@@ -54,10 +56,20 @@ export class ParcelConfigService {
     );
     await lockKey(tx, 'campus:' + campusId);
     const old = await tx.parcelConfig.findUnique({ where: { campusId } });
-    const settings =
+    const settings = normalizeSettings(
         kind === 'settings' ? (value as Settings) : settingsOf(old),
-      platform = kind === 'platform' ? (value as Platform) : platformOf(old);
+      ),
+      platform = {
+        ...(kind === 'platform' ? (value as Platform) : platformOf(old)),
+      };
     if (platform.enabled == null) platform.enabled = false;
+    if (
+      platform.campusCouponBps == null &&
+      platform.platformCouponBps == null
+    ) {
+      platform.campusCouponBps = 7000;
+      platform.platformCouponBps = 3000;
+    }
     const buildings = await tx.building.findMany({
       where: { campusId, status: 'active' },
       select: { id: true },
@@ -70,7 +82,7 @@ export class ParcelConfigService {
         settings,
         platform,
       },
-      update: { [kind]: value },
+      update: { [kind]: kind === 'settings' ? settings : platform },
     });
   }
   async entry(userId: string, campusId: string) {
@@ -117,6 +129,8 @@ export class ParcelConfigService {
             )
             .map((b) => ({
               ...b,
+              point: b.point || '楼下门口',
+              freeAccess: b.freeAccess ?? false,
               name: buildings.find((x) => x.id === b.id)!.name,
             }))
         : [];
@@ -127,7 +141,11 @@ export class ParcelConfigService {
         stations,
         buildings: choices,
         prices: enabled ? s.prices : {},
-        tips: enabled ? s.tips : [],
+        tips: enabled
+          ? s.tips?.length
+            ? s.tips
+            : [...DEFAULT_TIPS]
+          : [],
         openAt: s.openAt || undefined,
         closeAt: s.closeAt || undefined,
       },
@@ -179,17 +197,17 @@ export class ParcelConfigService {
           p.splits[st.id][size].downstairs,
         ),
         downstairsFee,
-        stationPayee: st.payee,
-        campusCouponBps: p.campusCouponBps ?? 0,
-        platformCouponBps: p.platformCouponBps ?? 0,
-        pickupMinutes: s.pickupMinutes,
+        stationPayee: st.payee || st.name,
+        campusCouponBps: p.campusCouponBps ?? 7000,
+        platformCouponBps: p.platformCouponBps ?? 3000,
+        pickupMinutes: s.pickupMinutes ?? 45,
         stationCloseAt: hours.stationStop
           ? hours.stationStop.toISOString()
           : null,
         originalFee: fee,
         originalMode: mode,
-        originalPoint: b.point,
-        tips: s.tips,
+        originalPoint: b.point || '楼下门口',
+        tips: s.tips?.length ? s.tips : [...DEFAULT_TIPS],
       },
     };
   }

@@ -13,7 +13,7 @@ export type Station = {
   id: string;
   name: string;
   enabled: boolean;
-  payee: string;
+  payee?: string;
   openAt?: string;
   cutoffAt?: string;
   closeAt?: string;
@@ -24,26 +24,53 @@ export type BuildingRule = {
   id: string;
   downstairs: boolean;
   room: boolean;
-  point: string;
-  freeAccess: boolean;
+  point?: string;
+  freeAccess?: boolean;
   requirement?: string;
 };
 export type Settings = {
   open?: boolean;
   openAt?: string;
   closeAt?: string;
-  pickupMinutes: number;
-  limit: number;
-  tips: number[];
-  responseMinutes: number;
-  planMinutes: number;
-  handoffMinutes: number;
-  primaryContact: string;
-  backupContact: string;
+  pickupMinutes?: number;
+  limit?: number;
+  tips?: number[];
+  responseMinutes?: number;
+  planMinutes?: number;
+  handoffMinutes?: number;
+  primaryContact?: string;
+  backupContact?: string;
   stations: Station[];
   buildings: BuildingRule[];
   prices: Record<Size, Record<Mode, number>>;
 };
+export const DEFAULT_TIPS = [100, 200, 300];
+export function normalizeSettings(raw: Settings): Settings {
+  const s = { ...raw };
+  s.open = s.open !== false;
+  s.pickupMinutes = s.pickupMinutes ?? 45;
+  s.responseMinutes = s.responseMinutes ?? 15;
+  s.planMinutes = s.planMinutes ?? 30;
+  s.handoffMinutes = s.handoffMinutes ?? 20;
+  s.limit = s.limit ?? 3;
+  s.tips = Array.isArray(s.tips) && s.tips.length > 0 ? s.tips : [...DEFAULT_TIPS];
+  s.primaryContact = typeof s.primaryContact === 'string' ? s.primaryContact.trim() : '';
+  s.backupContact = typeof s.backupContact === 'string' ? s.backupContact.trim() : '';
+  s.stations = Array.isArray(s.stations)
+    ? s.stations.map((st) => ({
+        ...st,
+        payee: (st.payee || '').trim() || (st.name || '').trim(),
+      }))
+    : [];
+  s.buildings = Array.isArray(s.buildings)
+    ? s.buildings.map((b) => ({
+        ...b,
+        freeAccess: b.freeAccess ?? false,
+        point: (b.point || '').trim() || (b.room || b.downstairs ? '楼下门口' : ''),
+      }))
+    : [];
+  return s;
+}
 export type Platform = {
   enabled: boolean;
   campusCouponBps: number;
@@ -204,50 +231,61 @@ export function validateConfig(
   }
   // A disabled campus may save an incomplete draft before platform staff configure splits.
   if (!p.enabled) return;
+  const ns = normalizeSettings(s);
   requireThat(
-    s.open === undefined || typeof s.open === 'boolean',
+    ns.open === undefined || typeof ns.open === 'boolean',
     '营业开关无效',
   );
-  if (s.openAt || s.closeAt) {
-    minutes(s.openAt ?? '');
-    minutes(s.closeAt ?? '');
+  if (ns.openAt || ns.closeAt) {
+    minutes(ns.openAt ?? '');
+    minutes(ns.closeAt ?? '');
   }
+  const durationLabels: Record<
+    'pickupMinutes' | 'responseMinutes' | 'planMinutes' | 'handoffMinutes',
+    string
+  > = {
+    pickupMinutes: '接单后取件时限',
+    responseMinutes: '异常首次响应时限',
+    planMinutes: '确定处置方案时限',
+    handoffMinutes: '确定接管后交接时限',
+  };
   for (const n of [
     'pickupMinutes',
     'responseMinutes',
     'planMinutes',
     'handoffMinutes',
   ] as const)
-    integer(s[n], 1, 10080, n);
-  integer(s.limit ?? 3, 1, 999, '接单上限');
-  stringValue(s.primaryContact, '异常联系人');
-  stringValue(s.backupContact, '备用联系人');
+    integer(ns[n], 1, 10080, durationLabels[n]);
+  integer(ns.limit ?? 3, 1, 999, '接单上限');
+  if (ns.primaryContact) stringValue(ns.primaryContact, '异常联系人', 180, true);
+  if (ns.backupContact) stringValue(ns.backupContact, '备用联系人', 180, true);
   requireThat(
-    Array.isArray(s.tips) &&
-      s.tips.length > 0 &&
-      s.tips.every((x) => Number.isSafeInteger(x) && x > 0 && x <= 1000000),
+    Array.isArray(ns.tips) &&
+      ns.tips.length > 0 &&
+      ns.tips.every((x) => Number.isSafeInteger(x) && x > 0 && x <= 1000000),
     '请配置有效的可选加价金额',
   );
   requireThat(
-    Array.isArray(s.buildings) &&
-      s.buildings.every((b) => b && typeof b === 'object') &&
-      s.buildings.some((b) => b.room || b.downstairs),
-    '请配置服务楼栋',
+    Array.isArray(ns.buildings) &&
+      ns.buildings.every((b) => b && typeof b === 'object') &&
+      ns.buildings.some((b) => b.room || b.downstairs),
+    '请先在「校区营业设置」配置并保存服务楼栋',
   );
   requireThat(
-    Array.isArray(s.stations) &&
-      s.stations.every((st) => st && typeof st.enabled === 'boolean') &&
-      s.stations.some((x) => x.enabled),
-    '请配置取件站点',
+    Array.isArray(ns.stations) &&
+      ns.stations.every((st) => st && typeof st.enabled === 'boolean') &&
+      ns.stations.some((x) => x.enabled),
+    '请先在「校区营业设置」配置并保存取件站点',
   );
   requireThat(
-    new Set(s.stations.map((x) => x.id)).size === s.stations.length &&
-      new Set(s.buildings.map((x) => x.id)).size === s.buildings.length,
+    new Set(ns.stations.map((x) => x.id)).size === ns.stations.length &&
+      new Set(ns.buildings.map((x) => x.id)).size === ns.buildings.length,
     '站点或楼栋重复',
   );
-  for (const b of s.buildings) {
+  for (const b of ns.buildings) {
     requireThat(buildingIds.has(b.id), '楼栋不属于本校区或已停用');
-    if (b.room || b.downstairs) stringValue(b.point, '楼下交接点');
+    if (b.room || b.downstairs)
+      stringValue(b.point || '楼下门口', '楼下交接点');
     requireThat(
       typeof b.freeAccess === 'boolean' &&
         typeof b.room === 'boolean' &&
@@ -255,23 +293,23 @@ export function validateConfig(
       '楼栋开关无效',
     );
   }
-  for (const st of s.stations.filter((x) => x.enabled)) {
+  for (const st of ns.stations.filter((x) => x.enabled)) {
     stringValue(st.id, '站点编号');
     stringValue(st.name, '站点名');
-    stringValue(st.payee, '驿站收款主体');
+    stringValue(st.payee || st.name, '驿站收款主体');
     if (st.openAt || st.cutoffAt || st.closeAt) {
       const start = minutes(st.openAt ?? ''),
         stop = (minutes(st.closeAt ?? '') - start + 1440) % 1440 || 1440;
       const cutoff = (minutes(st.cutoffAt ?? '') - start + 1440) % 1440;
       requireThat(
-        cutoff > 0 && cutoff + 15 + s.pickupMinutes <= stop,
+        cutoff > 0 && cutoff + 15 + (ns.pickupMinutes ?? 45) <= stop,
         '停止接单后须留足接单与取件时间',
       );
     }
     for (const size of sizes)
       for (const mode of modes) {
-        if (mode === 'room' && !s.buildings.some((b) => b.room)) continue;
-        const fee = integer(s.prices?.[size]?.[mode], 0, 10000000, '服务费');
+        if (mode === 'room' && !ns.buildings.some((b) => b.room)) continue;
+        const fee = integer(ns.prices?.[size]?.[mode], 0, 10000000, '服务费');
         computeSplit(fee, p.splits?.[st.id]?.[size]?.[mode]);
       }
   }
