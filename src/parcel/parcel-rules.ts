@@ -77,8 +77,23 @@ export type Platform = {
   enabled: boolean;
   campusCouponBps: number;
   platformCouponBps: number;
+  defaultSplit?: Record<Party, Rule>;
   splits: Record<string, Record<Size, Record<Mode, Record<Party, Rule>>>>;
 };
+export const DEFAULT_SPLIT: Record<Party, Rule> = {
+  runner: { kind: 'bps', value: 7000 },
+  station: { kind: 'bps', value: 0 },
+  campus: { kind: 'bps', value: 2000 },
+  platform: { kind: 'bps', value: 1000 },
+};
+export function resolveSplitRules(
+  p: Platform,
+  stationId: string,
+  size: Size,
+  mode: Mode,
+): Record<Party, Rule> | undefined {
+  return p.splits?.[stationId]?.[size]?.[mode] ?? p.defaultSplit;
+}
 export type OrderSnapshot = {
   split: Split;
   downstairsSplit: Split;
@@ -297,7 +312,7 @@ export function validateConfig(
     for (const size of sizes)
       for (const mode of modes) {
         const fee = integer(ns.prices?.[size]?.[mode], 0, 10000000, '服务费');
-        computeSplit(fee, p.splits?.[st.id]?.[size]?.[mode]);
+        computeSplit(fee, resolveSplitRules(p, st.id, size, mode));
       }
   }
 }

@@ -5,7 +5,9 @@ import {
   Platform,
   Settings,
   DEFAULT_TIPS,
+  DEFAULT_SPLIT,
   normalizeSettings,
+  resolveSplitRules,
   platformOf,
   settingsOf,
   requireThat,
@@ -69,6 +71,12 @@ export class ParcelConfigService {
     ) {
       platform.campusCouponBps = 7000;
       platform.platformCouponBps = 3000;
+    }
+    if (
+      !platform.defaultSplit &&
+      (!platform.splits || Object.keys(platform.splits).length === 0)
+    ) {
+      platform.defaultSplit = { ...DEFAULT_SPLIT };
     }
     const buildings = await tx.building.findMany({
       where: { campusId, status: 'active' },
@@ -189,7 +197,7 @@ export class ParcelConfigService {
     requireThat(hours.open, '当前时段暂不接新单');
     const fee = s.prices[size][mode],
       downstairsFee = s.prices[size].downstairs;
-    const split = computeSplit(fee, p.splits[st.id][size][mode]);
+    const split = computeSplit(fee, resolveSplitRules(p, st.id, size, mode));
     return {
       st,
       b,
@@ -203,7 +211,7 @@ export class ParcelConfigService {
         originalSplit: split,
         downstairsSplit: computeSplit(
           downstairsFee,
-          p.splits[st.id][size].downstairs,
+          resolveSplitRules(p, st.id, size, 'downstairs'),
         ),
         downstairsFee,
         stationPayee: st.payee || st.name,
