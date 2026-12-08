@@ -126,4 +126,49 @@ describe('IKVQC3 用户订单汇总', () => {
     expect((await service.list('buyer', 'night')).errors).toEqual([]);
     expect(day.orders).not.toHaveBeenCalled();
   });
+  it('合并买家代拿订单并暴露 parcelVisible，支持按 parcel 渠道筛选与状态映射', async () => {
+    const day = { orders: jest.fn().mockResolvedValue([raw('d', 'completed')]) };
+    const night = { myOrders: jest.fn().mockResolvedValue([]) };
+    const parcelOrders = [
+      {
+        id: 'p-1',
+        status: 'delivered',
+        issueStatus: null,
+        size: 'medium',
+        mode: 'room',
+        stationName: '菜鸟南门驿站',
+        buildingName: '西区 5 栋',
+        fee: 400,
+        discount: 100,
+        createdAt: new Date('2026-12-08T05:00:00.000Z'),
+        effectiveAt: new Date('2026-12-08T05:00:00.000Z'),
+        payBy: new Date('2026-12-08T05:15:00.000Z'),
+      },
+    ];
+    const service = new UserOrdersService(
+      day as unknown as BusinessService,
+      night as unknown as NightOrderService,
+      {
+        nightOrder: { count: jest.fn().mockResolvedValue(0) },
+        parcelOrder: {
+          count: jest.fn().mockResolvedValue(1),
+          findMany: jest.fn().mockResolvedValue(parcelOrders),
+        },
+      } as unknown as PrismaService,
+    );
+    const all = await service.list('buyer');
+    expect(all.parcelVisible).toBe(true);
+    expect(all.total).toBe(2);
+    expect(all.items[0]).toMatchObject({
+      key: 'parcel:p-1',
+      businessType: 'parcel',
+      status: 'delivering',
+      statusText: '待确认收货',
+      payableAmount: 300,
+      deliveryText: '菜鸟南门驿站 → 西区 5 栋',
+    });
+    const onlyParcel = await service.list('buyer', 'parcel', 'delivering');
+    expect(onlyParcel.total).toBe(1);
+    expect(onlyParcel.items[0].key).toBe('parcel:p-1');
+  });
 });

@@ -7,7 +7,7 @@ import { PrismaService } from '../database/prisma.service';
 
 export interface UserOrderRow {
   key: string;
-  businessType: 'day' | 'night';
+  businessType: 'day' | 'night' | 'parcel';
   id: string;
   orderNo: string;
   status: string;
@@ -20,6 +20,83 @@ export interface UserOrderRow {
   deliveryText: string;
   items: Array<{ id: string; name: string; image: string; quantity: number }>;
   afterSaleStatus?: string;
+}
+
+const PARCEL_SIZE_TEXT: Record<string, string> = {
+  small: '小件',
+  medium: '中件',
+  large: '大件',
+};
+const PARCEL_MODE_TEXT: Record<string, string> = {
+  downstairs: '送到楼下',
+  room: '送到寝室',
+};
+const PARCEL_STATUS_TEXT: Record<string, string> = {
+  pending_payment: '待支付',
+  waiting: '待接单',
+  accepted: '待取件',
+  delivering: '配送中',
+  delivered: '待确认收货',
+  completed: '已完成',
+  closed: '已关闭',
+};
+
+export function parcelOrderRow(value: unknown): UserOrderRow {
+  const row = record(value);
+  const rawStatus = String(row.status || '');
+  const issueOpen = row.issueStatus === 'open';
+  const status = issueOpen
+    ? 'exception'
+    : rawStatus === 'pending_payment'
+      ? 'pending-payment'
+      : ['waiting', 'accepted', 'delivering', 'delivered'].includes(rawStatus)
+        ? 'delivering'
+        : rawStatus === 'completed'
+          ? 'completed'
+          : 'cancelled';
+  const sizeText = PARCEL_SIZE_TEXT[String(row.size || '')] || '快递';
+  const modeText = PARCEL_MODE_TEXT[String(row.mode || '')] || '代拿';
+  const createdAt =
+    row.createdAt instanceof Date
+      ? row.createdAt.toISOString()
+      : String(row.createdAt || '');
+  const payBy =
+    row.payBy instanceof Date
+      ? row.payBy.toISOString()
+      : row.payBy
+        ? String(row.payBy)
+        : null;
+  const effectiveAt =
+    row.effectiveAt instanceof Date
+      ? row.effectiveAt.toISOString()
+      : row.effectiveAt
+        ? String(row.effectiveAt)
+        : null;
+  const fee = Number(row.fee || 0);
+  const discount = Number(row.discount || 0);
+  return {
+    key: `parcel:${String(row.id)}`,
+    businessType: 'parcel',
+    id: String(row.id),
+    orderNo: String(row.id),
+    status,
+    statusText: issueOpen
+      ? '订单异常'
+      : PARCEL_STATUS_TEXT[rawStatus] || rawStatus,
+    createdAt,
+    timeoutAt: rawStatus === 'pending_payment' ? payBy : null,
+    paidAt: effectiveAt,
+    payableAmount: Math.max(0, fee - discount),
+    deliveryText: `${String(row.stationName || '驿站')} → ${String(row.buildingName || '宿舍')}`,
+    items: [
+      {
+        id: String(row.id),
+        name: `${sizeText} · ${modeText}`,
+        image: '',
+        quantity: 1,
+      },
+    ],
+  };
 }
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -79,7 +156,7 @@ export function userOrderPage(
   pageSize?: string,
 ) {
   if (
-    !['all', 'day', 'night'].includes(channel) ||
+    !['all', 'day', 'night', 'parcel'].includes(channel) ||
     ![
       'all',
       'pending-payment',
@@ -141,12 +218,29 @@ export class UserOrdersService {
     pageSize?: string,
   ) {
     userOrderPage([], channel, status, page, pageSize);
-    const nightVisible = await this.db.nightOrder.count({ where: { userId } }) > 0;
-    const sources = (['day', 'night'] as const).filter(
-      (type) => (type !== 'night' || nightVisible) && (channel === 'all' || type === channel),
+    const [nightCount, parcelCount] = await Promise.all([
+      this.db.nightOrder.count({ where: { userId } }),
+      this.db.parcelOrder
+        ? this.db.parcelOrder.count({ where: { buyerId: userId } })
+        : Promise.resolve(0),
+    ]);
+    const nightVisible = nightCount > 0;
+    const parcelVisible = parcelCount > 0;
+    const sources = (['day', 'night', 'parcel'] as const).filter(
+      (type) =>
+        (type !== 'night' || nightVisible) &&
+        (type !== 'parcel' || parcelVisible) &&
+        (channel === 'all' || type === channel),
     );
     const results = await Promise.allSettled(
       sources.map(async (type) => {
+        if (type === 'parcel') {
+          const rows = await this.db.parcelOrder.findMany({
+            where: { buyerId: userId },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          });
+          return rows.map((row) => parcelOrderRow(row));
+        }
         const rows =
           type === 'day'
             ? await this.day.orders(userId)
@@ -160,6 +254,11 @@ export class UserOrdersService {
       errors.push(sources[i]);
       return [];
     });
-    return { ...userOrderPage(rows, channel, status, page, pageSize), errors, nightVisible };
+    return {
+      ...userOrderPage(rows, channel, status, page, pageSize),
+      errors,
+      nightVisible,
+      parcelVisible,
+    };
   }
 }
