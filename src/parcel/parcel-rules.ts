@@ -229,7 +229,7 @@ export function computeSplit(
   }
   requireThat(total === fee * 10000, '四方分成合计须等于服务费');
   result.runner = fee - result.station - result.campus - result.platform;
-  requireThat(result.runner >= 0, '舍入后的代拿报酬不能为负');
+  requireThat(result.runner >= 0, '舍入后的跑腿报酬不能为负');
   return result;
 }
 export function validateConfig(

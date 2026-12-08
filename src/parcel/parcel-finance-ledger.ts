@@ -432,9 +432,9 @@ export abstract class ParcelLedger extends ParcelCouponService {
     });
     const total = paid._sum.amount || 0;
     if (cause === 'consumer' || cause === 'provider')
-      net.runner = cents(options.runnerAmount ?? 0, '核定代拿报酬');
+      net.runner = cents(options.runnerAmount ?? 0, '核定跑腿报酬');
     if (net.runner > order.reward + order.tip)
-      throw new BadRequestException('核定报酬超过原代拿报酬');
+      throw new BadRequestException('核定报酬超过原跑腿报酬');
     const prior = await this.state(tx, order);
     // Previously authorized downgrade/refund money is already owed to the buyer.
     // Only the remaining cash, including any effective gratuity, can fund this termination.
@@ -455,7 +455,7 @@ export abstract class ParcelLedger extends ParcelCouponService {
       await this.hold(
         tx,
         order,
-        '履约方终止，正额代拿报酬承担方待核：' + net.runner + '分',
+        '履约方终止，正额跑腿报酬承担方待核：' + net.runner + '分',
         true,
       );
     await this.target(tx, order, net, { campus: 0, platform: 0 }, reason);
@@ -670,7 +670,7 @@ export abstract class ParcelLedger extends ParcelCouponService {
         AND b."campusId"=p."campusId" AND b.role=p.role AND b.payee=p.payee
       WHERE p.role='runner' AND p.payee=${userId}
       UNION ALL
-      SELECT o.id,o."campusId",o.id AS "orderId",(o.reward+o.tip) AS amount,'预计代拿报酬',
+      SELECT o.id,o."campusId",o.id AS "orderId",(o.reward+o.tip) AS amount,'预计跑腿报酬',
         COALESCE(o."acceptedAt",o."createdAt") AS "createdAt",NULL,'estimated',NULL,NULL
       FROM "ParcelOrder" o WHERE o."runnerId"=${userId} AND o.status IN ('accepted','delivering','delivered')
     `;
@@ -940,7 +940,7 @@ export abstract class ParcelLedger extends ParcelCouponService {
                 businessType: 'parcel',
                 userId: bill.payee,
                 type: 'settlement',
-                title: '代拿报酬已打款',
+                title: '跑腿报酬已打款',
                 content:
                   bill.period +
                   ' 周账已核实付款 ¥' +

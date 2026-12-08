@@ -170,7 +170,7 @@ export class ParcelConfigService {
     const row = await tx.parcelConfig.findUnique({ where: { campusId } });
     const s = settingsOf(row),
       p = platformOf(row);
-    requireThat(p.enabled, '当前校区未开启快递代拿');
+    requireThat(p.enabled, '当前校区未开启跑腿服务');
     const size = body.size as Size,
       mode = body.mode as Mode;
     requireThat(

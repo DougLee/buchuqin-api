@@ -31,12 +31,12 @@ export interface MenuNodeDef {
 /* ==================== 菜单树（目录 7 + 菜单 35 + 按钮 60） ==================== */
 
 export const MENU_NODES: MenuNodeDef[] = [
-  { code: 'parcel/Console', name: '快递代拿', type: 1, parent: 'g.ops', path: '/parcel', icon: 'orders', order: 15, perms: ['GET /admin/parcel/config', 'GET /admin/parcel/orders', 'GET /admin/parcel/orders/:id', 'GET /admin/parcel/photos/:id', 'GET /admin/parcel/runners', 'GET /admin/parcel/coupons', 'GET /admin/parcel/bills', 'GET /admin/parcel/stats'] },
-  { code: 'parcel.settings', name: '代拿校区设置', type: 2, parent: 'parcel/Console', path: '', icon: '', order: 1, perms: ['PUT /admin/parcel/config'] },
-  { code: 'parcel.platform', name: '代拿平台配置', type: 2, parent: 'parcel/Console', path: '', icon: '', order: 2, perms: ['PUT /admin/parcel/platform'] },
-  { code: 'parcel.dispatch', name: '代拿调度及异常', type: 2, parent: 'parcel/Console', path: '', icon: '', order: 3, perms: ['POST /admin/parcel/orders/:id/action', 'POST /admin/parcel/orders/:id/photos'] },
-  { code: 'parcel.coupons', name: '代拿发券', type: 2, parent: 'parcel/Console', path: '', icon: '', order: 4, perms: ['POST /admin/parcel/coupons', 'POST /admin/parcel/coupons/:id/issue', 'POST /admin/parcel/coupons/:id/stop', 'POST /admin/parcel/coupons/:id/stock'] },
-  { code: 'parcel.pay', name: '代拿周账付款', type: 2, parent: 'parcel/Console', path: '', icon: '', order: 5, perms: ['POST /admin/parcel/bills/:id/pay'] },
+  { code: 'parcel/Console', name: '跑腿服务', type: 1, parent: 'g.ops', path: '/parcel', icon: 'orders', order: 15, perms: ['GET /admin/parcel/config', 'GET /admin/parcel/orders', 'GET /admin/parcel/orders/:id', 'GET /admin/parcel/photos/:id', 'GET /admin/parcel/runners', 'GET /admin/parcel/coupons', 'GET /admin/parcel/bills', 'GET /admin/parcel/stats'] },
+  { code: 'parcel.settings', name: '跑腿校区设置', type: 2, parent: 'parcel/Console', path: '', icon: '', order: 1, perms: ['PUT /admin/parcel/config'] },
+  { code: 'parcel.platform', name: '跑腿平台配置', type: 2, parent: 'parcel/Console', path: '', icon: '', order: 2, perms: ['PUT /admin/parcel/platform'] },
+  { code: 'parcel.dispatch', name: '跑腿调度及异常', type: 2, parent: 'parcel/Console', path: '', icon: '', order: 3, perms: ['POST /admin/parcel/orders/:id/action', 'POST /admin/parcel/orders/:id/photos'] },
+  { code: 'parcel.coupons', name: '跑腿发券', type: 2, parent: 'parcel/Console', path: '', icon: '', order: 4, perms: ['POST /admin/parcel/coupons', 'POST /admin/parcel/coupons/:id/issue', 'POST /admin/parcel/coupons/:id/stop', 'POST /admin/parcel/coupons/:id/stock'] },
+  { code: 'parcel.pay', name: '跑腿周账付款', type: 2, parent: 'parcel/Console', path: '', icon: '', order: 5, perms: ['POST /admin/parcel/bills/:id/pay'] },
   /* ---------- 目录：运营中心 ---------- */
   { code: 'g.ops', name: '运营中心', type: 0, order: 1 },
   { code: 'dashboard', name: '经营总览', type: 1, parent: 'g.ops', path: '/', icon: 'dashboard', order: 1, perms: ['GET /admin/dashboard'] },

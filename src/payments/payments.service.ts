@@ -179,7 +179,7 @@ export class PaymentsService implements OrderPayHooks {
     if (!creds || creds.mchId !== trade.merchantId || creds.appId !== trade.appId)
       throw new BadRequestException('原支付商户配置已变化');
     return this.jsapiPrepay(creds, { outTradeNo: trade.id, amount: trade.amount,
-      description: '校园快递代拿', openid, timeExpire: trade.expiresAt });
+      description: '校园跑腿服务', openid, timeExpire: trade.expiresAt });
   }
 
   async parcelTradeState(campusId: string, trade: { id: string; merchantId: string; appId: string }) {
@@ -191,7 +191,7 @@ export class PaymentsService implements OrderPayHooks {
 
   async dispatchParcelRefund(refundNo: string) {
     if (!refundNo.startsWith('PFR')) return false;
-    if (!this.parcelHandler) throw new HttpException('代拿退款服务尚未就绪', HttpStatus.SERVICE_UNAVAILABLE);
+    if (!this.parcelHandler) throw new HttpException('跑腿退款服务尚未就绪', HttpStatus.SERVICE_UNAVAILABLE);
     await this.parcelHandler.refund(refundNo);
     return true;
   }
@@ -714,7 +714,7 @@ export class PaymentsService implements OrderPayHooks {
     if (event.trade_state !== 'SUCCESS')
       return { code: 'SUCCESS', message: '非成功交易，忽略' };
     if (event.out_trade_no?.startsWith('PFT')) {
-      if (!this.parcelHandler) throw new HttpException('代拿支付服务尚未就绪', HttpStatus.SERVICE_UNAVAILABLE);
+      if (!this.parcelHandler) throw new HttpException('跑腿支付服务尚未就绪', HttpStatus.SERVICE_UNAVAILABLE);
       await this.parcelHandler.paid(event);
       return { code: 'SUCCESS', message: 'OK' };
     }

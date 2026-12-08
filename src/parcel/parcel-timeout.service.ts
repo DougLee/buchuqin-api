@@ -120,7 +120,7 @@ export class ParcelTimeoutService {
                   orderId: id,
                   businessType: 'parcel',
                   type: 'parcel',
-                  title: '快递代拿订单已自动确认收货',
+                  title: '跑腿订单已自动确认收货',
                   content: '送达满24小时无异议，系统已自动确认收货',
                 },
               });

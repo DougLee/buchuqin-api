@@ -55,7 +55,7 @@ export function parcelOrderRow(value: unknown): UserOrderRow {
           ? 'completed'
           : 'cancelled';
   const sizeText = PARCEL_SIZE_TEXT[String(row.size || '')] || '快递';
-  const modeText = PARCEL_MODE_TEXT[String(row.mode || '')] || '代拿';
+  const modeText = PARCEL_MODE_TEXT[String(row.mode || '')] || '跑腿';
   const createdAt =
     row.createdAt instanceof Date
       ? row.createdAt.toISOString()

@@ -357,7 +357,7 @@ export class NotificationsService {
       // （此前 thing1/phrase2 占位与模板不匹配，线上 47003 data.thing11.value is empty）
       const query = { where: { id: order.id }, select: { items: true, address: true, createdAt: true, paidAt: true } } as const;
       const parcel = order.businessType === 'parcel' && order.id ? await this.db.parcelOrder.findUnique({where:{id:order.id},select:{buildingName:true,createdAt:true,effectiveAt:true}}) : null;
-      const row = parcel ? {items:[{name:'快递代拿'}],address:{buildingName:parcel.buildingName},createdAt:parcel.createdAt,paidAt:parcel.effectiveAt} : order.id && order.businessType !== 'parcel' ? order.businessType === 'night' ? await this.db.nightOrder.findUnique(query) : await this.db.order.findUnique(query) : null;
+      const row = parcel ? {items:[{name:'跑腿服务'}],address:{buildingName:parcel.buildingName},createdAt:parcel.createdAt,paidAt:parcel.effectiveAt} : order.id && order.businessType !== 'parcel' ? order.businessType === 'night' ? await this.db.nightOrder.findUnique(query) : await this.db.order.findUnique(query) : null;
       const items = Array.isArray(row?.items)
         ? (row.items as Array<{ name?: string; product?: { name?: string } }>)
         : [];

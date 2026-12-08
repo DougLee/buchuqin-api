@@ -247,14 +247,14 @@ export class ParcelFinanceService extends ParcelLedger {
     const original = await this.db.parcelTrade.findUnique({
       where: { id: no },
     });
-    if (!original) throw new NotFoundException('未找到代拿支付交易');
+    if (!original) throw new NotFoundException('未找到跑腿支付交易');
     if (
       event.amount?.currency !== 'CNY' ||
       event.amount.total !== original.amount ||
       event.appid !== original.appId ||
       event.mchid !== original.merchantId
     )
-      throw new BadRequestException('代拿支付交易金额或商户信息不符');
+      throw new BadRequestException('跑腿支付交易金额或商户信息不符');
     const transactionId = event.transaction_id;
     const paidOrder = await this.db.$transaction(async (tx) => {
       if (original.kind === 'base')
@@ -342,7 +342,7 @@ export class ParcelFinanceService extends ParcelLedger {
           orderId: order.id,
           userId: order.buyerId,
           type: 'order',
-          title: '快递代拿支付成功',
+          title: '跑腿服务支付成功',
           content: '订单已开始等待接单。',
         },
       });
@@ -687,7 +687,7 @@ export class ParcelFinanceService extends ParcelLedger {
             orderId: order.id,
             userId: order.buyerId,
             type: 'refund',
-            title: '快递代拿退款成功',
+            title: '跑腿服务退款成功',
             content:
               '原支付交易已退回 ¥' + (line.amount / 100).toFixed(2) + '。',
           },

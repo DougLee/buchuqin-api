@@ -204,7 +204,7 @@ export class ParcelAdminService {
               orderId: id,
               businessType: 'parcel',
               type: 'parcel',
-              title: '快递代拿接手邀请',
+              title: '跑腿服务接手邀请',
               content: '请在我接的单中确认是否接手。',
             },
           });

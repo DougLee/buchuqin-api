@@ -52,10 +52,10 @@ export async function event(
     accept: '有人接了你的快递单',
     deliver: '快递已送达，请确认收货',
     correct: '取件信息已更新',
-    closed: '代拿订单已关闭',
+    closed: '跑腿订单已关闭',
     confirm: '消费者已确认收货',
     verify: '收货码核验成功',
-    'handoff-accept': '代拿订单已完成转派',
+    'handoff-accept': '跑腿订单已完成转派',
     'admin-confirm': '校区已核实收货',
     downgrade: '交付方式已更新',
     resolve: '异常反馈已处理',
@@ -143,7 +143,7 @@ export class ParcelOrdersService {
       if (prior) return prior.id;
       await lockKey(tx, 'campus:' + campusId);
       const q = await this.config.quote(tx, campusId, body);
-      requireThat(body.authorized === true, '请确认授权代拿');
+      requireThat(body.authorized === true, '请确认授权跑腿员取件');
       requireThat(q.fee === body.quotedFee, '价格已调整，请重新确认');
       const couponId = body.couponId
         ? stringValue(body.couponId, '优惠券')
@@ -271,7 +271,7 @@ export class ParcelOrdersService {
         user.verifiedPhone === user.phone,
       '请先微信授权验证手机号',
     );
-    requireThat(agreement?.agreedAt, '请先同意代拿规则');
+    requireThat(agreement?.agreedAt, '请先同意跑腿规则');
     const config = await tx.parcelConfig.findUnique({
       where: { campusId: o.campusId },
     });
