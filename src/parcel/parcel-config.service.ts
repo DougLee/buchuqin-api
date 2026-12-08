@@ -119,21 +119,22 @@ export class ParcelConfigService {
               needPhone: !!st.needPhone,
               open: stationHours(s, st).open,
             }))
-        : [],
-      choices = enabled
-        ? s.buildings
-            .filter(
-              (b) =>
-                (b.downstairs || b.room) &&
-                buildings.some((x) => x.id === b.id),
-            )
-            .map((b) => ({
-              ...b,
-              point: b.point || '楼下门口',
-              freeAccess: b.freeAccess ?? false,
-              name: buildings.find((x) => x.id === b.id)!.name,
-            }))
         : [];
+    const savedBuildings = new Map((s.buildings ?? []).map((b) => [b.id, b]));
+    const choices = enabled
+      ? buildings.map((b) => {
+          const saved = savedBuildings.get(b.id);
+          return {
+            id: b.id,
+            name: b.name,
+            downstairs: true,
+            room: true,
+            point: saved?.point || '楼下门口',
+            freeAccess: true,
+            requirement: saved?.requirement || '',
+          };
+        })
+      : [];
     return {
       enabled,
       open: enabled && s.open !== false && stations.some((x) => x.open),
@@ -168,14 +169,22 @@ export class ParcelConfigService {
       sizes.includes(size) && modes.includes(mode),
       '请选择包裹大小和配送方式',
     );
-    const st = s.stations.find((x) => x.enabled && x.id === body.stationId),
-      b = s.buildings.find((x) => x.id === body.buildingId && x[mode]);
-    requireThat(st && b, '站点或楼栋配送方式未开放');
+    const st = s.stations.find((x) => x.enabled && x.id === body.stationId);
+    requireThat(st && typeof body.buildingId === 'string' && body.buildingId, '站点或楼栋不可用');
     const live = await tx.building.findFirst({
-      where: { id: b.id, campusId, status: 'active' },
-      select: { name: true },
+      where: { id: body.buildingId, campusId, status: 'active' },
+      select: { id: true, name: true },
     });
-    if (!live) throw new BadRequestException('楼栋已停用');
+    if (!live) throw new BadRequestException('楼栋不存在或已停用');
+    const savedBuilding = (s.buildings ?? []).find((x) => x.id === live.id);
+    const b = {
+      id: live.id,
+      downstairs: true,
+      room: true,
+      point: savedBuilding?.point || '楼下门口',
+      freeAccess: true,
+      requirement: savedBuilding?.requirement || '',
+    };
     const hours = stationHours(s, st);
     requireThat(hours.open, '当前时段暂不接新单');
     const fee = s.prices[size][mode],

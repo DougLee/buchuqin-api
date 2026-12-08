@@ -305,7 +305,7 @@ describe('代拿资金、两笔微信交易和四方结算', () => {
     ).toMatchObject({
       status: 'waiting',
       effectiveAt: successAt,
-      acceptBy: new Date(+successAt + 900000),
+      acceptBy: new Date(+successAt + 3600000),
     });
     expect(
       (await db.parcelVoucher.findUniqueOrThrow({ where: { id: voucher.id } }))
@@ -1129,15 +1129,23 @@ describe('代拿资金、两笔微信交易和四方结算', () => {
   it('自动异常在确认收货后继续阻断到期与出账，运营结案后解冻', async () => {
     const past = new Date(Date.now() - 8 * 86400000);
     const order = await seed({
-      status: 'delivered',
+      status: 'accepted',
       runnerId,
-      custodianId: runnerId,
-      pickedAt: past,
-      deliveredAt: past,
-      deliveryPhoto: '交付凭证',
+      acceptedAt: past,
+      pickupBy: past,
     });
     await new ParcelTimeoutService(db, orders).sweep(campusId);
     expect((await admin.detail(campusId, order.id)).issueStatus).toBe('open');
+    await db.parcelOrder.update({
+      where: { id: order.id },
+      data: {
+        status: 'delivered',
+        custodianId: runnerId,
+        pickedAt: past,
+        deliveredAt: past,
+        deliveryPhoto: '交付凭证',
+      },
+    });
     await orders.mutate(campusId, buyerId, order.id, 'confirm', {});
     await db.parcelFinanceState.update({
       where: { orderId: order.id },

@@ -45,6 +45,8 @@ export type Settings = {
   prices: Record<Size, Record<Mode, number>>;
 };
 export const DEFAULT_TIPS = [100, 200, 300];
+export const ACCEPT_WINDOW_MS = 60 * 60 * 1000;
+export const AUTO_CONFIRM_MS = 24 * 60 * 60 * 1000;
 export function normalizeSettings(raw: Settings): Settings {
   const s = { ...raw };
   s.open = s.open !== false;
@@ -266,10 +268,8 @@ export function validateConfig(
     '请配置有效的可选加价金额',
   );
   requireThat(
-    Array.isArray(ns.buildings) &&
-      ns.buildings.every((b) => b && typeof b === 'object') &&
-      ns.buildings.some((b) => b.room || b.downstairs),
-    '请先在「校区营业设置」配置并保存服务楼栋',
+    buildingIds.size > 0,
+    '当前校区暂无启用中的楼栋，请先在「楼栋管理」添加楼栋',
   );
   requireThat(
     Array.isArray(ns.stations) &&
@@ -278,21 +278,9 @@ export function validateConfig(
     '请先在「校区营业设置」配置并保存取件站点',
   );
   requireThat(
-    new Set(ns.stations.map((x) => x.id)).size === ns.stations.length &&
-      new Set(ns.buildings.map((x) => x.id)).size === ns.buildings.length,
-    '站点或楼栋重复',
+    new Set(ns.stations.map((x) => x.id)).size === ns.stations.length,
+    '站点重复',
   );
-  for (const b of ns.buildings) {
-    requireThat(buildingIds.has(b.id), '楼栋不属于本校区或已停用');
-    if (b.room || b.downstairs)
-      stringValue(b.point || '楼下门口', '楼下交接点');
-    requireThat(
-      typeof b.freeAccess === 'boolean' &&
-        typeof b.room === 'boolean' &&
-        typeof b.downstairs === 'boolean',
-      '楼栋开关无效',
-    );
-  }
   for (const st of ns.stations.filter((x) => x.enabled)) {
     stringValue(st.id, '站点编号');
     stringValue(st.name, '站点名');
@@ -308,7 +296,6 @@ export function validateConfig(
     }
     for (const size of sizes)
       for (const mode of modes) {
-        if (mode === 'room' && !ns.buildings.some((b) => b.room)) continue;
         const fee = integer(ns.prices?.[size]?.[mode], 0, 10000000, '服务费');
         computeSplit(fee, p.splits?.[st.id]?.[size]?.[mode]);
       }

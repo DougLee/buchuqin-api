@@ -1993,7 +1993,9 @@ model ParcelPhoto {
   order ParcelOrder? @relation(fields:[orderId],references:[id])
   actorId String
   stage String
-  content Bytes
+  storageKey String?
+  mime String @default("image/webp")
+  content Bytes?
   createdAt DateTime @default(now())
   @@index([orderId])
 }

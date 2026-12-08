@@ -12,7 +12,12 @@ import { PrismaService } from '../database/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PaymentsService, WechatTrade } from '../payments/payments.service';
 import { ParcelLedger } from './parcel-finance-ledger';
-import { platformOf, settingsOf, stationHours } from './parcel-rules';
+import {
+  ACCEPT_WINDOW_MS,
+  platformOf,
+  settingsOf,
+  stationHours,
+} from './parcel-rules';
 
 const minute = 60_000;
 const refundHold = '微信原路退款未完成，须核对原交易';
@@ -291,7 +296,7 @@ export class ParcelFinanceService extends ParcelLedger {
           data: {
             status: 'waiting',
             effectiveAt: paidAt,
-            acceptBy: new Date(+paidAt + 15 * minute),
+            acceptBy: new Date(+paidAt + ACCEPT_WINDOW_MS),
           },
         });
       } else if (effective) {

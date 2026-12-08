@@ -187,15 +187,15 @@ describe('用户端快递代拿订单和实物交接', () => {
     await admin.save(campusId, 'settings', settings, 'ops');
     await admin.save(campusId, 'platform', platform, 'ops');
   });
-  it('寝室单按绑定可见，脱敏大厅、现场凭证、转派确认与核码结算', async () => {
+  it('寝室单全校免绑定可见，抢单需确认入楼，脱敏大厅、WebP现场凭证、转派确认与核码结算', async () => {
     const { id: raw } = await free('room'),
       id = String(raw);
-    await expect(orders.detail(campusId, first, id)).rejects.toThrow();
-    for (const who of [first, second])
-      await orders.bind(campusId, who, buildingId);
     const hall = await orders.detail(campusId, first, id);
     expect(hall).not.toHaveProperty('pickupCode');
     expect(hall).not.toHaveProperty('receiptCode');
+    await expect(
+      orders.mutate(campusId, first, id, 'accept', { canEnter: false }),
+    ).rejects.toThrow('上楼条件');
     await orders.mutate(campusId, first, id, 'accept', { canEnter: true });
     await expect(
       orders.mutate(campusId, buyer, id, 'cancel', {}),
@@ -247,9 +247,9 @@ describe('用户端快递代拿订单和实物交接', () => {
         where: { orderId: id, role: 'runner', payee: second, amount: 300 },
       }),
     ).toBe(1);
-    expect(
-      await photos.read(proof.id, { orderId: id, actorId: buyer }),
-    ).toBeTruthy();
+    const stream = await photos.read(proof.id, { orderId: id, actorId: buyer });
+    expect(stream).toBeTruthy();
+    expect(stream.getHeaders().type).toBe('image/webp');
   });
   it('已送达后运营接管：旧凭证归档，实物重交接、重新送达后才可签收，收益仅记最终配送人', async () => {
     const id = String((await free()).id);
@@ -261,10 +261,6 @@ describe('用户端快递代拿订单和实物交接', () => {
         action: name,
         reason: '核实实物',
         ...body,
-      });
-    const reminders = () =>
-      db.parcelEvent.count({
-        where: { orderId: id, kind: 'receipt-reminder' },
       });
     const timeout = new ParcelTimeoutService(db, orders);
     const ageDelivery = () =>
@@ -278,9 +274,10 @@ describe('用户端快递代拿订单和实物交接', () => {
     await action(first, 'pickup', { photo: pickup.id });
     const oldPhoto = await photos.upload(first, id, 'delivery', file);
     await action(first, 'deliver', { photo: oldPhoto.id });
+    await action(buyer, 'report', { reason: '未收到包裹' });
     await ageDelivery();
     await timeout.sweep(campusId);
-    expect(await reminders()).toBe(1);
+    expect((await row()).status).toBe('delivered');
 
     await operate('takeover', {
       place: '校区服务台',
@@ -345,8 +342,7 @@ describe('用户端快递代拿订单和实物交接', () => {
     });
     await ageDelivery();
     await timeout.sweep(campusId);
-    await timeout.sweep(campusId);
-    expect(await reminders()).toBe(2);
+    expect((await row()).status).toBe('delivered');
     await Promise.all([action(buyer, 'confirm'), operate('confirm')]);
     expect(await row()).toMatchObject({
       status: 'completed',
@@ -523,6 +519,32 @@ describe('用户端快递代拿订单和实物交接', () => {
     ).rejects.toThrow('当前时段暂不接新单');
 
     await admin.save(campusId, 'settings', settings, 'admin');
+  });
+  it('送达满24小时无异议自动确认收货并触发结算', async () => {
+    const id = String((await free()).id);
+    await orders.mutate(campusId, first, id, 'accept', {});
+    const pickup = await photos.upload(first, id, 'pickup', file);
+    await orders.mutate(campusId, first, id, 'pickup', { photo: pickup.id });
+    const delivery = await photos.upload(first, id, 'delivery', file);
+    await orders.mutate(campusId, first, id, 'deliver', { photo: delivery.id });
+    await db.parcelOrder.update({
+      where: { id },
+      data: { deliveredAt: new Date(Date.now() - 25 * 3600000) },
+    });
+    const timeout = new ParcelTimeoutService(db, orders);
+    await timeout.sweep(campusId);
+    const done = await db.parcelOrder.findUniqueOrThrow({ where: { id } });
+    expect(done.status).toBe('completed');
+    expect(
+      await db.parcelEvent.count({
+        where: { orderId: id, kind: 'auto-confirm' },
+      }),
+    ).toBe(1);
+    expect(
+      await db.parcelPosting.count({
+        where: { orderId: id, role: 'runner', payee: first },
+      }),
+    ).toBe(1);
   });
   afterAll(async () => {
     const where = { campusId },

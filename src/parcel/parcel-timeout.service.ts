@@ -6,8 +6,9 @@ import {
   ParcelOrdersService,
   lockedOrder,
   event,
+  hasCurrentDelivery,
 } from './parcel-orders.service';
-import { settingsOf } from './parcel-rules';
+import { AUTO_CONFIRM_MS, settingsOf } from './parcel-rules';
 @Injectable()
 export class ParcelTimeoutService {
   private readonly log = new Logger(ParcelTimeoutService.name);
@@ -73,8 +74,8 @@ export class ParcelTimeoutService {
         },
         {
           status: 'delivered',
-          deliveredAt: { lte: new Date(+now - 86400000) },
-          receiptRemindedAt: null,
+          deliveredAt: { lte: new Date(+now - AUTO_CONFIRM_MS) },
+          OR: [{ issueStatus: null }, { issueStatus: { not: 'open' } }],
         },
       ],
     };
@@ -95,6 +96,37 @@ export class ParcelTimeoutService {
             });
             return;
           }
+          if (
+            o.status === 'delivered' &&
+            o.issueStatus !== 'open' &&
+            o.deliveredAt &&
+            +now - +o.deliveredAt >= AUTO_CONFIRM_MS &&
+            hasCurrentDelivery(o)
+          ) {
+            await this.orders.complete(
+              tx,
+              o,
+              'system',
+              'auto-confirm',
+              '送达满24小时无异议自动确认收货',
+            );
+            const recipients = [o.buyerId, o.runnerId].filter(
+              (u): u is string => !!u,
+            );
+            for (const uid of recipients) {
+              await tx.notification.create({
+                data: {
+                  userId: uid,
+                  orderId: id,
+                  businessType: 'parcel',
+                  type: 'parcel',
+                  title: '快递代拿订单已自动确认收货',
+                  content: '送达满24小时无异议，系统已自动确认收货',
+                },
+              });
+            }
+            return;
+          }
           let kind = '',
             title = '',
             userId = o.buyerId;
@@ -112,28 +144,12 @@ export class ParcelTimeoutService {
             userId = o.runnerId!;
           }
           if (
-            o.status === 'delivered' &&
-            o.deliveredAt &&
-            !o.receiptRemindedAt &&
-            +now - +o.deliveredAt >= 86400000
-          ) {
-            kind = 'receipt-reminder';
-            title = '请核实快递是否已收到';
-          }
-          if (
             !kind ||
-            (kind !== 'receipt-reminder' &&
-              (await tx.parcelEvent.findFirst({
-                where: { orderId: id, kind },
-              })))
+            (await tx.parcelEvent.findFirst({
+              where: { orderId: id, kind },
+            }))
           )
             return;
-          if (kind === 'receipt-reminder') {
-            await tx.parcelOrder.update({
-              where: { id },
-              data: { receiptRemindedAt: now },
-            });
-          }
           if (kind !== 'tip-reminder' && o.issueStatus !== 'open') {
             await tx.parcelOrder.update({
               where: { id },

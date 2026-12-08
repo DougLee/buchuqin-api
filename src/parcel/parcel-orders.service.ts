@@ -12,6 +12,7 @@ import { parsePagination } from '../common/pagination';
 import { ParcelConfigService, Tx, lockKey } from './parcel-config.service';
 import { ParcelFinanceService } from './parcel-finance.service';
 import {
+  ACCEPT_WINDOW_MS,
   activeStatuses,
   OrderSnapshot,
   settingsOf,
@@ -215,7 +216,7 @@ export class ParcelOrdersService {
               : now.getTime() + 900000,
           ),
           effectiveAt: free ? now : null,
-          acceptBy: free ? new Date(now.getTime() + 900000) : null,
+          acceptBy: free ? new Date(now.getTime() + ACCEPT_WINDOW_MS) : null,
         },
       });
       if (order.pickupScreenshot) {
@@ -271,15 +272,14 @@ export class ParcelOrdersService {
       '请先微信授权验证手机号',
     );
     requireThat(agreement?.agreedAt, '请先同意代拿规则');
-    const p = await this.permission(tx, userId, o.campusId);
-    requireThat(
-      o.mode === 'downstairs' || p.allowed.has(o.buildingId),
-      '当前楼栋不在可接范围',
-    );
+    const config = await tx.parcelConfig.findUnique({
+      where: { campusId: o.campusId },
+    });
+    const s = settingsOf(config);
     const count = await tx.parcelOrder.count({
       where: { runnerId: userId, status: { in: activeStatuses } },
     });
-    requireThat(count < (p.settings.limit ?? 3), '已达到同时接单上限');
+    requireThat(count < (s.limit ?? 3), '已达到同时接单上限');
   }
   async bind(campusId: string, userId: string, buildingId: string) {
     return this.db.$transaction(async (tx) => {
@@ -313,16 +313,11 @@ export class ParcelOrdersService {
     });
   }
   async hall(campusId: string, userId: string, query: Record<string, string>) {
-    const { allowed } = await this.permission(this.db, userId, campusId);
     const where: Prisma.ParcelOrderWhereInput = {
       campusId,
       buyerId: { not: userId },
       status: 'waiting',
       acceptBy: { gt: new Date() },
-      OR: [
-        { mode: 'downstairs' },
-        { mode: 'room', buildingId: { in: [...allowed] } },
-      ],
       ...(query.stationId ? { stationId: query.stationId } : {}),
       ...(query.buildingId ? { buildingId: query.buildingId } : {}),
       ...(query.mode ? { mode: query.mode } : {}),
@@ -415,12 +410,7 @@ export class ParcelOrdersService {
     const live = activeStatuses.includes(o.status),
       financeVisible = buyer || runner || wasRunner;
     const allowed =
-      (o.status === 'waiting' || invited) &&
-      o.campusId === campusId &&
-      (o.mode === 'downstairs' ||
-        (await this.permission(this.db, userId, campusId)).allowed.has(
-          o.buildingId,
-        ));
+      (o.status === 'waiting' || invited) && o.campusId === campusId;
     if (
       !buyer &&
       !runner &&
