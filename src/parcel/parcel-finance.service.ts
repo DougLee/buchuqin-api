@@ -77,17 +77,25 @@ export class ParcelFinanceService extends ParcelLedger {
     now: Date,
   ) {
     if (order.status !== 'pending_payment' || order.payBy <= now) return false;
-    const row = await tx.parcelConfig.findUnique({
-      where: { campusId: order.campusId },
-    });
+    const [row, dbBuilding] = await Promise.all([
+      tx.parcelConfig.findUnique({
+        where: { campusId: order.campusId },
+      }),
+      tx.building.findUnique({
+        where: { id: order.buildingId },
+        select: { status: true, campusId: true },
+      }),
+    ]);
     if (!platformOf(row).enabled) return false;
     const settings = settingsOf(row);
-    const station = settings.stations?.find((s) => s.id === order.stationId);
-    const building = settings.buildings?.find((b) => b.id === order.buildingId);
+    if (settings.open === false) return false;
+    const station = settings.stations?.find(
+      (s) => s.id === order.stationId && s.enabled,
+    );
+    if (!station) return false;
     if (
-      !station ||
-      !building ||
-      !(order.mode === 'room' ? building.room : building.downstairs)
+      dbBuilding &&
+      (dbBuilding.campusId !== order.campusId || dbBuilding.status !== 'active')
     )
       return false;
     return stationHours(settings, station, now).open;

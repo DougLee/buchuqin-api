@@ -20,6 +20,7 @@ import { ParcelConfigService } from './parcel-config.service';
 import { ParcelOrdersService, type Input } from './parcel-orders.service';
 import { ParcelFinanceService } from './parcel-finance.service';
 import { ParcelPhotosService } from './parcel-photos.service';
+import { ParcelOcrService } from './parcel-ocr.service';
 import { integer, stringValue } from './parcel-rules';
 
 const imageUpload = FileInterceptor('file', {
@@ -34,6 +35,7 @@ export class ParcelController {
     readonly config: ParcelConfigService,
     readonly finance: ParcelFinanceService,
     readonly photos: ParcelPhotosService,
+    readonly ocr: ParcelOcrService,
   ) {}
   @Get('entry') async entry(@Req() r: AuthRequest) {
     return ok(await this.config.entry(r.user.id, r.user.campusId));
@@ -103,6 +105,11 @@ export class ParcelController {
     @UploadedFile() f: Express.Multer.File,
   ) {
     return ok(await this.photos.upload(r.user.id, null, 'screenshot', f));
+  }
+  @Post('ocr-pickup')
+  @UseInterceptors(imageUpload)
+  async ocrPickup(@UploadedFile() f: Express.Multer.File) {
+    return ok(await this.ocr.recognizePickup(f));
   }
   @Post('orders/:id/photos')
   @UseInterceptors(imageUpload)

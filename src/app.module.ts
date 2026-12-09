@@ -3,6 +3,7 @@ import { ParcelOrdersService } from './parcel/parcel-orders.service';
 import { ParcelAdminService } from './parcel/parcel-admin.service';
 import { ParcelFinanceService } from './parcel/parcel-finance.service';
 import { ParcelPhotosService } from './parcel/parcel-photos.service';
+import { ParcelOcrService } from './parcel/parcel-ocr.service';
 import { ParcelTimeoutService } from './parcel/parcel-timeout.service';
 import { ParcelController } from './parcel/parcel.controller';
 import { ParcelAdminController } from './parcel/parcel-admin.controller';
@@ -118,6 +119,7 @@ const adminDistDir = process.env.ADMIN_DIST_DIR ?? '';
     ParcelAdminService,
     ParcelFinanceService,
     ParcelPhotosService,
+    ParcelOcrService,
     ParcelTimeoutService,
     PrismaService,
     BusinessService,
