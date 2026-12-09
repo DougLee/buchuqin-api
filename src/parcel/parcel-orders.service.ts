@@ -239,20 +239,29 @@ export class ParcelOrdersService {
     return this.detail(campusId, buyerId, id);
   }
   async permission(tx: Tx, userId: string, campusId: string) {
-    const [config, binding] = await Promise.all([
+    const [config, binding, defaultAddress] = await Promise.all([
       tx.parcelConfig.findUnique({ where: { campusId } }),
       tx.parcelBinding.findUnique({
         where: { campusId_userId: { campusId, userId } },
       }),
+      tx.address.findFirst({
+        where: { userId, campusId },
+        orderBy: [{ isDefault: 'desc' }, { id: 'asc' }],
+        select: { buildingId: true, buildingName: true },
+      }),
     ]);
     const s = settingsOf(config);
+    const userBuildingId =
+      defaultAddress?.buildingId || binding?.buildingId || null;
     return {
       settings: s,
+      userBuildingId,
+      userBuildingName: defaultAddress?.buildingName || '',
       allowed: new Set([
         ...(s.buildings ?? [])
           .filter((b) => b.freeAccess === true)
           .map((b) => b.id),
-        ...(binding ? [binding.buildingId] : []),
+        ...(userBuildingId ? [userBuildingId] : []),
       ]),
     };
   }
@@ -313,11 +322,23 @@ export class ParcelOrdersService {
     });
   }
   async hall(campusId: string, userId: string, query: Record<string, string>) {
+    const perm = await this.permission(this.db, userId, campusId);
+    const accessible = [...perm.allowed];
+    const roomVisibility: Prisma.ParcelOrderWhereInput =
+      accessible.length > 0
+        ? {
+            OR: [
+              { mode: 'downstairs' },
+              { mode: 'room', buildingId: { in: accessible } },
+            ],
+          }
+        : { mode: 'downstairs' };
     const where: Prisma.ParcelOrderWhereInput = {
       campusId,
       buyerId: { not: userId },
       status: 'waiting',
       acceptBy: { gt: new Date() },
+      AND: [roomVisibility],
       ...(query.stationId ? { stationId: query.stationId } : {}),
       ...(query.buildingId ? { buildingId: query.buildingId } : {}),
       ...(query.mode ? { mode: query.mode } : {}),
@@ -345,6 +366,8 @@ export class ParcelOrdersService {
       total,
       page,
       pageSize,
+      userBuildingId: perm.userBuildingId,
+      userBuildingName: perm.userBuildingName,
     };
   }
   async list(userId: string, campusId: string, query: Record<string, string>) {
@@ -409,8 +432,15 @@ export class ParcelOrdersService {
       );
     const live = activeStatuses.includes(o.status),
       financeVisible = buyer || runner || wasRunner;
+    let roomAllowed = true;
+    if (!buyer && !runner && !wasRunner && o.mode === 'room') {
+      const perm = await this.permission(this.db, userId, campusId);
+      roomAllowed = perm.allowed.has(o.buildingId);
+    }
     const allowed =
-      (o.status === 'waiting' || invited) && o.campusId === campusId;
+      (o.status === 'waiting' || invited) &&
+      o.campusId === campusId &&
+      roomAllowed;
     if (
       !buyer &&
       !runner &&
@@ -563,8 +593,14 @@ export class ParcelOrdersService {
             (invited && activeStatuses.includes(o.status)),
           '订单已被接走或已失效',
         );
-        if (o.mode === 'room')
+        if (o.mode === 'room') {
+          const perm = await this.permission(tx, userId, o.campusId);
+          requireThat(
+            perm.allowed.has(o.buildingId),
+            '送到寝室订单仅限同楼栋同学接单，请先完善本楼寝室地址',
+          );
           requireThat(body.canEnter === true, '请确认符合上楼条件');
+        }
         if (!o.pickedAt && o.status !== 'waiting')
           requireThat(o.status === 'accepted', '当前状态不能转派');
         const proposal = o.pickedAt

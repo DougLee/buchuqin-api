@@ -104,8 +104,23 @@ describe('用户端快递代拿订单和实物交接', () => {
           campusId,
         },
       });
-    for (const userId of [first, second])
+    for (const userId of [first, second]) {
       await db.parcelRunner.create({ data: { userId, agreedAt: new Date() } });
+      await db.address.create({
+        data: {
+          userId,
+          campusId,
+          campusName: '快递验收',
+          buildingId,
+          buildingName: '3号楼',
+          floor: 3,
+          room: '301',
+          contactName: userId,
+          phone: '13800000000',
+          isDefault: true,
+        },
+      });
+    }
     await admin.save(campusId, 'settings', settings, 'ops');
     await admin.save(campusId, 'platform', platform, 'platform');
     const t = await finance.createCoupon(campusId, {
@@ -187,7 +202,69 @@ describe('用户端快递代拿订单和实物交接', () => {
     await admin.save(campusId, 'settings', settings, 'ops');
     await admin.save(campusId, 'platform', platform, 'ops');
   });
-  it('寝室单全校免绑定可见，抢单需确认入楼，脱敏大厅、WebP现场凭证、转派确认与核码结算', async () => {
+  it('送到寝室订单仅同楼栋可见且可接单，外楼同学只能看楼下单并拦截越权接单', async () => {
+    const otherBuildingId = campusId + '-other-building';
+    const outsider = campusId + '-outsider';
+    await db.building.create({
+      data: { id: otherBuildingId, name: '9号楼', campusId },
+    });
+    await db.user.create({
+      data: {
+        id: outsider,
+        nickname: outsider,
+        phone: '13800000009',
+        verifiedPhone: '13800000009',
+        phoneVerificationSource: 'wechat',
+        phoneVerifiedAt: new Date(),
+        campusId,
+      },
+    });
+    await db.parcelRunner.create({
+      data: { userId: outsider, agreedAt: new Date() },
+    });
+    await db.address.create({
+      data: {
+        userId: outsider,
+        campusId,
+        campusName: '快递验收',
+        buildingId: otherBuildingId,
+        buildingName: '9号楼',
+        floor: 2,
+        room: '201',
+        contactName: outsider,
+        phone: '13800000009',
+        isDefault: true,
+      },
+    });
+    const roomOrder = await free('room');
+    const downstairsOrder = await free('downstairs');
+    const outsiderHall = await orders.hall(campusId, outsider, {});
+    expect(outsiderHall.list.some((o) => o.id === roomOrder.id)).toBe(false);
+    expect(outsiderHall.list.some((o) => o.id === downstairsOrder.id)).toBe(
+      true,
+    );
+    await expect(
+      orders.detail(campusId, outsider, String(roomOrder.id)),
+    ).rejects.toThrow('不在可见范围');
+    await expect(
+      orders.mutate(campusId, outsider, String(roomOrder.id), 'accept', {
+        canEnter: true,
+      }),
+    ).rejects.toThrow('同楼栋');
+
+    const sameBuildingHall = await orders.hall(campusId, first, {});
+    expect(sameBuildingHall.list.some((o) => o.id === roomOrder.id)).toBe(true);
+
+    await orders.mutate(campusId, buyer, String(roomOrder.id), 'cancel', {});
+    await orders.mutate(
+      campusId,
+      buyer,
+      String(downstairsOrder.id),
+      'cancel',
+      {},
+    );
+  });
+  it('寝室单同楼栋可见，抢单需确认入楼，脱敏大厅、WebP现场凭证、转派确认与核码结算', async () => {
     const { id: raw } = await free('room'),
       id = String(raw);
     const hall = await orders.detail(campusId, first, id);
@@ -562,12 +639,16 @@ describe('用户端快递代拿订单和实物交接', () => {
     await db.parcelCouponTemplate.deleteMany({ where });
     await db.parcelConfig.deleteMany({ where });
     await db.parcelBinding.deleteMany({ where });
+    const userIds = (
+      await db.user.findMany({ where, select: { id: true } })
+    ).map((u) => u.id);
     await db.parcelRunner.deleteMany({
-      where: { userId: { in: [first, second] } },
+      where: { userId: { in: userIds } },
     });
     await db.notification.deleteMany({
-      where: { userId: { in: [buyer, first, second] } },
+      where: { userId: { in: userIds } },
     });
+    await db.address.deleteMany({ where });
     await db.user.deleteMany({ where });
     await db.building.deleteMany({ where });
     await db.campus.deleteMany({ where: { id: campusId } });
