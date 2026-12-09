@@ -54,7 +54,7 @@ export function normalizeSettings(raw: Settings): Settings {
   s.responseMinutes = s.responseMinutes ?? 15;
   s.planMinutes = s.planMinutes ?? 30;
   s.handoffMinutes = s.handoffMinutes ?? 20;
-  s.limit = s.limit ?? 3;
+  s.limit = s.limit ?? 5;
   s.tips = Array.isArray(s.tips) && s.tips.length > 0 ? s.tips : [...DEFAULT_TIPS];
   s.primaryContact = typeof s.primaryContact === 'string' ? s.primaryContact.trim() : '';
   s.backupContact = typeof s.backupContact === 'string' ? s.backupContact.trim() : '';
@@ -273,7 +273,7 @@ export function validateConfig(
     'handoffMinutes',
   ] as const)
     integer(ns[n], 1, 10080, durationLabels[n]);
-  integer(ns.limit ?? 3, 1, 999, '接单上限');
+  integer(ns.limit ?? 5, 1, 999, '接单上限');
   if (ns.primaryContact) stringValue(ns.primaryContact, '异常联系人', 180, true);
   if (ns.backupContact) stringValue(ns.backupContact, '备用联系人', 180, true);
   requireThat(

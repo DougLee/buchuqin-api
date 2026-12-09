@@ -288,7 +288,7 @@ export class ParcelOrdersService {
     const count = await tx.parcelOrder.count({
       where: { runnerId: userId, status: { in: activeStatuses } },
     });
-    requireThat(count < (s.limit ?? 3), '已达到同时接单上限');
+    requireThat(count < (s.limit ?? 5), '已达到同时接单上限');
   }
   async bind(campusId: string, userId: string, buildingId: string) {
     return this.db.$transaction(async (tx) => {
@@ -519,6 +519,12 @@ export class ParcelOrdersService {
         )?.servicePhone ||
         ''
       : undefined;
+    const buyerGzh =
+      buyer && this.notifications
+        ? await this.notifications
+            .resolveUserGzhInfo(userId, o.campusId)
+            .catch(() => undefined)
+        : undefined;
     return {
       ...publicRow,
       actions,
@@ -564,7 +570,12 @@ export class ParcelOrdersService {
           }
         : {}),
       ...(buyer
-        ? { receiptCode: o.receiptCode, payBy: o.payBy, couponId: o.couponId }
+        ? {
+            receiptCode: o.receiptCode,
+            payBy: o.payBy,
+            couponId: o.couponId,
+            ...(buyerGzh ?? {}),
+          }
         : {}),
     };
   }
@@ -783,21 +794,48 @@ export class ParcelOrdersService {
         return;
       } else throw new ForbiddenException('不支持的订单操作');
       await event(tx, o, userId, action);
-      if (action === 'deliver') return { orderId: o.id, buyerId: o.buyerId };
+      if (action === 'pickup')
+        return {
+          kind: 'pickup' as const,
+          orderId: o.id,
+          campusId: o.campusId,
+          buyerId: o.buyerId,
+          stationName: o.stationName,
+          buildingName: o.buildingName,
+          fee: o.fee,
+          discount: o.discount,
+        };
+      if (action === 'deliver')
+        return { kind: 'deliver' as const, orderId: o.id, buyerId: o.buyerId };
       return;
     });
     if (typeof outcome === 'string') requireThat(false, outcome);
-    if (outcome && this.notifications)
-      void this.notifications
-        .orderStatusPush({
-          businessType: 'parcel',
-          id: outcome.orderId,
-          orderNo: outcome.orderId,
-          userId: outcome.buyerId,
-          status: 'delivered',
-          statusText: '快递已送达',
-        })
-        .catch(() => undefined);
+    if (outcome && this.notifications) {
+      if (outcome.kind === 'pickup') {
+        void this.notifications
+          .notifyParcelPickedUp({
+            id: outcome.orderId,
+            campusId: outcome.campusId,
+            buyerId: outcome.buyerId,
+            stationName: outcome.stationName,
+            buildingName: outcome.buildingName,
+            fee: outcome.fee,
+            discount: outcome.discount,
+          })
+          .catch(() => undefined);
+      } else {
+        void this.notifications
+          .orderStatusPush({
+            businessType: 'parcel',
+            id: outcome.orderId,
+            orderNo: outcome.orderId,
+            userId: outcome.buyerId,
+            status: 'delivered',
+            statusText: '快递已送达',
+          })
+          .catch(() => undefined);
+      }
+    }
     return this.detail(campusId, userId, id);
   }
   async photo(

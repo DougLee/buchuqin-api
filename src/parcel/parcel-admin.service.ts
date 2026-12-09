@@ -59,19 +59,27 @@ export class ParcelAdminService {
   private async userNameMap(ids: Array<string | null | undefined>) {
     const unique = [...new Set(ids.filter((x): x is string => !!x))];
     const map = new Map<string, string>();
-    if (!unique.length) return map;
+    map.set('system', '系统');
+    const lookup = unique.filter((id) => id !== 'system');
+    if (!lookup.length) return map;
     const [users, admins] = await Promise.all([
       this.db.user.findMany({
-        where: { id: { in: unique } },
+        where: { id: { in: lookup } },
         select: { id: true, nickname: true, phone: true },
       }),
       this.db.adminAccount.findMany({
-        where: { id: { in: unique } },
+        where: { id: { in: lookup } },
         select: { id: true, nickname: true, username: true },
       }),
     ]);
     for (const u of users) {
-      map.set(u.id, u.nickname?.trim() || u.phone?.trim() || u.id);
+      const nick = u.nickname?.trim();
+      const phone = u.phone?.trim();
+      const label =
+        nick && phone
+          ? `${nick}（${phone}）`
+          : nick || phone || u.id;
+      map.set(u.id, label);
     }
     for (const a of admins) {
       if (!map.has(a.id)) {
@@ -141,15 +149,38 @@ export class ParcelAdminService {
       },
     });
     if (!o) throw new NotFoundException('订单不存在');
-    const [finance, trades, refunds, postings, names] = await Promise.all([
+    const [finance, trades, refunds, postings] = await Promise.all([
       this.db.parcelFinanceState.findUnique({ where: { orderId: id } }),
       this.db.parcelTrade.findMany({ where: { orderId: id } }),
       this.db.parcelRefundLine.findMany({ where: { orderId: id } }),
       this.db.parcelPosting.findMany({ where: { orderId: id } }),
-      this.userNameMap([o.buyerId, o.runnerId, o.custodianId, o.handoffTo]),
     ]);
+    const names = await this.userNameMap([
+      o.buyerId,
+      o.runnerId,
+      o.custodianId,
+      o.handoffTo,
+      ...o.events.map((e) => e.actorId),
+      ...postings.filter((p) => p.role === 'runner').map((p) => p.payee),
+    ]);
+    const events = o.events.map((e) => ({
+      ...e,
+      actorName: names.get(e.actorId) || e.actorId,
+    }));
+    const enrichedPostings = postings.map((p) => ({
+      ...p,
+      payeeName:
+        p.role === 'runner'
+          ? names.get(p.payee) || p.payee
+          : p.role === 'campus'
+            ? '校区运营'
+            : p.role === 'platform'
+              ? '平台'
+              : o.stationName || p.payee,
+    }));
     return {
       ...o,
+      events,
       buyerName: names.get(o.buyerId) || o.buyerId,
       runnerName: o.runnerId ? names.get(o.runnerId) || o.runnerId : null,
       custodianName: o.custodianId
@@ -161,7 +192,7 @@ export class ParcelAdminService {
       finance,
       trades,
       refunds,
-      postings,
+      postings: enrichedPostings,
     };
   }
   async runners(campusId: string, id: string, q?: string) {

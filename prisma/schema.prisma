@@ -488,6 +488,7 @@ model User {
   avatar              String                  @default("")
   role                String                  @default("user")
   openid              String?                 @unique
+  unionId             String?
   createdAt           DateTime                @default(now())
   addresses           Address[]
   cartItems           CartItem[]
@@ -498,6 +499,25 @@ model User {
   userCoupons         UserCoupon[]
   recruitApplications RecruitingApplication[]
   nightOrders         NightOrder[]
+  gzhBindings         UserGzhBinding[]
+
+  @@index([unionId])
+}
+
+/// C 端用户 × 服务号 绑定表：与 StaffGzhBinding 同构，用于跑腿取件等节点向已关注服务号的下单人推送模板消息
+model UserGzhBinding {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  gzhAppId  String
+  gzhOpenid String
+  unionId   String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, gzhAppId])
+  @@unique([gzhAppId, gzhOpenid])
+  @@index([unionId, gzhAppId])
 }
 
 model Category {

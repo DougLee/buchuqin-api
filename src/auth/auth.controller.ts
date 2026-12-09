@@ -602,6 +602,7 @@ export class AuthController {
             phone: '',
             role: 'user',
             openid: session.openid,
+            ...(session.unionid ? { unionId: session.unionid } : {}),
           },
         });
         created = true;
@@ -628,6 +629,13 @@ export class AuthController {
           );
         }
       }
+    }
+    if (session.unionid && user.unionId !== session.unionid) {
+      await this.db.user
+        .update({ where: { id: user.id }, data: { unionId: session.unionid } })
+        .catch(() => undefined);
+      user = { ...user, unionId: session.unionid };
+      void this.notifications?.syncGzhBindings().catch(() => undefined);
     }
     const claims: AuthUser = {
       id: user.id,
