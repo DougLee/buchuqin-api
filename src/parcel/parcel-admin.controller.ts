@@ -99,14 +99,22 @@ export class ParcelAdminController {
     @Req() r: RbacRequest,
     @Param('id') id: string,
   ) {
-    return ok(await this.admin.detail(await this.scope(r), id));
+    return ok(await this.admin.detail(await this.scope(r), id, !!r.rbac?.super));
   }
   @Post('orders/:id/action') async action(
     @Req() r: RbacRequest,
     @Param('id') id: string,
     @Body() b: Input,
   ) {
-    return ok(await this.admin.action(await this.scope(r), id, r.user.id, b));
+    return ok(
+      await this.admin.action(
+        await this.scope(r),
+        id,
+        r.user.id,
+        b,
+        !!r.rbac?.super,
+      ),
+    );
   }
   @Post('orders/:id/photos')
   @UseInterceptors(

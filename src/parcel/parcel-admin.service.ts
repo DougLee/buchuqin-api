@@ -131,10 +131,10 @@ export class ParcelAdminService {
     }));
     return { list, total, page, pageSize };
   }
-  async detail(campusId: string, id: string) {
+  async detail(campusId: string, id: string, includeReceiptCode = false) {
     const o = await this.db.parcelOrder.findFirst({
       where: { id, campusId },
-      omit: { receiptCode: true },
+      ...(includeReceiptCode ? {} : { omit: { receiptCode: true } }),
       include: {
         events: { orderBy: { createdAt: 'asc' } },
         photos: { select: { id: true, stage: true, createdAt: true } },
@@ -192,7 +192,13 @@ export class ParcelAdminService {
     }
     return { list, total: list.length };
   }
-  async action(campusId: string, id: string, actor: string, body: Input) {
+  async action(
+    campusId: string,
+    id: string,
+    actor: string,
+    body: Input,
+    includeReceiptCode = false,
+  ) {
     const reason = stringValue(body.reason, '核实依据或原因', 1000),
       action = String(body.action);
     if (action === 'retry-refund') {
@@ -204,7 +210,7 @@ export class ParcelAdminService {
         stringValue(body.expectedRefundNo, '原退款单号'),
         reason,
       );
-      return this.detail(campusId, id);
+      return this.detail(campusId, id, includeReceiptCode);
     }
     await this.db.$transaction(async (tx) => {
       let o = await lockedOrder(tx, id);
@@ -464,7 +470,7 @@ export class ParcelAdminService {
           requireThat(false, '不支持的运营操作');
       }
     });
-    return this.detail(campusId, id);
+    return this.detail(campusId, id, includeReceiptCode);
   }
   stats(campusId: string, query: Record<string, string> = {}) {
     return parcelStats(this.db, campusId, query);
