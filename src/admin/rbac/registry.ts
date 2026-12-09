@@ -31,12 +31,6 @@ export interface MenuNodeDef {
 /* ==================== 菜单树（目录 7 + 菜单 35 + 按钮 60） ==================== */
 
 export const MENU_NODES: MenuNodeDef[] = [
-  { code: 'parcel/Console', name: '跑腿服务', type: 1, parent: 'g.ops', path: '/parcel', icon: 'orders', order: 15, perms: ['GET /admin/parcel/config', 'GET /admin/parcel/orders', 'GET /admin/parcel/orders/:id', 'GET /admin/parcel/photos/:id', 'GET /admin/parcel/runners', 'GET /admin/parcel/coupons', 'GET /admin/parcel/bills', 'GET /admin/parcel/stats'] },
-  { code: 'parcel.settings', name: '跑腿校区设置', type: 2, parent: 'parcel/Console', path: '', icon: '', order: 1, perms: ['PUT /admin/parcel/config'] },
-  { code: 'parcel.platform', name: '跑腿平台配置', type: 2, parent: 'parcel/Console', path: '', icon: '', order: 2, perms: ['PUT /admin/parcel/platform'] },
-  { code: 'parcel.dispatch', name: '跑腿调度及异常', type: 2, parent: 'parcel/Console', path: '', icon: '', order: 3, perms: ['POST /admin/parcel/orders/:id/action', 'POST /admin/parcel/orders/:id/photos'] },
-  { code: 'parcel.coupons', name: '跑腿发券', type: 2, parent: 'parcel/Console', path: '', icon: '', order: 4, perms: ['POST /admin/parcel/coupons', 'POST /admin/parcel/coupons/:id/issue', 'POST /admin/parcel/coupons/:id/stop', 'POST /admin/parcel/coupons/:id/stock'] },
-  { code: 'parcel.pay', name: '跑腿周账付款', type: 2, parent: 'parcel/Console', path: '', icon: '', order: 5, perms: ['POST /admin/parcel/bills/:id/pay'] },
   /* ---------- 目录：运营中心 ---------- */
   { code: 'g.ops', name: '运营中心', type: 0, order: 1 },
   { code: 'dashboard', name: '经营总览', type: 1, parent: 'g.ops', path: '/', icon: 'dashboard', order: 1, perms: ['GET /admin/dashboard'] },
@@ -153,7 +147,7 @@ export const MENU_NODES: MenuNodeDef[] = [
   { code: 'dispatch.write', name: '调配操作', type: 2, parent: 'dispatch', order: 1, perms: ['POST /admin/dispatch-invitations', 'POST /admin/dispatch-invitations/:id/cancel'] },
 
   /* ---------- 目录：财务系统 ---------- */
-  { code: 'g.fin', name: '财务系统', type: 0, order: 7 },
+  { code: 'g.fin', name: '财务系统', type: 0, order: 8 },
   { code: 'finance', name: '结算中心', type: 1, parent: 'g.fin', path: '/finance', icon: 'finance', order: 1, perms: ['GET /admin/settlements'] },
   { code: 'finance.confirm', name: '账单确认', type: 2, parent: 'finance', order: 1, perms: ['POST /admin/settlements/:id/confirm'] },
   { code: 'finance.pay', name: '标记支付', type: 2, parent: 'finance', order: 2, perms: ['POST /admin/settlements/:id/pay'] },
@@ -162,7 +156,7 @@ export const MENU_NODES: MenuNodeDef[] = [
   { code: 'audit', name: '审计日志', type: 1, parent: 'g.fin', path: '/audit', icon: 'audit', order: 3, perms: ['GET /admin/audit-logs'] },
 
   /* ---------- 目录：系统 ---------- */
-  { code: 'g.sys', name: '系统', type: 0, order: 8 },
+  { code: 'g.sys', name: '系统', type: 0, order: 9 },
   { code: 'accounts', name: '账号管理', type: 1, parent: 'g.sys', path: '/accounts', icon: 'accounts', order: 1, perms: ['GET /admin/accounts', 'GET /admin/rbac/accounts/:id/preview'] },
   // IKKRMM（ADR-0001）：多租户组织只读端点——平台权限（PLATFORM_PATTERNS 拦
   // 校区级授予），页面组件属 IKKRMS（组织 B 开通一条龙），落地前该菜单对
@@ -196,6 +190,18 @@ export const MENU_NODES: MenuNodeDef[] = [
   { code: 'night-orders.refund', name: '夜宵退款', type: 2, parent: 'night-orders', order: 1, perms: ['POST /admin/night/orders/:id/refund', 'POST /admin/night/orders/:id/refund/sync', 'POST /admin/night/orders/:id/after-sale/reject'], remark: '整单/部分/配送费/回库；佣金联动 adjust+clawback' },
   { code: 'night-settlements', name: '夜宵结算', type: 1, parent: 'g.night', path: '/night-settlements', icon: 'finance', order: 3, perms: ['GET /admin/night/settlements'] },
   { code: 'night-settlements.write', name: '夜宵结算操作', type: 2, parent: 'night-settlements', order: 1, perms: ['POST /admin/night/settlements/settle', 'POST /admin/night/settlements/:batch/pay'], remark: '周账单出账/标记打款' },
+
+  /* ---------- 目录：跑腿服务（紧跟夜宵经营下边） ---------- */
+  { code: 'g.parcel', name: '跑腿服务', type: 0, order: 7 },
+  { code: 'parcel-orders', name: '跑腿订单', type: 1, parent: 'g.parcel', path: '/parcel-orders', icon: 'orders', order: 1, perms: ['GET /admin/parcel/orders', 'GET /admin/parcel/orders/:id', 'GET /admin/parcel/photos/:id'] },
+  { code: 'parcel.dispatch', name: '跑腿订单处理', type: 2, parent: 'parcel-orders', order: 1, perms: ['POST /admin/parcel/orders/:id/action'] },
+  { code: 'parcel-settings', name: '跑腿配置', type: 1, parent: 'g.parcel', path: '/parcel-settings', icon: 'campus', order: 2, perms: ['GET /admin/parcel/config'] },
+  { code: 'parcel.settings', name: '跑腿校区设置', type: 2, parent: 'parcel-settings', order: 1, perms: ['PUT /admin/parcel/config'] },
+  { code: 'parcel.platform', name: '跑腿平台配置', type: 2, parent: 'parcel-settings', order: 2, perms: ['PUT /admin/parcel/platform'] },
+  { code: 'parcel-coupons', name: '跑腿优惠券', type: 1, parent: 'g.parcel', path: '/parcel-coupons', icon: 'marketing', order: 3, perms: ['GET /admin/parcel/coupons'] },
+  { code: 'parcel.coupons', name: '跑腿发券', type: 2, parent: 'parcel-coupons', order: 1, perms: ['POST /admin/parcel/coupons', 'POST /admin/parcel/coupons/:id/issue', 'POST /admin/parcel/coupons/:id/stop', 'POST /admin/parcel/coupons/:id/stock'] },
+  { code: 'parcel-finance', name: '跑腿结算', type: 1, parent: 'g.parcel', path: '/parcel-finance', icon: 'finance', order: 4, perms: ['GET /admin/parcel/bills', 'GET /admin/parcel/stats'] },
+  { code: 'parcel.pay', name: '跑腿周账付款', type: 2, parent: 'parcel-finance', order: 1, perms: ['POST /admin/parcel/bills/:id/pay'] },
 ];
 
 export const MENU_NODE_CODES = new Set(MENU_NODES.map((n) => n.code));
@@ -346,7 +352,10 @@ const CAMPUS_OPERATOR_BASE = ROLE_TEMPLATES.find(
 
 /** campus-admin = campus-operator 全集 + 校区落位配置面（送达时段/公告） */
 const CAMPUS_ADMIN_MENUS = withDirs([
-  'parcel/Console', 'parcel.settings', 'parcel.dispatch', 'parcel.coupons', 'parcel.pay',
+  'parcel-orders', 'parcel.dispatch',
+  'parcel-settings', 'parcel.settings',
+  'parcel-coupons', 'parcel.coupons',
+  'parcel-finance', 'parcel.pay',
   ...CAMPUS_OPERATOR_BASE,
   'campus-config',
   'campus-config.profile',
