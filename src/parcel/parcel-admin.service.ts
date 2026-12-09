@@ -56,6 +56,30 @@ export class ParcelAdminService {
     );
     return { saved: true };
   }
+  private async userNameMap(ids: Array<string | null | undefined>) {
+    const unique = [...new Set(ids.filter((x): x is string => !!x))];
+    const map = new Map<string, string>();
+    if (!unique.length) return map;
+    const [users, admins] = await Promise.all([
+      this.db.user.findMany({
+        where: { id: { in: unique } },
+        select: { id: true, nickname: true, phone: true },
+      }),
+      this.db.adminAccount.findMany({
+        where: { id: { in: unique } },
+        select: { id: true, nickname: true, username: true },
+      }),
+    ]);
+    for (const u of users) {
+      map.set(u.id, u.nickname?.trim() || u.phone?.trim() || u.id);
+    }
+    for (const a of admins) {
+      if (!map.has(a.id)) {
+        map.set(a.id, a.nickname?.trim() || a.username?.trim() || a.id);
+      }
+    }
+    return map;
+  }
   async list(campusId: string, query: Record<string, string>) {
     const where = {
       campusId,
@@ -64,7 +88,7 @@ export class ParcelAdminService {
       ...(query.q ? { id: { contains: query.q } } : {}),
     };
     const { page, pageSize } = parsePagination(query.page, query.pageSize);
-    const [list, total] = await Promise.all([
+    const [rawList, total] = await Promise.all([
       this.db.parcelOrder.findMany({
         where,
         select: {
@@ -94,6 +118,17 @@ export class ParcelAdminService {
       }),
       this.db.parcelOrder.count({ where }),
     ]);
+    const names = await this.userNameMap(
+      rawList.flatMap((o) => [o.buyerId, o.runnerId, o.custodianId]),
+    );
+    const list = rawList.map((o) => ({
+      ...o,
+      buyerName: names.get(o.buyerId) || o.buyerId,
+      runnerName: o.runnerId ? names.get(o.runnerId) || o.runnerId : null,
+      custodianName: o.custodianId
+        ? names.get(o.custodianId) || o.custodianId
+        : null,
+    }));
     return { list, total, page, pageSize };
   }
   async detail(campusId: string, id: string) {
@@ -106,13 +141,28 @@ export class ParcelAdminService {
       },
     });
     if (!o) throw new NotFoundException('订单不存在');
-    const [finance, trades, refunds, postings] = await Promise.all([
+    const [finance, trades, refunds, postings, names] = await Promise.all([
       this.db.parcelFinanceState.findUnique({ where: { orderId: id } }),
       this.db.parcelTrade.findMany({ where: { orderId: id } }),
       this.db.parcelRefundLine.findMany({ where: { orderId: id } }),
       this.db.parcelPosting.findMany({ where: { orderId: id } }),
+      this.userNameMap([o.buyerId, o.runnerId, o.custodianId, o.handoffTo]),
     ]);
-    return { ...o, finance, trades, refunds, postings };
+    return {
+      ...o,
+      buyerName: names.get(o.buyerId) || o.buyerId,
+      runnerName: o.runnerId ? names.get(o.runnerId) || o.runnerId : null,
+      custodianName: o.custodianId
+        ? names.get(o.custodianId) || o.custodianId
+        : null,
+      handoffToName: o.handoffTo
+        ? names.get(o.handoffTo) || o.handoffTo
+        : null,
+      finance,
+      trades,
+      refunds,
+      postings,
+    };
   }
   async runners(campusId: string, id: string, q?: string) {
     const order = await this.db.parcelOrder.findFirst({
