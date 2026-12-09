@@ -51,6 +51,9 @@ export type OrderSnapshot = {
 
 export const ACCEPT_WINDOW_MS = 60 * 60 * 1000;
 export const AUTO_CONFIRM_MS = 24 * 60 * 60 * 1000;
+export const BUYER_ACCEPTED_CANCEL_MS = 3 * 60 * 1000;
+export const RUNNER_DAILY_RELEASE_LIMIT = 2;
+export const MAX_TIMEOUT_RELEASES = 1;
 export const activeStatuses = ['accepted', 'delivering', 'delivered'];
 export const DEFAULT_SPLIT: Record<Party, Rule> = {
   runner: { kind: 'bps', value: 7000 },

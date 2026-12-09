@@ -182,7 +182,7 @@ export class ParcelAdminService {
         }
         case 'refund': {
           const amount = integer(body.amount, 1, 1000000, '退款金额');
-          await this.finance.refundOrder(tx, o, amount, reason);
+          await this.finance.refundOrder(tx, o, amount, reason, Boolean(body.voidUnbilled));
           if (o.issueStatus === 'open') {
             await tx.parcelOrder.update({ where: { id }, data: { issueStatus: 'resolved' } });
           }
@@ -203,6 +203,9 @@ export class ParcelAdminService {
         data: { campusId, operator: actor, entityType: 'parcelOrder', entityId: id, action: 'parcel.' + action, after: { reason } },
       });
     });
+    if (action === 'terminate' || action === 'refund') {
+      void this.finance.triggerRefunds(id);
+    }
     return this.detail(campusId, id, includeReceiptCode);
   }
 

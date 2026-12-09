@@ -201,6 +201,18 @@ export class ParcelFinanceService extends ParcelLedger {
     });
   }
 
+  async triggerRefunds(orderId: string) {
+    const lines = await this.db.parcelRefundLine.findMany({
+      where: { orderId, status: 'requested' },
+      select: { id: true },
+    });
+    for (const line of lines) {
+      await this.reconcileRefund(line.id).catch((e) =>
+        this.log.warn('即时发起退款失败 ' + line.id + ': ' + (e as Error).message),
+      );
+    }
+  }
+
   @Cron('*/30 * * * * *')
   async reconcile() {
     const now = new Date();

@@ -114,7 +114,7 @@ export abstract class ParcelLedger extends ParcelCouponService {
     });
   }
 
-  async refundOrder(tx: Tx, order: ParcelOrder, amount: number, reason: string) {
+  async refundOrder(tx: Tx, order: ParcelOrder, amount: number, reason: string, voidUnbilled = false) {
     await this.state(tx, order);
     const trade = await tx.parcelTrade.findFirst({
       where: { orderId: order.id, status: { in: ['paid', 'late'] } },
@@ -129,9 +129,16 @@ export abstract class ParcelLedger extends ParcelCouponService {
     if (amount <= 0 || amount > remaining)
       throw new BadRequestException(`可退余额为 ¥${(remaining / 100).toFixed(2)}`);
     await this.requestRefundLine(tx, order, trade.id, amount, reason);
+    const shouldVoid = voidUnbilled || amount === remaining;
+    if (shouldVoid) {
+      await tx.parcelPosting.deleteMany({ where: { orderId: order.id, billId: null } });
+    }
     await tx.parcelFinanceState.update({
       where: { orderId: order.id },
-      data: { requestedRefund: { increment: amount } },
+      data: {
+        requestedRefund: { increment: amount },
+        ...(shouldVoid ? { targets: zero() } : {}),
+      },
     });
   }
 

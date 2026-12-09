@@ -187,6 +187,47 @@ describe('校园跑腿核心全链路与权限校验', () => {
     expect((await db.parcelOrder.findUniqueOrThrow({ where: { id } })).status).toBe('completed');
   });
 
+  it('接单3分钟内买家可直接取消退券，超时后拦截；跑腿员可退回大厅且每日限2次', async () => {
+    const o1 = await free();
+    const id1 = String(o1.id);
+    await orders.mutate(campusId, runner, id1, 'accept', {});
+    expect((await orders.detail(campusId, buyer, id1)).actions).toContain('cancel');
+    await orders.mutate(campusId, buyer, id1, 'cancel', {});
+    expect((await db.parcelOrder.findUniqueOrThrow({ where: { id: id1 } })).status).toBe('closed');
+    expect((await db.parcelVoucher.findUniqueOrThrow({ where: { id: String(o1.couponId) } })).status).toBe('available');
+
+    const id2 = String((await free()).id);
+    await orders.mutate(campusId, runner, id2, 'accept', {});
+    await db.parcelOrder.update({ where: { id: id2 }, data: { acceptedAt: new Date(Date.now() - 4 * 60000) } });
+    expect((await orders.detail(campusId, buyer, id2)).actions).not.toContain('cancel');
+    await expect(orders.mutate(campusId, buyer, id2, 'cancel', {})).rejects.toThrow('超过3分钟');
+
+    // Runner releases twice (within limit), third release blocked
+    await orders.mutate(campusId, runner, id2, 'release', { reason: '临时有事' });
+    expect((await db.parcelOrder.findUniqueOrThrow({ where: { id: id2 } })).status).toBe('waiting');
+    await orders.mutate(campusId, runner, id2, 'accept', {});
+    await orders.mutate(campusId, runner, id2, 'release', {});
+    await orders.mutate(campusId, runner, id2, 'accept', {});
+    await expect(orders.mutate(campusId, runner, id2, 'release', {})).rejects.toThrow('上限');
+    await admin.action(campusId, id2, 'ops', { action: 'terminate', reason: '清理' });
+  });
+
+  it('取件首次超时自动退回大厅，二次超时自动关单退款', async () => {
+    const id = String((await free()).id);
+    await orders.mutate(campusId, runner, id, 'accept', {});
+    await db.parcelOrder.update({ where: { id }, data: { pickupBy: new Date(Date.now() - 60000) } });
+    await timeouts.sweep(campusId);
+    const after1 = await db.parcelOrder.findUniqueOrThrow({ where: { id } });
+    expect(after1.status).toBe('waiting');
+    expect(after1.runnerId).toBeNull();
+
+    await orders.mutate(campusId, runner, id, 'accept', {});
+    await db.parcelOrder.update({ where: { id }, data: { pickupBy: new Date(Date.now() - 60000) } });
+    await timeouts.sweep(campusId);
+    const after2 = await db.parcelOrder.findUniqueOrThrow({ where: { id } });
+    expect(after2.status).toBe('closed');
+  });
+
   afterAll(async () => {
     const where = { campusId };
     const ids = (await db.parcelOrder.findMany({ where, select: { id: true } })).map((o) => o.id);

@@ -73,9 +73,22 @@ describe('跑腿资金与周账单结算', () => {
     const paidOrder = await db.parcelOrder.findUniqueOrThrow({ where: { id: order.id } });
     expect(paidOrder.status).toBe('waiting');
 
-    // 部分退款校验
-    await db.$transaction((tx) => finance.refundOrder(tx, paidOrder, 100, '部分退款测试'));
+    // 模拟已完成已产生未入周账收益，随后全额退剩余款并即时触发微信退款 -> 未入账收益同步作废
+    await db.parcelOrder.update({ where: { id: order.id }, data: { runnerId: runner, status: 'completed', completedAt: new Date() } });
+    const completedOrder = await db.parcelOrder.findUniqueOrThrow({ where: { id: order.id } });
+    await db.$transaction((tx) => finance.onCompleted(tx, completedOrder));
+    expect(await db.parcelPosting.count({ where: { orderId: order.id } })).toBeGreaterThan(0);
+
+    // 部分退款不作废未入账收益（除非显式 voidUnbilled=true）
+    await db.$transaction((tx) => finance.refundOrder(tx, completedOrder, 100, '部分退款测试', false));
     expect(await db.parcelRefundLine.count({ where: { orderId: order.id, amount: 100 } })).toBe(1);
+    expect(await db.parcelPosting.count({ where: { orderId: order.id, billId: null } })).toBeGreaterThan(0);
+
+    // 退完剩余余额自动作废未入周账收益，且 triggerRefunds 立即调用微信退款接口
+    await db.$transaction((tx) => finance.refundOrder(tx, completedOrder, 200, '退完剩余款'));
+    expect(await db.parcelPosting.count({ where: { orderId: order.id, billId: null } })).toBe(0);
+    await finance.triggerRefunds(order.id);
+    expect(await db.parcelRefundLine.count({ where: { orderId: order.id, status: 'succeeded' } })).toBe(2);
 
     // 周账单登记打款
     const bill = await db.parcelBill.create({

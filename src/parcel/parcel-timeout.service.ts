@@ -3,7 +3,7 @@ import { Cron } from '@nestjs/schedule';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
 import { ParcelOrdersService, event, hasCurrentDelivery, lockedOrder } from './parcel-orders.service';
-import { AUTO_CONFIRM_MS } from './parcel-rules';
+import { ACCEPT_WINDOW_MS, AUTO_CONFIRM_MS, MAX_TIMEOUT_RELEASES } from './parcel-rules';
 
 @Injectable()
 export class ParcelTimeoutService {
@@ -47,7 +47,7 @@ export class ParcelTimeoutService {
         ...(campusId ? { campusId } : {}),
         OR: [
           { status: 'waiting', acceptBy: { lte: now } },
-          { status: 'accepted', pickupBy: { lte: now }, events: { none: { kind: 'pickup-overdue' } } },
+          { status: 'accepted', pickupBy: { lte: now } },
           {
             status: 'delivered',
             deliveredAt: { lte: new Date(+now - AUTO_CONFIRM_MS) },
@@ -61,27 +61,43 @@ export class ParcelTimeoutService {
     });
     for (const { id } of due) {
       try {
-        await this.db.$transaction(async (tx) => {
+        const refunded = await this.db.$transaction(async (tx) => {
           const o = await lockedOrder(tx, id);
           const ts = new Date();
           if (o.status === 'waiting' && o.acceptBy && o.acceptBy <= ts) {
             await this.orders.close(tx, o, 'system', '无人接单超时');
-            return;
+            return true;
           }
           if (o.status === 'delivered' && o.issueStatus !== 'open' && o.deliveredAt && +ts - +o.deliveredAt >= AUTO_CONFIRM_MS && hasCurrentDelivery(o)) {
             await this.orders.complete(tx, o, 'system', 'auto-confirm', '送达满24小时无异议自动确认收货');
-            return;
+            return false;
           }
-          if (o.status === 'accepted' && o.pickupBy && o.pickupBy <= ts) {
-            if (await tx.parcelEvent.findFirst({ where: { orderId: id, kind: 'pickup-overdue' } })) return;
-            const note = '已到取件截止时间，请核实取件进度';
-            if (o.issueStatus !== 'open') {
-              await tx.parcelOrder.update({ where: { id }, data: { issueStatus: 'open', issueAt: ts, issueReason: note } });
-              await this.orders.finance.hold(tx, o, note);
+          if (o.status === 'accepted' && !o.pickedAt && o.pickupBy && o.pickupBy <= ts) {
+            const timeoutCount = await tx.parcelEvent.count({
+              where: { orderId: id, kind: 'pickup-timeout-release' },
+            });
+            if (timeoutCount < MAX_TIMEOUT_RELEASES) {
+              await tx.parcelOrder.update({
+                where: { id },
+                data: {
+                  status: 'waiting',
+                  runnerId: null,
+                  acceptedAt: null,
+                  pickupBy: null,
+                  acceptBy: new Date(ts.getTime() + ACCEPT_WINDOW_MS),
+                  codeFailures: 0,
+                  codeBlockedUntil: null,
+                },
+              });
+              await event(tx, o, 'system', 'pickup-timeout-release', '原接单人超时未取件，已自动退回抢单大厅');
+              return false;
             }
-            await event(tx, o, 'system', 'pickup-overdue', note);
+            await this.orders.close(tx, o, 'system', '多次取件超时，已自动关闭并全额退款');
+            return true;
           }
+          return false;
         });
+        if (refunded) void this.orders.finance.triggerRefunds(id);
       } catch (error) {
         this.log.warn('跑腿时限扫描失败 ' + id + ' ' + (error as Error).name);
       }

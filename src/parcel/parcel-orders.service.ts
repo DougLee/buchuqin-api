@@ -8,7 +8,9 @@ import { ParcelConfigService, Tx, lockKey } from './parcel-config.service';
 import { ParcelFinanceService } from './parcel-finance.service';
 import {
   ACCEPT_WINDOW_MS,
+  BUYER_ACCEPTED_CANCEL_MS,
   OrderSnapshot,
+  RUNNER_DAILY_RELEASE_LIMIT,
   activeStatuses,
   requireThat,
   settingsOf,
@@ -36,6 +38,8 @@ export async function event(tx: Tx, o: ParcelOrder, actorId: string, kind: strin
     verify: '收货码核验成功',
     'admin-confirm': '校区已核实收货',
     resolve: '异常反馈已处理',
+    release: '跑腿员已退回大厅，等待重新接单',
+    'pickup-timeout-release': '原接单人超时未取件，已重新开放抢单',
   };
   if (titles[kind]) {
     const recipients = [...new Set([o.buyerId, o.runnerId].filter((x): x is string => !!x))];
@@ -282,16 +286,27 @@ export class ParcelOrdersService {
     const hallVisible = o.status === 'waiting' && o.campusId === campusId && roomAllowed && !!o.acceptBy && o.acceptBy > new Date();
     if (!buyer && !runner && !hallVisible) throw new NotFoundException('订单不在可见范围');
 
+    const nowMs = Date.now();
+    const cancelBy =
+      o.status === 'accepted' && !o.pickedAt && o.acceptedAt
+        ? new Date(o.acceptedAt.getTime() + BUYER_ACCEPTED_CANCEL_MS)
+        : null;
+    const canBuyerCancel =
+      ['pending_payment', 'waiting'].includes(o.status) ||
+      (o.status === 'accepted' && !o.pickedAt && !!cancelBy && cancelBy.getTime() > nowMs);
     const actions: string[] = [];
     if (buyer) {
       if (o.status === 'pending_payment' && o.payBy > new Date()) actions.push('pay');
-      if (['pending_payment', 'waiting'].includes(o.status)) actions.push('cancel');
+      if (canBuyerCancel) actions.push('cancel');
       if (['pending_payment', 'waiting', 'accepted'].includes(o.status)) actions.push('correct');
       if (hasCurrentDelivery(o)) actions.push('confirm');
     } else if (hallVisible) {
       actions.push('accept');
     }
-    if (runner && o.status === 'accepted') actions.push('pickup');
+    if (runner && o.status === 'accepted') {
+      actions.push('pickup');
+      if (!o.pickedAt) actions.push('release');
+    }
     if (runner && o.status === 'delivering') actions.push('deliver');
     if (runner && hasCurrentDelivery(o)) actions.push('verify');
     if ((buyer || runner) && (live || o.status === 'waiting' || (o.completedAt && Date.now() - o.completedAt.getTime() <= 86400000))) {
@@ -344,7 +359,7 @@ export class ParcelOrdersService {
             deliveryPhoto: o.deliveryPhoto,
           }
         : {}),
-      ...(buyer ? { receiptCode: o.receiptCode, payBy: o.payBy, couponId: o.couponId, ...(buyerGzh ?? {}) } : {}),
+      ...(buyer ? { receiptCode: o.receiptCode, payBy: o.payBy, cancelBy, couponId: o.couponId, ...(buyerGzh ?? {}) } : {}),
     };
   }
 
@@ -374,8 +389,46 @@ export class ParcelOrdersService {
       } else if (action === 'cancel') {
         requireThat(buyer, '仅下单人可取消');
         if (o.status === 'closed') return;
-        requireThat(['waiting', 'pending_payment'].includes(o.status), '订单已接单，请反馈问题');
-        await this.close(tx, o, userId, '消费者取消');
+        const withinGrace =
+          o.status === 'accepted' &&
+          !o.pickedAt &&
+          !!o.acceptedAt &&
+          now.getTime() - o.acceptedAt.getTime() <= BUYER_ACCEPTED_CANCEL_MS;
+        if (o.status === 'accepted' && !o.pickedAt && !withinGrace) {
+          requireThat(false, '接单已超过3分钟，请联系跑腿员退回大厅或反馈问题');
+        }
+        requireThat(['waiting', 'pending_payment'].includes(o.status) || withinGrace, '订单已取件，请反馈问题');
+        await this.close(tx, o, userId, withinGrace ? '接单3分钟内消费者取消' : '消费者取消');
+        return { kind: 'refund' as const, orderId: o.id };
+      } else if (action === 'release') {
+        requireThat(runner, '仅当前接单人可退回大厅');
+        requireThat(o.status === 'accepted' && !o.pickedAt, '已取件订单不可退回大厅');
+        await lockKey(tx, 'runner:' + userId);
+        const cnToday = new Date(now.getTime() + 8 * 3600000);
+        cnToday.setUTCHours(0, 0, 0, 0);
+        const dayStart = new Date(cnToday.getTime() - 8 * 3600000);
+        const releasedToday = await tx.parcelEvent.count({
+          where: { actorId: userId, kind: 'release', createdAt: { gte: dayStart } },
+        });
+        requireThat(
+          releasedToday < RUNNER_DAILY_RELEASE_LIMIT,
+          `今日主动退单已达上限（${RUNNER_DAILY_RELEASE_LIMIT}次），如有异常请反馈问题`,
+        );
+        const reason = stringValue(body.reason, '退单原因', 200, true) || '跑腿员主动退回大厅';
+        const nextAcceptBy = new Date(Math.max(o.acceptBy?.getTime() ?? 0, now.getTime() + ACCEPT_WINDOW_MS));
+        await tx.parcelOrder.update({
+          where: { id },
+          data: {
+            status: 'waiting',
+            runnerId: null,
+            acceptedAt: null,
+            pickupBy: null,
+            acceptBy: nextAcceptBy,
+            codeFailures: 0,
+            codeBlockedUntil: null,
+          },
+        });
+        await event(tx, o, userId, 'release', reason);
         return;
       } else if (action === 'correct') {
         requireThat(buyer && ['pending_payment', 'waiting', 'accepted'].includes(o.status), '只能在取件前补正');
@@ -452,7 +505,9 @@ export class ParcelOrdersService {
     });
 
     if (typeof outcome === 'string') requireThat(false, outcome);
-    if (outcome && this.notifications) {
+    if (outcome?.kind === 'refund') {
+      void this.finance.triggerRefunds(outcome.orderId);
+    } else if (outcome && this.notifications) {
       if (outcome.kind === 'pickup') {
         void this.notifications
           .notifyParcelPickedUp({
