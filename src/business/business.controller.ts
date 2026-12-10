@@ -199,8 +199,24 @@ export class BusinessController {
     @Query('pageSize') pageSize?: string,
     @Query('unified') unified?: string,
     @Query('businessType') businessType?: string,
+    @Query('includeParcel') includeParcel?: string,
   ) {
-    if (unified === 'true') return ok(await this.userOrders!.list(req.user.id, businessType, status, page, pageSize));
+    if (unified === 'true') {
+      const allowParcel =
+        includeParcel === '1' ||
+        includeParcel === 'true' ||
+        businessType === 'parcel';
+      return ok(
+        await this.userOrders!.list(
+          req.user.id,
+          businessType,
+          status,
+          page,
+          pageSize,
+          allowParcel,
+        ),
+      );
+    }
     return ok(
       paginate(await this.service.orders(req.user.id, status), page, pageSize),
     );

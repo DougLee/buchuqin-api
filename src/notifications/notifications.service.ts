@@ -63,6 +63,8 @@ export class NotificationsService {
    * 行为等价；组织 B 独立 AppID 各自缓存，互不驱逐/互不串票。
    */
   private wxTokens = new Map<string, { token: string; expiresAt: number }>();
+  private gzhSyncInFlight = false;
+  private lastGzhSyncAt = 0;
 
   constructor(private readonly db: PrismaService) {}
 
@@ -1510,144 +1512,168 @@ export class NotificationsService {
    * 骑手量级小（几十人/组织），user/info 调用量可控。
    */
   async syncGzhBindings(): Promise<void> {
-    const configs: Array<{
-      appId: string;
-      secret: string;
-      organizationId: string;
-    }> = [];
-    const envCfg = this.envGzhConfig();
-    if (envCfg)
-      configs.push({
-        appId: envCfg.appId,
-        secret: envCfg.secret,
-        organizationId: 'org-a',
-      });
+    if (this.gzhSyncInFlight || Date.now() - this.lastGzhSyncAt < 60_000) return;
+    this.gzhSyncInFlight = true;
+    this.lastGzhSyncAt = Date.now();
     try {
-      const orgs = await this.db.organization.findMany({
-        where: {
-          gzhAppId: { not: null },
-          gzhSecret: { not: null },
-          gzhToken: { not: null },
-          gzhTemplateId: { not: null },
-        },
-        select: { id: true, gzhAppId: true, gzhSecret: true },
-      });
-      for (const o of orgs)
-        if (o.gzhAppId && o.gzhSecret)
-          configs.push({
-            appId: o.gzhAppId,
-            secret: o.gzhSecret,
-            organizationId: o.id,
-          });
-    } catch (error) {
-      this.logger.warn(
-        `对账组织配置加载失败（仅 env 兜底）: ${(error as Error).message}`,
-      );
-    }
-    let bound = 0;
-    for (const cfg of configs) {
+      const configs: Array<{
+        appId: string;
+        secret: string;
+        organizationId: string;
+        parcelEnabled: boolean;
+      }> = [];
+      const seenAppIds = new Set<string>();
       try {
-        const token = await this.gzhAccessToken({
-          appId: cfg.appId,
-          secret: cfg.secret,
+        const orgs = await this.db.organization.findMany({
+          where: {
+            gzhAppId: { not: null },
+            gzhSecret: { not: null },
+            gzhToken: { not: null },
+            gzhTemplateId: { not: null },
+          },
+          select: { id: true, gzhAppId: true, gzhSecret: true, parcelEnabled: true },
         });
-        const openids: string[] = [];
-        let next = '';
-        // 分页拉全量关注者（每页最多 10000）
-        for (let i = 0; i < 10; i++) {
-          const res = await fetch(
-            `https://api.weixin.qq.com/cgi-bin/user/get?access_token=${token}${next ? `&next_openid=${next}` : ''}`,
-            { signal: AbortSignal.timeout(6000) },
-          );
-          const body = (await res.json()) as {
-            count?: number;
-            data?: { openid?: string[] };
-            next_openid?: string;
-            errcode?: number;
-          };
-          openids.push(...(body.data?.openid ?? []));
-          if (!body.next_openid || !body.count) break;
-          next = body.next_openid;
-        }
-        for (const openid of openids) {
-          // 已同时绑定员工或用户的跳过（查库不查微信，省 user/info 调用）
-          const [knownStaff, knownUser] = await Promise.all([
-            this.db.staffGzhBinding.findUnique({
-              where: {
-                gzhAppId_gzhOpenid: { gzhAppId: cfg.appId, gzhOpenid: openid },
-              },
-              select: { id: true },
-            }),
-            this.db.userGzhBinding
-              ? this.db.userGzhBinding
-                  .findUnique({
-                    where: {
-                      gzhAppId_gzhOpenid: {
-                        gzhAppId: cfg.appId,
-                        gzhOpenid: openid,
-                      },
-                    },
-                    select: { id: true },
-                  })
-                  .catch(() => null)
-              : Promise.resolve(null),
-          ]);
-          if (knownStaff && knownUser) continue;
-          const res = await fetch(
-            `https://api.weixin.qq.com/cgi-bin/user/info?access_token=${token}&openid=${openid}&lang=zh_CN`,
-            { signal: AbortSignal.timeout(5000) },
-          );
-          const info = (await res.json()) as {
-            unionid?: string;
-            subscribe?: number;
-          };
-          if (!info.unionid || info.subscribe !== 1) continue;
-          if (!knownStaff) {
-            const staff = await this.db.staff.findFirst({
-              where: {
-                unionId: info.unionid,
-                campus: { organizationId: cfg.organizationId },
-              },
-              select: { id: true },
+        for (const o of orgs) {
+          if (o.gzhAppId && o.gzhSecret && !seenAppIds.has(o.gzhAppId)) {
+            seenAppIds.add(o.gzhAppId);
+            configs.push({
+              appId: o.gzhAppId,
+              secret: o.gzhSecret,
+              organizationId: o.id,
+              parcelEnabled: o.parcelEnabled === true,
             });
-            if (staff) {
-              await this.upsertStaffGzhBinding(
-                staff.id,
-                cfg.appId,
-                openid,
-                info.unionid,
-              );
-              bound++;
-            }
-          }
-          if (!knownUser && this.db.userGzhBinding) {
-            const matchedUsers = await this.db.user
-              .findMany({
-                where: {
-                  unionId: info.unionid,
-                  campus: { organizationId: cfg.organizationId },
-                },
-                select: { id: true },
-              })
-              .catch(() => []);
-            for (const u of matchedUsers) {
-              await this.upsertUserGzhBinding(
-                u.id,
-                cfg.appId,
-                openid,
-                info.unionid,
-              ).catch(() => undefined);
-              bound++;
-            }
           }
         }
       } catch (error) {
         this.logger.warn(
-          `服务号绑定对账失败（已忽略，继续下一组织）appId=${cfg.appId}: ${(error as Error).message}`,
+          `对账组织配置加载失败（仅 env 兜底）: ${(error as Error).message}`,
         );
       }
+      const envCfg = this.envGzhConfig();
+      if (envCfg && !seenAppIds.has(envCfg.appId)) {
+        const orgA = await this.db.organization
+          .findUnique({ where: { id: 'org-a' }, select: { parcelEnabled: true } })
+          .catch(() => null);
+        seenAppIds.add(envCfg.appId);
+        configs.push({
+          appId: envCfg.appId,
+          secret: envCfg.secret,
+          organizationId: 'org-a',
+          parcelEnabled: orgA?.parcelEnabled === true,
+        });
+      }
+      let bound = 0;
+      for (const cfg of configs) {
+        try {
+          const token = await this.gzhAccessToken({
+            appId: cfg.appId,
+            secret: cfg.secret,
+          });
+          const openids: string[] = [];
+          let next = '';
+          // 分页拉全量关注者（每页最多 10000）
+          for (let i = 0; i < 10; i++) {
+            const res = await fetch(
+              `https://api.weixin.qq.com/cgi-bin/user/get?access_token=${token}${next ? `&next_openid=${next}` : ''}`,
+              { signal: AbortSignal.timeout(6000) },
+            );
+            const body = (await res.json()) as {
+              count?: number;
+              data?: { openid?: string[] };
+              next_openid?: string;
+              errcode?: number;
+            };
+            openids.push(...(body.data?.openid ?? []));
+            if (!body.next_openid || !body.count) break;
+            next = body.next_openid;
+          }
+          for (const openid of openids) {
+            const [knownStaff, knownUser] = await Promise.all([
+              this.db.staffGzhBinding.findUnique({
+                where: {
+                  gzhAppId_gzhOpenid: { gzhAppId: cfg.appId, gzhOpenid: openid },
+                },
+                select: { id: true, unionId: true },
+              }),
+              cfg.parcelEnabled && this.db.userGzhBinding
+                ? this.db.userGzhBinding
+                    .findUnique({
+                      where: {
+                        gzhAppId_gzhOpenid: {
+                          gzhAppId: cfg.appId,
+                          gzhOpenid: openid,
+                        },
+                      },
+                      select: { id: true, unionId: true },
+                    })
+                    .catch(() => null)
+                : Promise.resolve(null),
+            ]);
+            // 未开启跑腿的组织保持原策略：员工已绑即跳过；已开启跑腿的组织任一侧已绑即用本地 unionId 补绑，不再重复调微信 user/info
+            if (!cfg.parcelEnabled && knownStaff) continue;
+            if (knownStaff && knownUser) continue;
+            let unionId = knownStaff?.unionId || knownUser?.unionId || '';
+            if (!unionId) {
+              const res = await fetch(
+                `https://api.weixin.qq.com/cgi-bin/user/info?access_token=${token}&openid=${openid}&lang=zh_CN`,
+                { signal: AbortSignal.timeout(5000) },
+              );
+              const info = (await res.json()) as {
+                unionid?: string;
+                subscribe?: number;
+              };
+              if (!info.unionid || info.subscribe !== 1) continue;
+              unionId = info.unionid;
+            }
+            if (!knownStaff) {
+              const staff = await this.db.staff.findFirst({
+                where: {
+                  unionId,
+                  campus: { organizationId: cfg.organizationId },
+                },
+                select: { id: true },
+              });
+              if (staff) {
+                await this.upsertStaffGzhBinding(
+                  staff.id,
+                  cfg.appId,
+                  openid,
+                  unionId,
+                );
+                bound++;
+              }
+            }
+            if (cfg.parcelEnabled && !knownUser && this.db.userGzhBinding) {
+              const matchedUsers = await this.db.user
+                .findMany({
+                  where: {
+                    unionId,
+                    campus: { organizationId: cfg.organizationId },
+                  },
+                  select: { id: true },
+                })
+                .catch(() => []);
+              for (const u of matchedUsers) {
+                await this.upsertUserGzhBinding(
+                  u.id,
+                  cfg.appId,
+                  openid,
+                  unionId,
+                ).catch(() => undefined);
+                bound++;
+              }
+            }
+          }
+        } catch (error) {
+          this.logger.warn(
+            `服务号绑定对账失败（已忽略，继续下一组织）appId=${cfg.appId}: ${(error as Error).message}`,
+          );
+        }
+      }
+      if (bound) this.logger.log(`服务号绑定对账完成：新补绑 ${bound}`);
+    } finally {
+      this.gzhSyncInFlight = false;
     }
-    if (bound) this.logger.log(`服务号绑定对账完成：新补绑 ${bound}`);
   }
 
   /**

@@ -635,7 +635,6 @@ export class AuthController {
         .update({ where: { id: user.id }, data: { unionId: session.unionid } })
         .catch(() => undefined);
       user = { ...user, unionId: session.unionid };
-      void this.notifications?.syncGzhBindings().catch(() => undefined);
     }
     const claims: AuthUser = {
       id: user.id,

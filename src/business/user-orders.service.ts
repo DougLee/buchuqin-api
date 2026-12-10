@@ -216,16 +216,18 @@ export class UserOrdersService {
     status = 'all',
     page?: string,
     pageSize?: string,
+    includeParcel = false,
   ) {
     userOrderPage([], channel, status, page, pageSize);
+    const allowParcel = includeParcel || channel === 'parcel';
     const [nightCount, parcelCount] = await Promise.all([
       this.db.nightOrder.count({ where: { userId } }),
-      this.db.parcelOrder
+      allowParcel && this.db.parcelOrder
         ? this.db.parcelOrder.count({ where: { buyerId: userId } })
         : Promise.resolve(0),
     ]);
     const nightVisible = nightCount > 0;
-    const parcelVisible = parcelCount > 0;
+    const parcelVisible = allowParcel && parcelCount > 0;
     const sources = (['day', 'night', 'parcel'] as const).filter(
       (type) =>
         (type !== 'night' || nightVisible) &&

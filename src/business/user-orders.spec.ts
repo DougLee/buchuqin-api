@@ -156,7 +156,14 @@ describe('IKVQC3 用户订单汇总', () => {
         },
       } as unknown as PrismaService,
     );
-    const all = await service.list('buyer');
+    // 旧版小程序未传 includeParcel 时不下发 parcel 行，也不查询 parcelOrder
+    const legacy = await service.list('buyer');
+    expect(legacy.parcelVisible).toBe(false);
+    expect(legacy.total).toBe(1);
+    expect(legacy.items.every((r) => r.businessType !== 'parcel')).toBe(true);
+
+    // 新版小程序传 includeParcel=true 时合并代拿订单
+    const all = await service.list('buyer', 'all', 'all', undefined, undefined, true);
     expect(all.parcelVisible).toBe(true);
     expect(all.total).toBe(2);
     expect(all.items[0]).toMatchObject({
