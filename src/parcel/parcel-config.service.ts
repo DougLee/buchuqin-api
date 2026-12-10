@@ -112,9 +112,51 @@ export class ParcelConfigService {
           requirement: saved.get(b.id)?.requirement || '',
         }))
       : [];
+    let waitingCount = 0;
+    let maxReward = 0;
+    if (enabled && this.db.parcelOrder) {
+      const [binding, defaultAddress] = await Promise.all([
+        this.db.parcelBinding
+          ? this.db.parcelBinding.findUnique({ where: { campusId_userId: { campusId, userId } } })
+          : Promise.resolve(null),
+        this.db.address
+          ? this.db.address.findFirst({
+              where: { userId, campusId },
+              orderBy: [{ isDefault: 'desc' }, { id: 'asc' }],
+              select: { buildingId: true },
+            })
+          : Promise.resolve(null),
+      ]);
+      const userBuildingId = defaultAddress?.buildingId || binding?.buildingId || null;
+      const accessible = [
+        ...new Set([
+          ...(s.buildings ?? []).filter((b) => b.freeAccess === true).map((b) => b.id),
+          ...(userBuildingId ? [userBuildingId] : []),
+        ]),
+      ];
+      const agg = await this.db.parcelOrder.aggregate({
+        where: {
+          campusId,
+          buyerId: { not: userId },
+          status: 'waiting',
+          acceptBy: { gt: new Date() },
+          AND: [
+            accessible.length > 0
+              ? { OR: [{ mode: 'downstairs' }, { mode: 'room', buildingId: { in: accessible } }] }
+              : { mode: 'downstairs' },
+          ],
+        },
+        _count: { _all: true },
+        _max: { reward: true },
+      });
+      waitingCount = agg._count._all;
+      maxReward = agg._max.reward ?? 0;
+    }
     return {
       enabled,
       open: enabled && s.open !== false && stations.length > 0,
+      waitingCount,
+      maxReward,
       service: { stations, buildings: choices, prices: enabled ? s.prices : {} },
       verified:
         !!user?.phoneVerifiedAt &&
