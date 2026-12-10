@@ -426,8 +426,9 @@ export class ParcelOrdersService {
           requireThat(false, '接单已超过3分钟，请联系跑腿员退回大厅或反馈问题');
         }
         requireThat(['waiting', 'pending_payment'].includes(o.status) || withinGrace, '订单已取件，请反馈问题');
+        const wasPaid = o.status !== 'pending_payment';
         await this.close(tx, o, userId, withinGrace ? '接单3分钟内消费者取消' : '消费者取消');
-        return { kind: 'refund' as const, orderId: o.id };
+        return { kind: 'refund' as const, orderId: o.id, notifyStage: wasPaid ? ('closed' as const) : undefined, order: o };
       } else if (action === 'release') {
         requireThat(runner, '仅当前接单人可退回大厅');
         requireThat(o.status === 'accepted' && !o.pickedAt, '已取件订单不可退回大厅');
@@ -457,7 +458,7 @@ export class ParcelOrdersService {
           },
         });
         await event(tx, o, userId, 'release', reason);
-        return;
+        return { kind: 'progress' as const, stage: 'released' as const, order: o };
       } else if (action === 'correct') {
         requireThat(buyer && ['pending_payment', 'waiting', 'accepted'].includes(o.status), '只能在取件前补正');
         const edits: Prisma.ParcelOrderUpdateInput = {};
@@ -514,7 +515,7 @@ export class ParcelOrdersService {
           }
         }
         await this.complete(tx, o, userId, action);
-        return;
+        return { kind: 'progress' as const, stage: 'completed' as const, order: o };
       } else if (action === 'report') {
         requireThat(buyer || runner, '无权反馈此单');
         const reason = stringValue(body.reason, '异常原因', 1000);
@@ -531,52 +532,41 @@ export class ParcelOrdersService {
       }
 
       await event(tx, o, userId, action);
-      if (action === 'pickup') {
-        return {
-          kind: 'pickup' as const,
-          orderId: o.id,
-          campusId: o.campusId,
-          buyerId: o.buyerId,
-          stationName: o.stationName,
-          buildingName: o.buildingName,
-          fee: o.fee,
-          discount: o.discount,
-        };
-      }
-      if (action === 'deliver') return { kind: 'deliver' as const, orderId: o.id, buyerId: o.buyerId };
+      if (action === 'accept') return { kind: 'progress' as const, stage: 'accepted' as const, order: o };
+      if (action === 'pickup') return { kind: 'progress' as const, stage: 'picked_up' as const, order: o };
+      if (action === 'deliver') return { kind: 'progress' as const, stage: 'delivered' as const, order: o };
       return;
     });
 
     if (typeof outcome === 'string') requireThat(false, outcome);
     if (outcome?.kind === 'refund') {
       void this.finance.triggerRefunds(outcome.orderId);
-    } else if (outcome && this.notifications) {
-      if (outcome.kind === 'pickup') {
-        void this.notifications
-          .notifyParcelPickedUp({
-            id: outcome.orderId,
-            campusId: outcome.campusId,
-            buyerId: outcome.buyerId,
-            stationName: outcome.stationName,
-            buildingName: outcome.buildingName,
-            fee: outcome.fee,
-            discount: outcome.discount,
-          })
-          .catch(() => undefined);
-      } else {
-        void this.notifications
-          .orderStatusPush({
-            businessType: 'parcel',
-            id: outcome.orderId,
-            orderNo: outcome.orderId,
-            userId: outcome.buyerId,
-            status: 'delivered',
-            statusText: '快递已送达',
-          })
-          .catch(() => undefined);
-      }
+      if (outcome.notifyStage) this.notifyProgress(outcome.order, outcome.notifyStage);
+    } else if (outcome?.kind === 'progress') {
+      this.notifyProgress(outcome.order, outcome.stage);
     }
     return this.detail(campusId, userId, id);
+  }
+
+  notifyProgress(
+    o: Pick<ParcelOrder, 'id' | 'campusId' | 'buyerId' | 'stationName' | 'buildingName' | 'fee' | 'discount'>,
+    stage: 'accepted' | 'picked_up' | 'delivered' | 'completed' | 'released' | 'closed' | 'refunded' | 'resolved',
+  ) {
+    if (!this.notifications) return;
+    void this.notifications
+      .notifyParcelOrderProgress(
+        {
+          id: o.id,
+          campusId: o.campusId,
+          buyerId: o.buyerId,
+          stationName: o.stationName,
+          buildingName: o.buildingName,
+          fee: o.fee,
+          discount: o.discount,
+        },
+        stage,
+      )
+      .catch(() => undefined);
   }
 
   async photo(tx: Tx, o: ParcelOrder, actorId: string, stage: string, value: unknown) {

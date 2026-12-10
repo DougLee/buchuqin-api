@@ -166,7 +166,7 @@ export class ParcelAdminService {
   async action(campusId: string, id: string, actor: string, body: Input, includeReceiptCode = false) {
     const reason = stringValue(body.reason, '核实依据或原因', 1000);
     const action = String(body.action);
-    await this.db.$transaction(async (tx) => {
+    const updatedOrder = await this.db.$transaction(async (tx) => {
       const o = await lockedOrder(tx, id);
       if (o.campusId !== campusId) throw new ForbiddenException('订单不属于当前校区');
       switch (action) {
@@ -209,10 +209,19 @@ export class ParcelAdminService {
       await tx.auditLog.create({
         data: { campusId, operator: actor, entityType: 'parcelOrder', entityId: id, action: 'parcel.' + action, after: { reason } },
       });
+      return o;
     });
     if (action === 'terminate' || action === 'refund') {
       void this.finance.triggerRefunds(id);
     }
+    const stageMap = {
+      'admin-confirm': 'completed',
+      terminate: 'closed',
+      refund: 'refunded',
+      resolve: 'resolved',
+    } as const;
+    const stage = stageMap[action as keyof typeof stageMap];
+    if (stage) this.orders.notifyProgress(updatedOrder, stage);
     return this.detail(campusId, id, includeReceiptCode);
   }
 

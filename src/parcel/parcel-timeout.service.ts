@@ -61,16 +61,16 @@ export class ParcelTimeoutService {
     });
     for (const { id } of due) {
       try {
-        const refunded = await this.db.$transaction(async (tx) => {
+        const result = await this.db.$transaction(async (tx) => {
           const o = await lockedOrder(tx, id);
           const ts = new Date();
           if (o.status === 'waiting' && o.acceptBy && o.acceptBy <= ts) {
             await this.orders.close(tx, o, 'system', '无人接单超时');
-            return true;
+            return { refunded: true, stage: 'closed' as const, order: o };
           }
           if (o.status === 'delivered' && o.issueStatus !== 'open' && o.deliveredAt && +ts - +o.deliveredAt >= AUTO_CONFIRM_MS && hasCurrentDelivery(o)) {
             await this.orders.complete(tx, o, 'system', 'auto-confirm', '送达满24小时无异议自动确认收货');
-            return false;
+            return { refunded: false, stage: 'completed' as const, order: o };
           }
           if (o.status === 'accepted' && !o.pickedAt && o.pickupBy && o.pickupBy <= ts) {
             const timeoutCount = await tx.parcelEvent.count({
@@ -90,14 +90,15 @@ export class ParcelTimeoutService {
                 },
               });
               await event(tx, o, 'system', 'pickup-timeout-release', '原接单人超时未取件，已自动退回抢单大厅');
-              return false;
+              return { refunded: false, stage: 'released' as const, order: o };
             }
             await this.orders.close(tx, o, 'system', '多次取件超时，已自动关闭并全额退款');
-            return true;
+            return { refunded: true, stage: 'closed' as const, order: o };
           }
-          return false;
+          return null;
         });
-        if (refunded) void this.orders.finance.triggerRefunds(id);
+        if (result?.refunded) void this.orders.finance.triggerRefunds(id);
+        if (result) this.orders.notifyProgress(result.order, result.stage);
       } catch (error) {
         this.log.warn('跑腿时限扫描失败 ' + id + ' ' + (error as Error).name);
       }

@@ -1216,18 +1216,29 @@ export class NotificationsService {
   }
 
   /**
-   * 跑腿员拍照取件后，向已关注服务号的下单人推送一条服务号模板消息，
+   * 跑腿订单各节点统一向已关注服务号的下单人推送服务号模板消息，
    * 点击直达用户端小程序对应跑腿订单详情页。未配置或未关注时静默跳过。
    */
-  async notifyParcelPickedUp(order: {
-    id: string;
-    campusId: string;
-    buyerId: string;
-    stationName: string;
-    buildingName: string;
-    fee: number;
-    discount: number;
-  }): Promise<void> {
+  async notifyParcelOrderProgress(
+    order: {
+      id: string;
+      campusId: string;
+      buyerId: string;
+      stationName: string;
+      buildingName: string;
+      fee: number;
+      discount: number;
+    },
+    stage:
+      | 'accepted'
+      | 'picked_up'
+      | 'delivered'
+      | 'completed'
+      | 'released'
+      | 'closed'
+      | 'refunded'
+      | 'resolved',
+  ): Promise<void> {
     try {
       const cfg = await this.gzhConfig(order.campusId);
       if (!cfg || !this.db.userGzhBinding) return;
@@ -1239,7 +1250,7 @@ export class NotificationsService {
       });
       if (!binding?.gzhOpenid) {
         this.logger.log(
-          `跑腿取件服务号推送跳过（用户未关注服务号）order=${order.id} buyer=${order.buyerId}`,
+          `跑腿服务号推送跳过（用户未关注服务号）stage=${stage} order=${order.id} buyer=${order.buyerId}`,
         );
         return;
       }
@@ -1262,7 +1273,17 @@ export class NotificationsService {
       const templateId =
         process.env.WX_GZH_PARCEL_PICKUP_TEMPLATE_ID?.trim() || cfg.templateId;
       const payable = Math.max(0, order.fee - order.discount);
-      const summary = `已取件·${order.stationName}`.slice(0, 20);
+      const summaryByStage: Record<typeof stage, string> = {
+        accepted: `已接单·正前往${order.stationName}`,
+        picked_up: `已取件·正送往${order.buildingName}`,
+        delivered: '已送达·请核验收货码',
+        completed: '已完成·感谢使用跑腿服务',
+        released: '已退回大厅·重新匹配中',
+        closed: payable > 0 ? '订单已关闭·款项原路退回' : '跑腿订单已关闭',
+        refunded: '已发起退款·请留意到账',
+        resolved: '异常已处理·点击查看说明',
+      };
+      const summary = summaryByStage[stage].slice(0, 20);
       await this.sendGzhTemplate(
         binding.gzhOpenid,
         {
@@ -1276,13 +1297,26 @@ export class NotificationsService {
         `pages/parcel/detail?id=${encodeURIComponent(order.id)}`,
       );
       this.logger.log(
-        `跑腿取件服务号推送成功 order=${order.id} buyer=${order.buyerId}`,
+        `跑腿服务号推送成功 stage=${stage} order=${order.id} buyer=${order.buyerId}`,
       );
     } catch (error) {
       this.logger.warn(
-        `跑腿取件服务号推送失败（已忽略）order=${order.id}: ${(error as Error).message}`,
+        `跑腿服务号推送失败（已忽略）stage=${stage} order=${order.id}: ${(error as Error).message}`,
       );
     }
+  }
+
+  /** 兼容别名：拍照取件节点推送。 */
+  async notifyParcelPickedUp(order: {
+    id: string;
+    campusId: string;
+    buyerId: string;
+    stationName: string;
+    buildingName: string;
+    fee: number;
+    discount: number;
+  }): Promise<void> {
+    return this.notifyParcelOrderProgress(order, 'picked_up');
   }
 
   /** IKXLV5：绑定 upsert + 旧列兼容写（垫片数据源保持最新）。 */
