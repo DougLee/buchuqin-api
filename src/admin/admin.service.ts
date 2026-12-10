@@ -5217,8 +5217,9 @@ export class AdminService {
     return Object.fromEntries(groups.map((g) => [g.status, g._count._all]));
   }
   /**
-   * 新订单水位线（IKHFWV 30s 轮询）：今日（上海时区）已支付累计数 + 最新一单摘要。
-   * 累计口径（paidAt ≥ 今日0点 count）不随状态流转回落——增量即新单，防漏报。
+   * 新订单与退款水位线（IKHFWV 30s 轮询）：今日（上海时区）已支付订单累计数 + 最新一单摘要，
+   * 以及白天售后退款、夜宵售后/退款、跑腿退款的今日累计与最新摘要。
+   * 累计口径不随状态流转回落——增量即新事件，防漏报。
    */
   async newOrderWatch(campusId: string) {
     const start = new Date();
@@ -5226,15 +5227,142 @@ export class AdminService {
     if (start.getTime() > Date.now())
       start.setTime(start.getTime() - 86400_000);
     const where = { paidAt: { gte: start }, ...(campusId ? { campusId } : {}) };
-    const [count, latest] = await Promise.all([
+    const dayRefundWhere = {
+      createdAt: { gte: start },
+      ...(campusId ? { order: { campusId } } : {}),
+    };
+    const nightAfterSaleWhere = {
+      afterSaleStatus: 'requested',
+      ...(campusId ? { store: { campusId } } : {}),
+    };
+    const nightRefundWhere = {
+      createdAt: { gte: start },
+      ...(campusId ? { store: { campusId } } : {}),
+    };
+    const [
+      count,
+      latest,
+      dayRefundCount,
+      dayRefundLatest,
+      nightAfterSaleCount,
+      nightAfterSaleLatest,
+      nightRefundCount,
+      nightRefundLatest,
+      parcelRefundRows,
+      parcelRefundLatestRows,
+    ] = await Promise.all([
       this.db.order.count({ where }),
       this.db.order.findFirst({
         where,
         orderBy: { paidAt: 'desc' },
         select: { id: true, orderNo: true, payableAmount: true },
       }),
+      this.db.refund.count({ where: dayRefundWhere }),
+      this.db.refund.findFirst({
+        where: dayRefundWhere,
+        orderBy: { createdAt: 'desc' },
+        select: {
+          id: true,
+          amount: true,
+          order: { select: { orderNo: true } },
+        },
+      }),
+      this.db.nightOrder.count({ where: nightAfterSaleWhere }),
+      this.db.nightOrder.findFirst({
+        where: nightAfterSaleWhere,
+        orderBy: { createdAt: 'desc' },
+        select: { id: true, orderNo: true, payableAmount: true },
+      }),
+      this.db.nightRefund.count({ where: nightRefundWhere }),
+      this.db.nightRefund.findFirst({
+        where: nightRefundWhere,
+        orderBy: { createdAt: 'desc' },
+        select: {
+          id: true,
+          totalAmount: true,
+          order: { select: { orderNo: true } },
+        },
+      }),
+      campusId
+        ? this.db.$queryRaw<Array<{ count: number }>>`
+            SELECT COUNT(*)::int AS count
+            FROM "ParcelRefundLine" r
+            JOIN "ParcelOrder" o ON o.id = r."orderId"
+            WHERE r."createdAt" >= ${start} AND o."campusId" = ${campusId}
+          `
+        : this.db.$queryRaw<Array<{ count: number }>>`
+            SELECT COUNT(*)::int AS count
+            FROM "ParcelRefundLine" r
+            WHERE r."createdAt" >= ${start}
+          `,
+      campusId
+        ? this.db.$queryRaw<
+            Array<{ id: string; orderNo: string; amount: number }>
+          >`
+            SELECT r.id, r."orderId" AS "orderNo", r.amount
+            FROM "ParcelRefundLine" r
+            JOIN "ParcelOrder" o ON o.id = r."orderId"
+            WHERE r."createdAt" >= ${start} AND o."campusId" = ${campusId}
+            ORDER BY r."createdAt" DESC
+            LIMIT 1
+          `
+        : this.db.$queryRaw<
+            Array<{ id: string; orderNo: string; amount: number }>
+          >`
+            SELECT r.id, r."orderId" AS "orderNo", r.amount
+            FROM "ParcelRefundLine" r
+            WHERE r."createdAt" >= ${start}
+            ORDER BY r."createdAt" DESC
+            LIMIT 1
+          `,
     ]);
-    return { todayPaid: count, latest };
+    const parcelLatest = parcelRefundLatestRows[0] ?? null;
+    return {
+      todayPaid: count,
+      latest,
+      refunds: {
+        day: {
+          count: dayRefundCount,
+          latest: dayRefundLatest
+            ? {
+                id: dayRefundLatest.id,
+                orderNo: dayRefundLatest.order.orderNo,
+                amount: dayRefundLatest.amount,
+              }
+            : null,
+        },
+        nightAfterSale: {
+          count: nightAfterSaleCount,
+          latest: nightAfterSaleLatest
+            ? {
+                id: nightAfterSaleLatest.id,
+                orderNo: nightAfterSaleLatest.orderNo,
+                amount: nightAfterSaleLatest.payableAmount,
+              }
+            : null,
+        },
+        night: {
+          count: nightRefundCount,
+          latest: nightRefundLatest
+            ? {
+                id: nightRefundLatest.id,
+                orderNo: nightRefundLatest.order.orderNo,
+                amount: nightRefundLatest.totalAmount,
+              }
+            : null,
+        },
+        parcel: {
+          count: Number(parcelRefundRows[0]?.count ?? 0),
+          latest: parcelLatest
+            ? {
+                id: parcelLatest.id,
+                orderNo: parcelLatest.orderNo,
+                amount: Number(parcelLatest.amount),
+              }
+            : null,
+        },
+      },
+    };
   }
   async order(
     id: string,
