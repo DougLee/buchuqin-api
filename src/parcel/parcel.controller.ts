@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   Header,
+  Optional,
   Param,
   Post,
   Query,
@@ -16,6 +17,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { type AuthRequest, JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { USER_ROLES_KEY, UserRoleGuard } from '../auth/user-role.guard';
 import { ok } from '../common/api-response';
+import { NotificationsService } from '../notifications/notifications.service';
 import { ParcelConfigService } from './parcel-config.service';
 import { ParcelFinanceService } from './parcel-finance.service';
 import { ParcelOcrService } from './parcel-ocr.service';
@@ -34,10 +36,20 @@ export class ParcelController {
     readonly finance: ParcelFinanceService,
     readonly photos: ParcelPhotosService,
     readonly ocr: ParcelOcrService,
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
   @Get('entry') entry(@Req() r: AuthRequest) {
     return this.config.entry(r.user.id, r.user.campusId).then(ok);
+  }
+  @Post('gzh/sync') syncGzh(@Req() r: AuthRequest, @Body() b: Input) {
+    const code = typeof b?.code === 'string' ? b.code.trim() : undefined;
+    const force = b?.force === true;
+    return (
+      this.notifications
+        ? this.notifications.syncUserGzhForCampus(r.user.id, r.user.campusId, code, force)
+        : Promise.resolve({ gzhBound: false, gzhQrcodeUrl: '', hasUnionId: false })
+    ).then(ok);
   }
   @Post('quote') quote(@Req() r: AuthRequest, @Body() b: Input) {
     return this.orders.quote(r.user.campusId, r.user.id, b).then(ok);
