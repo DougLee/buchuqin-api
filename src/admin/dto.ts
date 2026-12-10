@@ -801,6 +801,7 @@ export class CreateCampusDto {
 export class UpdateCampusDto {
   /** Enrollment is restricted to super-admins and the owning organization's administrators. */
   @IsOptional() @IsBoolean() nightEnabled?: boolean;
+  @IsOptional() @IsBoolean() parcelEnabled?: boolean;
   /** 仅平台账号可调整；组织账号由控制器锁定在本组织。 */
   @IsOptional() @IsString() @MinLength(1) organizationId?: string;
   @IsOptional() @IsString() @MinLength(2) @MaxLength(30) name?: string;
@@ -960,6 +961,7 @@ export class UpdateCampusDto {
  */
 export class CreateOrganizationDto {
   @IsOptional() @IsBoolean() nightEnabled?: boolean;
+  @IsOptional() @IsBoolean() parcelEnabled?: boolean;
   @IsString() @MinLength(2) @MaxLength(50) name!: string;
   @IsString() @MinLength(1) @MaxLength(20) shortName!: string;
   /** 组织小程序 AppID（必填唯一；登记即生效，见类注释 ADR 锚点） */
@@ -1008,6 +1010,7 @@ export class CreateOrganizationDto {
  */
 export class UpdateOrganizationDto {
   @IsOptional() @IsBoolean() nightEnabled?: boolean;
+  @IsOptional() @IsBoolean() parcelEnabled?: boolean;
   @IsOptional() @IsString() @MinLength(2) @MaxLength(50) name?: string;
   @IsOptional() @IsString() @MinLength(1) @MaxLength(20) shortName?: string;
   /** 换绑 AppID（唯一性强校验同创建；登记即生效） */

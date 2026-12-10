@@ -45,6 +45,8 @@ export async function parcelStats(
       count(o."acceptedAt")::int AS accepted,count(o."completedAt")::int AS completed,
       count(o."issueAt")::int AS issues,count(*) FILTER (WHERE o.status NOT IN ('closed','completed'))::int AS "inProgress",
       count(*) FILTER (WHERE o.snapshot->>'originalFee'=o.snapshot->>'originalDiscount')::int AS "zeroOrders",
+      count(o."couponId") FILTER (WHERE o.status <> 'closed')::int AS "couponCount",
+      coalesce(sum(o.discount) FILTER (WHERE o.status <> 'closed'),0)::float AS "couponDiscount",
       round(avg(EXTRACT(EPOCH FROM o."completedAt"-o."effectiveAt")/60)::numeric,1)::float AS "avgMinutes",
       coalesce(sum((o.snapshot->>'originalDiscount')::integer),0)::float AS "originalDiscount",
       coalesce(sum(f."campusCost"),0)::float AS "campusCost",coalesce(sum(f."platformCost"),0)::float AS "platformCost",

@@ -133,8 +133,15 @@ export class ParcelAdminService {
       ...o.events.map((e) => e.actorId),
       ...postings.filter((p) => p.role === 'runner').map((p) => p.payee),
     ]);
+    const snap = (o.snapshot && typeof o.snapshot === 'object' ? o.snapshot : {}) as { pickupFields?: Array<{ key: string; label: string; value: string }> };
+    const pickupFields = Array.isArray(snap.pickupFields) && snap.pickupFields.length
+      ? snap.pickupFields
+      : o.pickupCode
+        ? [{ key: 'pickupCode', label: '取件码', value: o.pickupCode }]
+        : [];
     return {
       ...o,
+      pickupFields,
       events: o.events.map((e) => ({ ...e, actorName: names.get(e.actorId) || e.actorId })),
       buyerName: names.get(o.buyerId) || o.buyerId,
       runnerName: o.runnerId ? names.get(o.runnerId) || o.runnerId : null,

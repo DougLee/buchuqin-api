@@ -178,18 +178,24 @@ export abstract class ParcelLedger extends ParcelCouponService {
   async earnings(userId: string, page = 1, view = 'orders') {
     const p = Math.max(1, Math.trunc(Number(page) || 1));
     const pageSize = 20;
-    const [settledAgg, pendingAgg, estimatedAgg] = await Promise.all([
+    const [settledAgg, unpaidBillAgg, unbilledAgg, estimatedAgg, completedCount, activeCount] = await Promise.all([
       this.db.parcelBill.aggregate({ where: { role: 'runner', payee: userId, status: 'paid' }, _sum: { payable: true } }),
+      this.db.parcelBill.aggregate({ where: { role: 'runner', payee: userId, status: { notIn: ['paid', 'no_payment'] } }, _sum: { payable: true } }),
       this.db.parcelPosting.aggregate({ where: { role: 'runner', payee: userId, billId: null }, _sum: { amount: true } }),
       this.db.parcelOrder.aggregate({
         where: { runnerId: userId, status: { in: ['accepted', 'delivering', 'delivered'] } },
         _sum: { reward: true },
       }),
+      this.db.parcelOrder.count({ where: { runnerId: userId, status: 'completed' } }),
+      this.db.parcelOrder.count({ where: { runnerId: userId, status: { in: ['accepted', 'delivering', 'delivered'] } } }),
     ]);
     const summary = {
       settled: settledAgg._sum.payable ?? 0,
-      pending: pendingAgg._sum.amount ?? 0,
+      pending: (unbilledAgg._sum.amount ?? 0) + (unpaidBillAgg._sum.payable ?? 0),
       estimated: estimatedAgg._sum.reward ?? 0,
+      totalOrders: completedCount + activeCount,
+      completedOrders: completedCount,
+      activeOrders: activeCount,
     };
     if (view === 'bills') {
       const [bills, total] = await Promise.all([

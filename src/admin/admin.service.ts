@@ -1,4 +1,5 @@
 import { nightAccess, assertNightEnabled, closeNightStores } from '../common/night-access';
+import { parcelAccess, syncParcelPlatformEnabled } from '../common/parcel-access';
 import { RbacService } from './rbac/rbac.service';
 import {
   BadRequestException,
@@ -7690,6 +7691,7 @@ export class AdminService {
       xs.map(async (x) => ({
         ...x,
         nightAccess: await nightAccess(this.db, x.id),
+        parcelAccess: await parcelAccess(this.db, x.id),
         buildings: await this.db.building.count({
           where: { campusId: x.id },
         }),
@@ -7731,6 +7733,7 @@ export class AdminService {
         shortName: o.shortName,
         status: o.status,
         nightEnabled: o.nightEnabled,
+        parcelEnabled: o.parcelEnabled,
         createdAt: o.createdAt,
         campusCount: own.length,
         userCount: own.reduce((n, c) => n + (usersByCampus.get(c.id) ?? 0), 0),
@@ -7787,6 +7790,7 @@ export class AdminService {
       shortName: org.shortName,
       status: org.status,
       nightEnabled: org.nightEnabled,
+      parcelEnabled: org.parcelEnabled,
       createdAt: org.createdAt,
       // 微信配置（ADR-0001 决策 2 预留）：非敏感位透出，敏感凭据只回布尔
       wxAppId: org.wxAppId,
@@ -7822,6 +7826,7 @@ export class AdminService {
     shortName: string;
     status: string;
     nightEnabled: boolean;
+    parcelEnabled: boolean;
     createdAt: Date;
     wxAppId: string | null;
     deliveryWxAppId: string | null;
@@ -7846,6 +7851,7 @@ export class AdminService {
       shortName: org.shortName,
       status: org.status,
       nightEnabled: org.nightEnabled,
+      parcelEnabled: org.parcelEnabled,
       createdAt: org.createdAt,
       wxAppId: org.wxAppId,
       deliveryWxAppId: org.deliveryWxAppId,
@@ -7922,6 +7928,7 @@ export class AdminService {
       data: {
         name: body.name.trim(),
         nightEnabled: body.nightEnabled ?? false,
+        parcelEnabled: body.parcelEnabled ?? false,
         shortName: body.shortName.trim(),
         wxAppId: body.wxAppId.trim(),
         ...(body.wxSecret ? { wxSecret: body.wxSecret } : {}),
@@ -8014,6 +8021,7 @@ export class AdminService {
       where: { id },
       data: {
         ...(body.nightEnabled !== undefined ? { nightEnabled: body.nightEnabled } : {}),
+        ...(body.parcelEnabled !== undefined ? { parcelEnabled: body.parcelEnabled } : {}),
         ...(body.name !== undefined ? { name: body.name.trim() } : {}),
         ...(body.shortName !== undefined
           ? { shortName: body.shortName.trim() }
@@ -8076,6 +8084,11 @@ export class AdminService {
         await tx.campus.updateMany({ where: { organizationId: id }, data: { nightEnabled: false } });
         await closeNightStores(tx, campuses.map(c => c.id));
       }
+      if (body.parcelEnabled !== undefined && body.parcelEnabled !== before.parcelEnabled && !body.parcelEnabled) {
+        const campuses = await tx.campus.findMany({ where: { organizationId: id }, select: { id: true } });
+        await tx.campus.updateMany({ where: { organizationId: id }, data: { parcelEnabled: false } });
+        await syncParcelPlatformEnabled(tx, campuses.map(c => c.id), false);
+      }
       return updated;
     });
     await this.audit(
@@ -8093,6 +8106,7 @@ export class AdminService {
   /** 审计快照（非敏感字段透出，敏感凭据只留布尔位）。 */
   private organizationAuditView(org: {
     nightEnabled: boolean;
+    parcelEnabled: boolean;
     name: string;
     shortName: string;
     wxAppId: string | null;
@@ -8114,6 +8128,7 @@ export class AdminService {
     return {
       name: org.name,
       nightEnabled: org.nightEnabled,
+      parcelEnabled: org.parcelEnabled,
       shortName: org.shortName,
       wxAppId: org.wxAppId,
       deliveryWxAppId: org.deliveryWxAppId,
@@ -8145,8 +8160,9 @@ export class AdminService {
       const updated = await tx.organization.update({ where: { id }, data: { status } });
       if (status === 'disabled') {
         const campuses = await tx.campus.findMany({ where: { organizationId: id }, select: { id: true } });
-        await tx.campus.updateMany({ where: { organizationId: id }, data: { nightEnabled: false } });
+        await tx.campus.updateMany({ where: { organizationId: id }, data: { nightEnabled: false, parcelEnabled: false } });
         await closeNightStores(tx, campuses.map(c => c.id));
+        await syncParcelPlatformEnabled(tx, campuses.map(c => c.id), false);
       }
       return updated;
     });
@@ -8402,11 +8418,17 @@ export class AdminService {
       const org = organizationId ? await this.db.organization.findUnique({ where: { id: organizationId }, select: { nightEnabled: true, status: true } }) : null;
       if (before.type === 'hq' || !org?.nightEnabled || org.status !== 'active') throw new ForbiddenException('所属组织尚未获授权开通夜宵服务');
     }
+    if (body.parcelEnabled === true) {
+      const organizationId = body.organizationId ?? before.organizationId;
+      const org = organizationId ? await this.db.organization.findUnique({ where: { id: organizationId }, select: { parcelEnabled: true, status: true } }) : null;
+      if (before.type === 'hq' || !org?.parcelEnabled || org.status !== 'active') throw new ForbiddenException('所属组织尚未获授权开通跑腿服务');
+    }
     const after = await this.db.$transaction(async tx => {
       const updated = await tx.campus.update({
       where: { id },
       data: {
         ...(body.nightEnabled !== undefined ? { nightEnabled: body.nightEnabled } : body.organizationId && body.organizationId !== before.organizationId ? { nightEnabled: false } : {}),
+        ...(body.parcelEnabled !== undefined ? { parcelEnabled: body.parcelEnabled } : body.organizationId && body.organizationId !== before.organizationId ? { parcelEnabled: false } : {}),
         ...(body.organizationId ? { organizationId: body.organizationId } : {}),
         ...(body.name != null ? { name: body.name } : {}),
         ...(body.shortName != null ? { shortName: body.shortName } : {}),
@@ -8523,6 +8545,11 @@ export class AdminService {
       },
       });
       if (body.nightEnabled === false || (body.organizationId && body.organizationId !== before.organizationId)) await closeNightStores(tx, [id]);
+      if (body.parcelEnabled !== undefined) {
+        await syncParcelPlatformEnabled(tx, [id], body.parcelEnabled);
+      } else if (body.organizationId && body.organizationId !== before.organizationId) {
+        await syncParcelPlatformEnabled(tx, [id], false);
+      }
       return updated;
     });
     await this.audit(
@@ -8535,12 +8562,14 @@ export class AdminService {
         status: before.status,
         organizationId: before.organizationId,
         nightEnabled: before.nightEnabled,
+        parcelEnabled: before.parcelEnabled,
       },
       {
         name: after.name,
         status: after.status,
         organizationId: after.organizationId,
         nightEnabled: after.nightEnabled,
+        parcelEnabled: after.parcelEnabled,
       },
       id,
     );

@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
+import { parcelAccess } from '../common/parcel-access';
 import {
   DEFAULT_SPLIT,
   Mode,
@@ -10,6 +11,7 @@ import {
   computeSplit,
   modes,
   normalizeSettings,
+  normalizeStationFields,
   platformOf,
   requireThat,
   resolveSplitRules,
@@ -68,6 +70,14 @@ export class ParcelConfigService {
     });
   }
 
+  private async isEnabled(tx: Tx, campusId: string, p: Platform) {
+    const campus = await tx.campus.findUnique({ where: { id: campusId }, select: { organizationId: true, parcelEnabled: true } });
+    if (campus?.organizationId) {
+      return (await parcelAccess(tx, campusId)).enabled;
+    }
+    return p.enabled === true;
+  }
+
   async entry(userId: string, campusId: string) {
     const [row, user, runner, buildings] = await Promise.all([
       this.db.parcelConfig.findUnique({ where: { campusId } }),
@@ -80,15 +90,14 @@ export class ParcelConfigService {
     ]);
     const s = settingsOf(row);
     const p = platformOf(row);
-    const enabled = p.enabled === true;
+    const enabled = await this.isEnabled(this.db, campusId, p);
     const stations = enabled
       ? (s.stations ?? [])
           .filter((st) => st.enabled)
           .map((st) => ({
             id: st.id,
             name: st.name,
-            needName: !!st.needName,
-            needPhone: !!st.needPhone,
+            fields: normalizeStationFields(st),
             open: s.open !== false,
           }))
       : [];
@@ -119,7 +128,7 @@ export class ParcelConfigService {
     const row = await tx.parcelConfig.findUnique({ where: { campusId } });
     const s = settingsOf(row);
     const p = platformOf(row);
-    requireThat(p.enabled, '当前校区未开启跑腿服务');
+    requireThat(await this.isEnabled(tx, campusId, p), '当前校区未开启跑腿服务');
     requireThat(s.open !== false, '当前暂未营业');
     const size = body.size as Size;
     const mode = body.mode as Mode;

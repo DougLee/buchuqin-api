@@ -10,6 +10,14 @@ export type Party = (typeof parties)[number];
 export type Split = Record<Party, number>;
 export type Rule = { kind: 'bps' | 'fixed'; value: number };
 
+export type PickupField = {
+  key: string;
+  label: string;
+  required: boolean;
+};
+
+export const DEFAULT_PICKUP_FIELDS: PickupField[] = [{ key: 'pickupCode', label: '取件码', required: true }];
+
 export type Station = {
   id: string;
   name: string;
@@ -17,7 +25,20 @@ export type Station = {
   payee?: string;
   needName?: boolean;
   needPhone?: boolean;
+  fields?: PickupField[];
 };
+
+export function normalizeStationFields(st?: Pick<Station, 'fields'> | null): PickupField[] {
+  const raw = Array.isArray(st?.fields) ? st.fields : [];
+  const list = raw
+    .map((f, idx) => ({
+      key: typeof f?.key === 'string' && f.key.trim() ? f.key.trim().slice(0, 40) : `f_${idx + 1}`,
+      label: typeof f?.label === 'string' ? f.label.trim().slice(0, 32) : '',
+      required: f?.required !== false,
+    }))
+    .filter((f) => !!f.label);
+  return list.length ? list : DEFAULT_PICKUP_FIELDS;
+}
 
 export type Settings = {
   open?: boolean;
@@ -47,6 +68,7 @@ export type OrderSnapshot = {
   originalMode: Mode;
   originalDiscount: number;
   originalPoint: string;
+  pickupFields?: Array<{ key: string; label: string; value: string }>;
 };
 
 export const ACCEPT_WINDOW_MS = 60 * 60 * 1000;
@@ -100,6 +122,7 @@ export function normalizeSettings(raw: Settings): Settings {
           payee: (st.payee || '').trim() || (st.name || '').trim(),
           needName: !!st.needName,
           needPhone: !!st.needPhone,
+          fields: normalizeStationFields(st),
         }))
       : [],
     buildings: Array.isArray(raw.buildings) ? raw.buildings : [],

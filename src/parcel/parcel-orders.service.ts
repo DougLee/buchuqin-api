@@ -12,6 +12,7 @@ import {
   OrderSnapshot,
   RUNNER_DAILY_RELEASE_LIMIT,
   activeStatuses,
+  normalizeStationFields,
   requireThat,
   settingsOf,
   stringValue,
@@ -120,6 +121,20 @@ export class ParcelOrdersService {
       const c = await this.finance.couponQuote(tx, campusId, buyerId, couponId, q.fee);
       const now = new Date();
       const free = q.fee === c.discount;
+      const defs = normalizeStationFields(q.st);
+      const rawFields =
+        body.pickupFields && typeof body.pickupFields === 'object' && !Array.isArray(body.pickupFields)
+          ? (body.pickupFields as Record<string, unknown>)
+          : undefined;
+      const pickupFields = defs.map((f) => {
+        const raw = rawFields ? rawFields[f.key] : f.key === 'pickupCode' ? body.pickupCode : undefined;
+        const val = stringValue(raw, f.label, 180, !f.required);
+        return { key: f.key, label: f.label, value: val };
+      });
+      const primaryCode =
+        pickupFields.find((f) => f.key === 'pickupCode' && f.value)?.value ||
+        pickupFields.find((f) => f.value)?.value ||
+        stringValue(body.pickupCode, '取件码', 180, true);
       const order = await tx.parcelOrder.create({
         data: {
           requestId,
@@ -134,9 +149,9 @@ export class ParcelOrdersService {
           size: q.size,
           point: q.b.point,
           requirement: q.b.requirement,
-          pickupCode: stringValue(body.pickupCode, '取件码'),
-          pickupName: stringValue(body.pickupName, '取件人姓名', 80, !q.st.needName),
-          pickupPhone: phone(body.pickupPhone, '取件手机号', !q.st.needPhone),
+          pickupCode: primaryCode,
+          pickupName: stringValue(body.pickupName, '取件人姓名', 80, true),
+          pickupPhone: phone(body.pickupPhone, '取件手机号', true),
           pickupScreenshot: body.pickupScreenshot ? stringValue(body.pickupScreenshot, '取件截图') : null,
           contactName: stringValue(body.contactName, '收货联系人', 80),
           contactPhone: phone(body.contactPhone, '收货电话'),
@@ -148,6 +163,7 @@ export class ParcelOrdersService {
           snapshot: {
             ...q.snapshot,
             originalDiscount: c.discount,
+            pickupFields,
             ...(couponId ? { campusCouponBps: c.campusCouponBps, platformCouponBps: c.platformCouponBps } : {}),
           },
           receiptCode: String(randomInt(0, 1000000)).padStart(6, '0'),
@@ -324,25 +340,36 @@ export class ParcelOrdersService {
       buyer && this.notifications ? this.notifications.resolveUserGzhInfo(userId, o.campusId).catch(() => undefined) : Promise.resolve(undefined),
     ]);
 
+    const snap = snapshot(o);
+    const storedFields = Array.isArray(snap.pickupFields) && snap.pickupFields.length
+      ? snap.pickupFields
+      : o.pickupCode
+        ? [{ key: 'pickupCode', label: '取件码', value: o.pickupCode }]
+        : [];
+    const opsEvent = [...o.events]
+      .reverse()
+      .find((e) => ['closed', 'refund', 'resolve', 'admin-confirm'].includes(e.kind) && e.note?.trim());
     const publicRow = Object.fromEntries(Object.keys(publicSelect).map((k) => [k, o[k as keyof ParcelOrder]]));
     return {
       ...publicRow,
       actions,
       servicePhone: financeVisible ? settingsOf(cfg).primaryContact || campus?.servicePhone || '' : undefined,
       point: o.point,
-      pickupBy: o.pickupBy ?? (o.status === 'waiting' ? new Date(Date.now() + (snapshot(o).pickupMinutes ?? 45) * 60000) : null),
+      pickupBy: o.pickupBy ?? (o.status === 'waiting' ? new Date(Date.now() + (snap.pickupMinutes ?? 45) * 60000) : null),
       ...(financeVisible
         ? {
             buyerId: buyer ? userId : undefined,
             runnerId: runner ? userId : undefined,
             issueStatus: o.issueStatus,
+            issueReason: o.issueReason,
+            adminReply: opsEvent ? { kind: opsEvent.kind, note: opsEvent.note, createdAt: opsEvent.createdAt } : undefined,
             pickedAt: o.pickedAt,
             completedAt: o.completedAt,
             deliveredAt: o.deliveredAt,
             closedAt: o.closedAt,
             acceptedAt: o.acceptedAt,
             refunds,
-            events: o.events.map((e) => ({ kind: e.kind, createdAt: e.createdAt })),
+            events: o.events.map((e) => ({ kind: e.kind, note: e.note || '', createdAt: e.createdAt })),
           }
         : {}),
       ...(canReadAddress
@@ -352,6 +379,7 @@ export class ParcelOrdersService {
             contactName: o.contactName,
             contactPhone: o.contactPhone,
             pickupCode: o.pickupCode,
+            pickupFields: storedFields,
             pickupName: o.pickupName,
             pickupPhone: o.pickupPhone,
             pickupScreenshot: o.pickupScreenshot,
@@ -433,7 +461,22 @@ export class ParcelOrdersService {
       } else if (action === 'correct') {
         requireThat(buyer && ['pending_payment', 'waiting', 'accepted'].includes(o.status), '只能在取件前补正');
         const edits: Prisma.ParcelOrderUpdateInput = {};
-        if (body.pickupCode != null) edits.pickupCode = stringValue(body.pickupCode, '取件码');
+        if (body.pickupFields && typeof body.pickupFields === 'object' && !Array.isArray(body.pickupFields)) {
+          const snap = snapshot(o);
+          const rawMap = body.pickupFields as Record<string, unknown>;
+          const prev = Array.isArray(snap.pickupFields) && snap.pickupFields.length
+            ? snap.pickupFields
+            : [{ key: 'pickupCode', label: '取件码', value: o.pickupCode }];
+          const nextFields = prev.map((f) => ({
+            ...f,
+            value: rawMap[f.key] != null ? stringValue(rawMap[f.key], f.label, 180, true) : f.value,
+          }));
+          edits.snapshot = { ...snap, pickupFields: nextFields } as unknown as Prisma.InputJsonValue;
+          const primary = nextFields.find((f) => f.key === 'pickupCode' && f.value)?.value || nextFields.find((f) => f.value)?.value;
+          if (primary != null) edits.pickupCode = primary;
+        } else if (body.pickupCode != null) {
+          edits.pickupCode = stringValue(body.pickupCode, '取件码');
+        }
         if (body.pickupName != null) edits.pickupName = stringValue(body.pickupName, '取件人姓名', 80);
         if (body.pickupPhone != null) edits.pickupPhone = phone(body.pickupPhone, '取件电话');
         if (body.contactName != null) edits.contactName = stringValue(body.contactName, '收货联系人', 80);

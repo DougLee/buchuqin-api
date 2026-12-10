@@ -66,6 +66,7 @@ model Organization {
   capabilities             Json?
   /// Super-admin grants the organization permission to enroll individual campuses.
   nightEnabled             Boolean  @default(false)
+  parcelEnabled            Boolean  @default(false)
   /// IKKRMV 配送履约模式：'rider_delivery'=骑手小程序履约（组织 A 现状）|
   /// 'staff_delivery'=后台员工履约（组织 B）。两种模式共用订单状态语义
   /// （12 态状态机不因模式增删，见 common/order-state.ts）——仅履约执行
@@ -100,6 +101,7 @@ model Campus {
   // 取代 settlements 硬编码 50000，校区维度自主配置
   buildingManagerBaseSalary Int                     @default(0)
   nightEnabled              Boolean      @default(false)
+  parcelEnabled             Boolean      @default(false)
   nightStartAt              String?
   nightEndAt                String?
   nightPayTimeout           Int?

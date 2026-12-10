@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../../database/prisma.service';
 import { HQ_CAMPUS_ID } from '../../common/campus';
 import { nightAccess, hasCampusNightHistory } from '../../common/night-access';
+import { parcelAccess, hasCampusParcelHistory } from '../../common/parcel-access';
 import { isSuperOnlyOperation, PLATFORM_PATTERNS } from './access-policy';
 import {
   ALL_PERM_PATTERNS,
@@ -648,6 +649,8 @@ export class RbacService {
     if (campusId) await this.assertCampusInScope(ctx, campusId);
     const access = await nightAccess(this.db, campusId);
     const history = !access.enabled && await hasCampusNightHistory(this.db, campusId);
+    const pAccess = await parcelAccess(this.db, campusId);
+    const pHistory = !pAccess.enabled && await hasCampusParcelHistory(this.db, campusId);
     const grants = await this.db.adminAccountRole.findMany({
       where: { accountId: account.id },
       include: { role: true },
@@ -730,8 +733,10 @@ export class RbacService {
             })
             .sort(),
       nightAccess: { ...access, history },
+      parcelAccess: { ...pAccess, history: pHistory },
       menus: [...expanded.values()]
         .filter(m => access.enabled || (history && ['g.night', 'night-stores', 'night-orders', 'night-settlements'].includes(m.code)) || (m.code !== 'g.night' && !m.code.startsWith('night-')))
+        .filter(m => pAccess.enabled || (pHistory && ['g.parcel', 'parcel-orders', 'parcel-settings', 'parcel-coupons', 'parcel-finance'].includes(m.code)) || (m.code !== 'g.parcel' && !m.code.startsWith('parcel-')))
         .sort((a, b) => a.orderNum - b.orderNum || a.code.localeCompare(b.code))
         .map((m) => ({
           id: m.id,

@@ -2439,6 +2439,8 @@ export class AdminController {
     await this.rbac.assertCampusInScope(ctx, id);
     if (body.nightEnabled !== undefined && !ctx.super && !this.orgBounded(ctx))
       throw new ForbiddenException('仅超管或本组织管理员可以开通或关闭夜宵服务');
+    if (body.parcelEnabled !== undefined && !ctx.super && !this.orgBounded(ctx))
+      throw new ForbiddenException('仅超管或本组织管理员可以开通或关闭跑腿服务');
     // 校区级账号只能维护本校区基础档案。校区启停、组织归属、配送配置和
     // 楼长底薪仍由对应的组织/平台操作或专用配置接口负责。
     const campusProfileUpdate =
