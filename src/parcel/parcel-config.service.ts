@@ -135,7 +135,7 @@ export class ParcelConfigService {
     const point = saved?.point || '楼下门口';
     const requirement = saved?.requirement || '';
     const fee = s.prices[size][mode];
-    const split = computeSplit(fee, resolveSplitRules(p, st.id, size, mode));
+    const split = computeSplit(fee, resolveSplitRules(p));
     return {
       st,
       b: { id: live.id, point, requirement },

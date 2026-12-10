@@ -106,16 +106,19 @@ export function normalizeSettings(raw: Settings): Settings {
   };
 }
 
-export function resolveSplitRules(p: Platform, stationId: string, size: Size, mode: Mode) {
-  return p.splits?.[stationId]?.[size]?.[mode] ?? p.defaultSplit ?? DEFAULT_SPLIT;
+export function resolveSplitRules(p: Platform): Record<Party, Rule> {
+  const base = p.defaultSplit ?? DEFAULT_SPLIT;
+  if ((base.station?.value ?? 0) !== 0) return DEFAULT_SPLIT;
+  return { ...base, station: { kind: 'bps', value: 0 } };
 }
 
 export function computeSplit(fee: number, rules?: Record<Party, Rule>): Split {
   requireThat(rules, '缺少分成规则');
+  requireThat((rules.station?.value ?? 0) === 0, '驿站不参与分成');
   let total = 0;
   const result = {} as Split;
   for (const party of parties) {
-    const rule = rules[party] ?? { kind: 'bps', value: 0 };
+    const rule = party === 'station' ? { kind: 'bps' as const, value: 0 } : (rules[party] ?? { kind: 'bps' as const, value: 0 });
     requireThat(rule.kind === 'bps' || rule.kind === 'fixed', '分成类型无效');
     integer(rule.value, 0, rule.kind === 'bps' ? 10000 : 10000000, '分成值');
     const scaled = rule.kind === 'bps' ? fee * rule.value : rule.value * 10000;
@@ -123,7 +126,8 @@ export function computeSplit(fee: number, rules?: Record<Party, Rule>): Split {
     result[party] = Math.round(scaled / 10000);
   }
   requireThat(total === fee * 10000, '分成合计须等于服务费');
-  result.runner = fee - result.station - result.campus - result.platform;
+  result.station = 0;
+  result.runner = fee - result.campus - result.platform;
   requireThat(result.runner >= 0, '跑腿报酬不能为负');
   return result;
 }
@@ -149,7 +153,7 @@ export function validateConfig(s: Settings, p: Platform) {
     if (!p.enabled || !st.enabled) continue;
     for (const size of sizes) {
       for (const mode of modes) {
-        computeSplit(ns.prices[size][mode], resolveSplitRules(p, st.id, size, mode));
+        computeSplit(ns.prices[size][mode], resolveSplitRules(p));
       }
     }
   }
