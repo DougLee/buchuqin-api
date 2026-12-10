@@ -42,6 +42,7 @@ export function normalizeStationFields(st?: Pick<Station, 'fields'> | null): Pic
 
 export type Settings = {
   open?: boolean;
+  acceptMinutes?: number;
   pickupMinutes?: number;
   limit?: number;
   primaryContact?: string;
@@ -63,6 +64,7 @@ export type OrderSnapshot = {
   stationPayee: string;
   campusCouponBps: number;
   platformCouponBps: number;
+  acceptMinutes?: number;
   pickupMinutes: number;
   originalFee: number;
   originalMode: Mode;
@@ -72,6 +74,10 @@ export type OrderSnapshot = {
 };
 
 export const ACCEPT_WINDOW_MS = 60 * 60 * 1000;
+export function acceptWindowMs(snap?: { acceptMinutes?: number } | null) {
+  const mins = snap?.acceptMinutes;
+  return typeof mins === 'number' && Number.isFinite(mins) && mins >= 1 ? mins * 60000 : ACCEPT_WINDOW_MS;
+}
 export const AUTO_CONFIRM_MS = 24 * 60 * 60 * 1000;
 export const BUYER_ACCEPTED_CANCEL_MS = 3 * 60 * 1000;
 export const RUNNER_DAILY_RELEASE_LIMIT = 2;
@@ -111,6 +117,7 @@ export function normalizeSettings(raw: Settings): Settings {
   return {
     ...raw,
     open: raw.open !== false,
+    acceptMinutes: raw.acceptMinutes ?? 60,
     pickupMinutes: raw.pickupMinutes ?? 45,
     limit: raw.limit ?? 5,
     primaryContact: typeof raw.primaryContact === 'string' ? raw.primaryContact.trim() : '',
@@ -161,6 +168,7 @@ export function validateConfig(s: Settings, p: Platform) {
   integer(p.campusCouponBps, 0, 10000, '校方优惠承担比例');
   integer(p.platformCouponBps, 0, 10000, '平台优惠承担比例');
   requireThat(p.campusCouponBps + p.platformCouponBps === 10000, '优惠承担比例合计须为 100%');
+  integer(ns.acceptMinutes ?? 60, 5, 1440, '接单时限');
   integer(ns.pickupMinutes ?? 45, 1, 10080, '取件时限');
   integer(ns.limit ?? 5, 1, 999, '接单上限');
   requireThat(ns.prices && typeof ns.prices === 'object', '请填写配送服务费');

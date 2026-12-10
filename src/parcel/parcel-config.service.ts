@@ -199,6 +199,7 @@ export class ParcelConfigService {
         stationPayee: st.payee || st.name,
         campusCouponBps: p.campusCouponBps ?? 7000,
         platformCouponBps: p.platformCouponBps ?? 3000,
+        acceptMinutes: s.acceptMinutes ?? 60,
         pickupMinutes: s.pickupMinutes ?? 45,
         originalFee: fee,
         originalMode: mode,

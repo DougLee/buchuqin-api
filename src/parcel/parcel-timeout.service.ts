@@ -3,7 +3,7 @@ import { Cron } from '@nestjs/schedule';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
 import { ParcelOrdersService, event, hasCurrentDelivery, lockedOrder } from './parcel-orders.service';
-import { ACCEPT_WINDOW_MS, AUTO_CONFIRM_MS, MAX_TIMEOUT_RELEASES } from './parcel-rules';
+import { acceptWindowMs, AUTO_CONFIRM_MS, MAX_TIMEOUT_RELEASES, type OrderSnapshot } from './parcel-rules';
 
 @Injectable()
 export class ParcelTimeoutService {
@@ -84,7 +84,7 @@ export class ParcelTimeoutService {
                   runnerId: null,
                   acceptedAt: null,
                   pickupBy: null,
-                  acceptBy: new Date(ts.getTime() + ACCEPT_WINDOW_MS),
+                  acceptBy: new Date(ts.getTime() + acceptWindowMs(o.snapshot as unknown as OrderSnapshot)),
                   codeFailures: 0,
                   codeBlockedUntil: null,
                 },

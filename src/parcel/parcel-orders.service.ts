@@ -7,10 +7,10 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { ParcelConfigService, Tx, lockKey } from './parcel-config.service';
 import { ParcelFinanceService } from './parcel-finance.service';
 import {
-  ACCEPT_WINDOW_MS,
   BUYER_ACCEPTED_CANCEL_MS,
   OrderSnapshot,
   RUNNER_DAILY_RELEASE_LIMIT,
+  acceptWindowMs,
   activeStatuses,
   normalizeStationFields,
   requireThat,
@@ -170,7 +170,7 @@ export class ParcelOrdersService {
           status: free ? 'waiting' : 'pending_payment',
           payBy: new Date(now.getTime() + 900000),
           effectiveAt: free ? now : null,
-          acceptBy: free ? new Date(now.getTime() + ACCEPT_WINDOW_MS) : null,
+          acceptBy: free ? new Date(now.getTime() + acceptWindowMs(q.snapshot)) : null,
         },
       });
       if (order.pickupScreenshot) {
@@ -444,7 +444,7 @@ export class ParcelOrdersService {
           `今日主动退单已达上限（${RUNNER_DAILY_RELEASE_LIMIT}次），如有异常请反馈问题`,
         );
         const reason = stringValue(body.reason, '退单原因', 200, true) || '跑腿员主动退回大厅';
-        const nextAcceptBy = new Date(Math.max(o.acceptBy?.getTime() ?? 0, now.getTime() + ACCEPT_WINDOW_MS));
+        const nextAcceptBy = new Date(Math.max(o.acceptBy?.getTime() ?? 0, now.getTime() + acceptWindowMs(snapshot(o))));
         await tx.parcelOrder.update({
           where: { id },
           data: {

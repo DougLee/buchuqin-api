@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../database/prisma.service';
 import { PaymentsService } from '../payments/payments.service';
 import { ParcelLedger } from './parcel-finance-ledger';
-import { ACCEPT_WINDOW_MS, platformOf, settingsOf } from './parcel-rules';
+import { acceptWindowMs, type OrderSnapshot, platformOf, settingsOf } from './parcel-rules';
 
 type WechatTrade = {
   out_trade_no?: string;
@@ -108,7 +108,7 @@ export class ParcelFinanceService extends ParcelLedger {
           data: {
             status: 'waiting',
             effectiveAt: now,
-            acceptBy: new Date(now.getTime() + ACCEPT_WINDOW_MS),
+            acceptBy: new Date(now.getTime() + acceptWindowMs(order.snapshot as unknown as OrderSnapshot)),
           },
         });
         await this.activateCoupon(tx, order);
