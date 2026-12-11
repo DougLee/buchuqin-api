@@ -83,8 +83,91 @@ describe('楼长推送服务号通道（IKXOTD）', () => {
       expect.objectContaining({ appId: 'wx-gzh-app' }),
       'wx-delivery-app',
       'pages/task/detail?id=task-building-manager-order-1',
+      // 道哥 2026-12-08：成功留痕用的场景标签（到楼下）
+      { scene: 'manager-arrive', staffId: 'm1', orderId: 'order-1' },
     );
     expect(sub).not.toHaveBeenCalled();
+  });
+
+  it('配送中提醒与到楼下用不同的场景标签，便于按场景筛日志', async () => {
+    const svc = makeService(makeDb(true));
+    jest
+      .spyOn(svc as unknown as { resolveStaffGzhOpenid: jest.Mock }, 'resolveStaffGzhOpenid')
+      .mockResolvedValue('oBinding');
+    const gzh = jest
+      .spyOn(svc as unknown as { sendGzhTemplate: jest.Mock }, 'sendGzhTemplate')
+      .mockResolvedValue(undefined);
+    await svc.notifyManagersOnDepart('order-1');
+    expect(gzh.mock.calls[0][5]).toEqual({
+      scene: 'manager-depart',
+      staffId: 'm1',
+      orderId: 'order-1',
+    });
+  });
+
+  /**
+   * 道哥 2026-12-08：成功也记日志。背景——此前只有失败才留痕，排查「大雄
+   * 服务号推送没有了」时日志里 0 条，无法区分「都成功了」和「根本没触发」
+   * （实测通道正常）。这里不走 fetch 桩之外的真实网络，直接驱动私有方法并
+   * 断言 logger 调用。
+   */
+  describe('服务号发送成功留痕', () => {
+    const originalFetch = global.fetch;
+    afterEach(() => {
+      global.fetch = originalFetch;
+      jest.restoreAllMocks();
+    });
+
+    const call = async (svc: NotificationsService, sendReply: unknown) => {
+      // 两次请求：先取 access_token，再发模板消息。按 URL 区分应答。
+      global.fetch = jest.fn(async (input: unknown) =>
+        new Response(
+          JSON.stringify(
+            String(input).includes('stable_token')
+              ? { access_token: 'offline-token', expires_in: 7200 }
+              : sendReply,
+          ),
+          { status: 200 },
+        ),
+      ) as typeof fetch;
+      await svc['sendGzhTemplate'](
+        'oGzhOpenidForTest',
+        { thing4: { value: 'x' } },
+        { appId: 'wx-gzh-app', secret: 's', token: 't', templateId: 'tmpl' },
+        'wx-delivery-app',
+        'pages/tasks/index',
+        { scene: 'night-new-order', staffId: 'staff-9', orderId: 'order-7' },
+      );
+    };
+
+    it('发送成功：记一条 INFO，含场景/员工/订单/openid 前缀/msgid', async () => {
+      const svc = makeService(makeDb(true));
+      const info = jest
+        .spyOn((svc as unknown as { logger: { log: jest.Mock } }).logger, 'log')
+        .mockImplementation(() => undefined);
+      await call(svc, { errcode: 0, errmsg: 'ok', msgid: '4816817379500474000' });
+      expect(info).toHaveBeenCalledTimes(1);
+      const line = info.mock.calls[0][0] as string;
+      expect(line).toContain('服务号消息已发送');
+      expect(line).toContain('scene=night-new-order');
+      expect(line).toContain('staff=staff-9');
+      expect(line).toContain('order=order-7');
+      expect(line).toContain('msgid=4816817379500474000');
+      // openid 只留前缀，不把整串写进日志
+      expect(line).toContain('oGzhOpen');
+      expect(line).not.toContain('oGzhOpenidForTest');
+    });
+
+    it('微信返回错误：不记成功日志，原样抛错交给调用方回退', async () => {
+      const svc = makeService(makeDb(true));
+      const info = jest
+        .spyOn((svc as unknown as { logger: { log: jest.Mock } }).logger, 'log')
+        .mockImplementation(() => undefined);
+      await expect(call(svc, { errcode: 40003, errmsg: 'invalid openid' })).rejects.toThrow(
+        'gzh send 40003 invalid openid',
+      );
+      expect(info).not.toHaveBeenCalled();
+    });
   });
 
   it('无绑定：回退订阅消息（现状行为）', async () => {

@@ -1,4 +1,4 @@
-import { Controller, Get, Req, UseGuards } from '@nestjs/common';
+import { Controller, Get, Query, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { StaffIdentityGuard } from '../auth/staff-identity.guard';
@@ -37,7 +37,7 @@ export class NightRiderBadgeController {
       frozenValue: 0,
       usedQuota: 0,
       usableQuota: 0,
-      store: { id: '', status: 'closed', buildingName: '', commissionRate: 0 },
+      store: { id: '', status: 'closed', buildingName: '', commissionRate: 0, nightDeliveryThreshold: 0 },
       campus: { nightEnabled: false, nightStartAt: null, nightEndAt: null },
       inWindow: false,
       deposit: 0,
@@ -55,7 +55,7 @@ export class NightRiderBadgeController {
   }
 
   @Get('night/dashboard')
-  async dashboard(@Req() r: AuthRequest): Promise<ApiResponse<unknown>> {
+  async dashboard(@Req() r: AuthRequest, @Query('view') view?: string): Promise<ApiResponse<unknown>> {
     const user = r.user;
     if (!isFormalManagerRole(user.role))
       return ok(NightRiderBadgeController.emptyDashboard());
@@ -66,6 +66,8 @@ export class NightRiderBadgeController {
     });
     if (!store)
       return ok(NightRiderBadgeController.emptyDashboard());
+    if (view === 'stock-quota')
+      return ok(await this.service.stockQuota(store.id));
     return ok(await this.service.dashboard(user.id));
   }
 }

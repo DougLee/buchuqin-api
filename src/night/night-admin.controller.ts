@@ -14,6 +14,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { IsOptional, IsString, MaxLength } from 'class-validator';
 import type { AuthRequest } from '../auth/jwt-auth.guard';
 import { AdminAuthGuard } from '../admin/rbac/admin-auth.guard';
 import { RbacService, type RbacContext } from '../admin/rbac/rbac.service';
@@ -50,6 +51,13 @@ import {
  * 非 super 账号需在「角色管理-菜单」登记对应 perms 模式后授权）。
  * campusScope 语义复刻 AdminController 私有方法（平台聚焦/校区锁定）。
  */
+class NightSettlementPayDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  remark?: string;
+}
+
 @ApiTags('后台-夜宵店')
 @ApiBearerAuth()
 @UseGuards(AdminAuthGuard)
@@ -613,11 +621,11 @@ export class NightAdminController {
   async markPaid(
     @Req() req: AuthRequest,
     @Param('batch') batch: string,
-    @Body() body: { remark?: string },
+    @Body() body: NightSettlementPayDto,
   ) {
     for (const campusId of await this.service.settlementCampusIds(batch)) await this.campusScope(req, campusId);
     return ok(
-      await this.service.markBatchPaid(req.user.id, batch, body.remark ?? ''),
+      await this.service.markBatchPaid(req.user.id, batch, body?.remark ?? ''),
       '已标记打款',
     );
   }

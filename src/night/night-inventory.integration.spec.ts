@@ -220,6 +220,26 @@ integration('已确认的夜宵备货库存流程（独立 PostgreSQL schema）'
     };
   }
 
+  it('夜宵起送价在建楼时复制校区默认，已有楼栋保持自己的设置', async () => {
+    const f = await fixture();
+    const admin = new AdminService(db, new BusinessService(db));
+    const night = new NightAdminService(db, {} as PaymentsService, {} as NightOrderService);
+    const config = { campusId: f.campus.id, nightEnabled: true, nightStartAt: '22:00', nightEndAt: '06:00' };
+    const newBuilding = (name: string) => admin.createBuilding(
+      { name, floors: 6, hasElevator: false, gender: 'mixed' }, 'test-admin', f.campus.id,
+    );
+    expect(f.campus.nightDeliveryThreshold).toBe(0);
+    expect(f.building.nightDeliveryThreshold).toBe(0);
+    await night.saveConfig('test-admin', { ...config, nightDeliveryThreshold: 1260 });
+    expect(await night.saveConfig('test-admin', config)).toMatchObject({ nightDeliveryThreshold: 1260 });
+    const first = await newBuilding('首栋');
+    expect(first.nightDeliveryThreshold).toBe(1260);
+    await night.saveConfig('test-admin', { ...config, nightDeliveryThreshold: 0 });
+    expect((await newBuilding('次栋')).nightDeliveryThreshold).toBe(0);
+    expect((await db.building.findUniqueOrThrow({ where: { id: first.id } })).nightDeliveryThreshold).toBe(1260);
+    expect((await db.campus.findUniqueOrThrow({ where: { id: f.campus.id } })).deliveryThreshold).toBe(f.campus.deliveryThreshold);
+  });
+
   it('校区未开通拒绝新增备货和押金，不留单据；既有已出库备货仍可收货', async () => {
     const f = await fixture();
     const old = await f.request(2);
@@ -1195,6 +1215,7 @@ integration('已确认的夜宵备货库存流程（独立 PostgreSQL schema）'
     const rider = new NightRiderService(db, f.orders);
     let dash = await rider.dashboard(f.staff.id);
     expect(dash).toMatchObject({ todaySales: 400, monthSales: 400, todayIncome: 0, monthIncome: 0 });
+    expect(dash).toMatchObject(await rider.stockQuota(f.store.id));
     await f.orders.acceptOrder(f.staff.id, f.store.id, f.order.id);
     await f.orders.deliverOrder(f.staff.id, f.store.id, f.order.id, { images: ['http://localhost:3150/api/v1/uploads/local-proof.jpg'] });
     dash = await rider.dashboard(f.staff.id);
@@ -1554,6 +1575,28 @@ integration('已确认的夜宵备货库存流程（独立 PostgreSQL schema）'
     expect((await db.product.findUniqueOrThrow({ where: { id: f.warehouse.id } })).description).not.toBe('独立夜宵介绍\n保留多行内容');
   });
 
+  it('夜宵按本楼起送价核对券前商品小计，差一分拦截，达标订单可幂等重试', async () => {
+    const f = await refundFixture();
+    const customer = new NightUserService(db, f.orders);
+    const manager = new NightRiderService(db, f.orders);
+    const neighbor = await db.building.create({ data: { campusId: f.campus.id, name: '隔壁楼', nightDeliveryThreshold: 650 } });
+    const neighborStore = await db.nightStore.create({ data: { campusId: f.campus.id, buildingId: neighbor.id } });
+    const held = await db.userCoupon.create({ data: { userId: f.user.id, couponId: f.coupon.id } });
+    const dto = { requestId: randomUUID(), storeId: f.store.id, addressId: f.address.id, couponId: held.id, items: [{ productId: f.product.id, quantity: 1 }] };
+    await manager.setDeliveryThreshold(f.staff.id, f.campus.id, f.store.id, 501);
+    await expect(manager.setDeliveryThreshold(f.staff.id, f.campus.id, neighborStore.id, 0)).rejects.toThrow('经营资格已变化');
+    expect((await db.building.findUniqueOrThrow({ where: { id: neighbor.id } })).nightDeliveryThreshold).toBe(650);
+    expect(await customer.storeDetail(f.campus.id, f.store.id)).toMatchObject({ nightDeliveryThreshold: 501 });
+    await expect(f.orders.submitOrder(f.user.id, dto)).rejects.toThrow('还差 ¥0.01');
+    expect((await f.resources()).product.stock).toBe(2);
+    expect((await db.userCoupon.findUniqueOrThrow({ where: { id: held.id } })).status).toBe('claimed');
+    await manager.setDeliveryThreshold(f.staff.id, f.campus.id, f.store.id, 500);
+    const order = await f.orders.submitOrder(f.user.id, dto);
+    expect(order).toMatchObject({ productAmount: 500, couponDiscount: 100, deliveryFee: 200 });
+    await manager.setDeliveryThreshold(f.staff.id, f.campus.id, f.store.id, 1000);
+    expect((await f.orders.submitOrder(f.user.id, dto)).id).toBe(order.id);
+  });
+
   it('夜宵限时特惠按服务端活动价展示和锁单，不能叠券，过期恢复原价并拒绝旧金额', async () => {
     const f = await refundFixture();
     const promotion = await db.promotion.create({ data: { productId: f.catalog.id, type: 'clearance', price: 300, startsAt: new Date(Date.now() - 60000), endsAt: new Date(Date.now() + 60000) } });
@@ -1562,6 +1605,9 @@ integration('已确认的夜宵备货库存流程（独立 PostgreSQL schema）'
     expect(await admin.promotions(f.campus.id, undefined, undefined, 'night')).toHaveLength(1);
     const customer = new NightUserService(db, f.orders);
     expect((await customer.storeProducts(f.campus.id, f.store.id))[0]).toMatchObject({ price: 300, originalPrice: 500 });
+    await db.building.update({ where: { id: f.building.id }, data: { nightDeliveryThreshold: 301 } });
+    await expect(f.orders.submitOrder(f.user.id, { storeId: f.store.id, addressId: f.address.id, items: [{ productId: f.product.id, quantity: 1 }] })).rejects.toThrow('还差 ¥0.01');
+    await db.building.update({ where: { id: f.building.id }, data: { nightDeliveryThreshold: 300 } });
     await expect(f.orders.submitOrder(f.user.id, { storeId: f.store.id, addressId: f.address.id, couponId: f.held.id, items: [{ productId: f.product.id, quantity: 1 }] })).rejects.toThrow('不可叠加');
     const order = await f.orders.submitOrder(f.user.id, { storeId: f.store.id, addressId: f.address.id, expectedProductAmount: 300, items: [{ productId: f.product.id, quantity: 1 }] });
     expect(order).toMatchObject({ productAmount: 300, payableAmount: 500, items: [expect.objectContaining({ price: 300, promotionId: promotion.id })] });

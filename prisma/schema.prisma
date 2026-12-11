@@ -109,6 +109,8 @@ model Campus {
   // 夜宵配送费（IKSW1F 楼栋夜宵店，单位分）：null=未配置（回落
   // deliveryFeeInstant 口径）；0=显式免费（PRD A18「0 元须显式配置」语义）
   nightDeliveryFee          Int?
+  /// 新建楼栋时复制的夜宵起送价（分），0 表示无门槛。
+  nightDeliveryThreshold    Int          @default(0)
   // 楼长押金档位（IKWLHZ，单位分，默认 500 元）：缴纳按此档递增补缴，
   // 余额低于一档自动闭店；后台夜宵配置可改（10000~5000000）
   nightDeposit              Int          @default(50000)
@@ -950,6 +952,8 @@ model Building {
   name        String
   floors      Int      @default(6)
   hasElevator Boolean  @default(false)
+  /// 本楼夜宵实际起送价（分），楼长可在接管后调整。
+  nightDeliveryThreshold Int @default(0)
   gender      String   @default("mixed")
   status      String   @default("active")
   createdAt   DateTime @default(now())

@@ -115,6 +115,7 @@ export class NightUserService {
         return {
           buildingId: b.id,
           buildingName: b.name,
+          nightDeliveryThreshold: b.nightDeliveryThreshold,
           storeId: store?.id ?? null,
           state,
           storeStatus: store?.status ?? null,

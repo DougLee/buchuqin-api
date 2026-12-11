@@ -6266,9 +6266,14 @@ export class AdminService {
       where: { name: body.name, campusId },
     });
     if (duplicate) throw new BadRequestException('楼栋名称已存在');
+    const campus = await this.db.campus.findUniqueOrThrow({
+      where: { id: campusId },
+      select: { nightDeliveryThreshold: true },
+    });
     const building = await this.db.building.create({
       data: {
         campusId,
+        nightDeliveryThreshold: campus.nightDeliveryThreshold,
         name: body.name,
         floors: body.floors,
         hasElevator: body.hasElevator,

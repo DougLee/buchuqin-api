@@ -648,6 +648,10 @@ describe('调整库存共享仓联动 (IKWL2G)', () => {
 
   afterAll(async () => {
     // 清理：按外键依赖倒序删本夹具数据（spec 库允许残留更少为佳）
+    if (!storeId) {
+      await db.$disconnect();
+      return;
+    }
     await db.nightStockTxn.deleteMany({ where: { storeId } });
     await db.nightProduct.deleteMany({ where: { storeId } });
     await db.product.deleteMany({ where: { id: { in: [catalogId, warehouseId] } } });

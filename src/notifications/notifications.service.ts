@@ -671,6 +671,8 @@ export class NotificationsService {
                   this.gzhDispatchData(order),
                   gzhCfg,
                   deliveryConfig.appId,
+                  'pages/tasks/index',
+                  { scene: 'rider-dispatch', staffId: r.id, orderId: order.id },
                 );
                 return; // 服务号成功即触达，不发订阅消息
               } catch (error) {
@@ -778,6 +780,11 @@ export class NotificationsService {
               gzhCfg,
               deliveryConfig.appId,
               page,
+              {
+                scene: 'night-new-order',
+                staffId: staff.id,
+                orderId: payload.orderId,
+              },
             );
           } catch (error) {
             this.logger.warn(
@@ -874,6 +881,11 @@ export class NotificationsService {
                   gzhCfg,
                   deliveryConfig.appId,
                   page,
+                  {
+                    scene: subText === '骑手已到楼下' ? 'manager-arrive' : 'manager-depart',
+                    staffId: m.id,
+                    orderId,
+                  },
                 );
                 return; // 服务号成功即触达，不发订阅消息
               } catch (error) {
@@ -954,7 +966,11 @@ export class NotificationsService {
         );
         if (bound) {
           try {
-            await this.sendGzhTemplate(bound, gzhData, gzhCfg, deliveryConfig.appId, page);
+            await this.sendGzhTemplate(bound, gzhData, gzhCfg, deliveryConfig.appId, page, {
+              scene: 'night-after-sale',
+              staffId: manager.id,
+              orderId,
+            });
             return; // 服务号成功即触达，不发订阅消息
           } catch (error) {
             this.logger.warn(
@@ -1649,6 +1665,12 @@ export class NotificationsService {
    * 服务号模板消息发送（IKI3ZP；IKP34J 按组织路由）：关注即可推，无额度
    * 概念；模板取命中配置（组织行或 env），miniprogram 字段跳履约小程序
    * 任务页（要求同开放平台，已确认）。失败抛错由调用方回退。
+   *
+   * 道哥 2026-12-08：成功也记一条日志。此前只有失败才留痕，排查「服务号
+   * 推送没有了」时无法区分「都成功了」和「根本没触发」（大雄排查实证：
+   * 日志里 0 条，实测通道正常）。成功打 INFO（含场景与员工，便于按人核对），
+   * 失败仍由调用方打 WARN——两条对称，grep 同一个 scene 前缀即可看全貌。
+   * openid 只记前 8 位（足以定位到人，不整段落日志）。
    */
   private async sendGzhTemplate(
     openid: string,
@@ -1656,6 +1678,9 @@ export class NotificationsService {
     config: GzhWechatConfig,
     deliveryAppId: string,
     page = 'pages/tasks/index',
+    scene: { scene: string; staffId?: string; orderId?: string } = {
+      scene: 'unknown',
+    },
   ): Promise<void> {
     const token = await this.gzhAccessToken(config);
     const bodyPayload: Record<string, unknown> = {
@@ -1678,9 +1703,20 @@ export class NotificationsService {
         signal: AbortSignal.timeout(6000),
       },
     );
-    const body = (await res.json()) as { errcode?: number; errmsg?: string };
+    const body = (await res.json()) as {
+      errcode?: number;
+      errmsg?: string;
+      msgid?: string | number;
+    };
     if (body.errcode !== 0)
       throw new Error(`gzh send ${body.errcode} ${body.errmsg}`);
+    // 道哥 2026-12-08：成功留痕（此前只有失败才打日志，无法区分「都成功」与「没触发」）
+    this.logger.log(
+      `服务号消息已发送 scene=${scene.scene}` +
+        ` staff=${scene.staffId ?? '-'} order=${scene.orderId ?? '-'}` +
+        ` openid=${openid.slice(0, 8)}… appid=${config.appId}` +
+        ` msgid=${body.msgid ?? '-'}`,
+    );
   }
 
   /**

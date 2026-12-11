@@ -689,6 +689,7 @@ export class NightAdminService {
       nightPayTimeout: campus.nightPayTimeout,
       nightAcceptTimeout: campus.nightAcceptTimeout,
       nightDeliveryFee: campus.nightDeliveryFee,
+      nightDeliveryThreshold: campus.nightDeliveryThreshold,
       nightDeposit: campus.nightDeposit,
       closeStart: campus.closeStart,
       closeEnd: campus.closeEnd,
@@ -741,6 +742,7 @@ export class NightAdminService {
         ...(body.nightDeliveryFee !== undefined
           ? { nightDeliveryFee: body.nightDeliveryFee }
           : {}),
+        nightDeliveryThreshold: body.nightDeliveryThreshold,
         ...(body.nightDeposit !== undefined
           ? { nightDeposit: body.nightDeposit }
           : {}),
@@ -757,6 +759,7 @@ export class NightAdminService {
         nightStartAt: after.nightStartAt,
         nightEndAt: after.nightEndAt,
         nightDeliveryFee: after.nightDeliveryFee,
+        nightDeliveryThreshold: after.nightDeliveryThreshold,
       },
       campusId,
     );

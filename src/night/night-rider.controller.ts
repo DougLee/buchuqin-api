@@ -6,6 +6,7 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   Query,
   Optional,
   Req,
@@ -25,6 +26,7 @@ import {
   NightOpeningDto,
   NightShelfDto,
   NightProductFeaturedDto,
+  NightDeliveryThresholdDto,
   NightStockOrderDto,
   NightDeliverDto,
   NightDepositPayDto,
@@ -204,6 +206,13 @@ export class NightRiderController {
   // night/dashboard 已迁 NightRiderBadgeController（同路径）：首页角标轮询
   // 不能被类级 NightRiderAccessGuard 403（道哥 2026-11-24「本校区未开通
   // 夜宵服务」toast 回归）。
+
+  @Put('night/store/:id/delivery-threshold')
+  @UseGuards(NightCampusEnabledGuard)
+  @ApiOperation({ summary: '设置本楼夜宵起送价（分）' })
+  async setDeliveryThreshold(@Req() r: AuthRequest, @Param('id') storeId: string, @Body() d: NightDeliveryThresholdDto) {
+    return ok(await this.service.setDeliveryThreshold(this.auth(r), r.user.campusId, storeId, d.nightDeliveryThreshold));
+  }
 
   @Post('night/store/open')
   @UseGuards(NightCampusEnabledGuard)

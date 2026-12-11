@@ -20,7 +20,10 @@ describe('NightRiderBadgeController', () => {
       nightStore: { findFirst: jest.fn().mockResolvedValue({ id: 'store' }) },
     }) as unknown as PrismaService;
 
-  const makeService = () => ({ dashboard: jest.fn().mockResolvedValue({ pendingOrders: 3 }) });
+  const makeService = () => ({
+    dashboard: jest.fn().mockResolvedValue({ pendingOrders: 3 }),
+    stockQuota: jest.fn().mockResolvedValue({ deposit: 20000, stockValue: 4000, reservedValue: 1000, usableQuota: 15000 }),
+  });
 
   it('骑手（任意校区）直接全零，不查库不进 service', async () => {
     const service = makeService();
@@ -60,6 +63,32 @@ describe('NightRiderBadgeController', () => {
     const res = await new NightRiderBadgeController(db, service as never).dashboard(makeReq('building-manager', 'campus-x'));
     expect(res.data).toMatchObject({ pendingOrders: 0 });
     expect(service.dashboard).not.toHaveBeenCalled();
+  });
+
+  it('备货查询只读本人门店的额度，跳过工作台销售和收入查询', async () => {
+    const service = makeService();
+    const db = makeDb(true);
+    const ctl = new NightRiderBadgeController(db, service as never);
+    const res = await ctl.dashboard(makeReq('building-manager', 'campus-x'), 'stock-quota');
+    expect(db.nightStore.findFirst).toHaveBeenCalledWith({
+      where: { managerStaffId: 'staff-1', campusId: 'campus-x' }, select: { id: true },
+    });
+    expect(res.data).toEqual({ deposit: 20000, stockValue: 4000, reservedValue: 1000, usableQuota: 15000 });
+    expect(service.stockQuota).toHaveBeenCalledWith('store');
+    expect(service.dashboard).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['fulltime-rider', true, true],
+    ['building-manager', false, true],
+    ['building-manager', true, false],
+  ] as const)('备货查询遵守角色、校区开关和门店归属 %s %s %s', async (role, enabled, assigned) => {
+    const db = makeDb(enabled);
+    if (!assigned) (db.nightStore.findFirst as jest.Mock).mockResolvedValue(null);
+    const service = makeService();
+    const ctl = new NightRiderBadgeController(db, service as never);
+    expect((await ctl.dashboard(makeReq(role, 'campus-x'), 'stock-quota')).data).toMatchObject({ usableQuota: 0 });
+    expect(service.stockQuota).not.toHaveBeenCalled();
   });
 
   it('守卫口径：类级仅 Jwt+StaffIdentity，方法不再挂 NightCampusEnabledGuard', () => {

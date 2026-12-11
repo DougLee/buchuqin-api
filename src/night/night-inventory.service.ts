@@ -798,16 +798,22 @@ export class NightInventoryService {
           nightCatalog: true,
           status: 'on-sale',
         },
-        include: {
-          warehouseProduct: true,
+        select: {
+          id: true, name: true, nightBarcode: true, barcode: true, image: true,
+          price: true, status: true, retailUnit: true,
+          warehouseProduct: { select: { id: true, campusId: true, nightCatalog: true, stock: true, barcode: true } },
           category: { select: { name: true } },
         },
         orderBy: { name: 'asc' },
       }),
-      this.db.nightProduct.findMany({ where: { storeId: store.id } }),
+      this.db.nightProduct.findMany({
+        where: { storeId: store.id },
+        select: { id: true, catalogProductId: true, stock: true, inventoryValue: true, onShelf: true, saleAllowed: true },
+      }),
     ]);
+    const byCatalog = new Map(products.map(row => [row.catalogProductId, row]));
     return catalog.map((p) => {
-      const row = products.find((x) => x.catalogProductId === p.id);
+      const row = byCatalog.get(p.id);
       const validWarehouse =
         p.warehouseProduct?.campusId === store.campusId &&
         !p.warehouseProduct?.nightCatalog;

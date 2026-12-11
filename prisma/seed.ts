@@ -58,7 +58,7 @@ async function main() {
   await prisma.notice.deleteMany();
   await prisma.campus.deleteMany();
 
-  await prisma.campus.create({
+  const campus = await prisma.campus.create({
     data: {
       ...source.campus,
       address: '湖北省武汉市洪山区南李路 28 号',
@@ -120,6 +120,7 @@ async function main() {
     const building = await prisma.building.create({
       data: {
         campusId: source.campus.id,
+        nightDeliveryThreshold: campus.nightDeliveryThreshold,
         name,
         floors,
         hasElevator: true,

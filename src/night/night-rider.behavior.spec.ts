@@ -2,6 +2,8 @@ import { NightRiderService } from './night-rider.service';
 import { NightOrderService } from './night-order.service';
 import { PrismaService } from '../database/prisma.service';
 import { PaymentsService } from '../payments/payments.service';
+import { validateSync } from 'class-validator';
+import { NightDeliveryThresholdDto } from './night.dto';
 
 describe('配送端夜宵经营边界（内存测试，不连接数据库）', () => {
   const campus = {
@@ -26,6 +28,7 @@ describe('配送端夜宵经营边界（内存测试，不连接数据库）', (
     status: 'closed',
     campusId: 'campus',
     managerStaffId: 'staff',
+    buildingId: 'building-a',
     deposit: 50000,
     campus,
   };
@@ -56,6 +59,36 @@ describe('配送端夜宵经营边界（内存测试，不连接数据库）', (
     return db;
   };
   afterEach(() => jest.useRealTimers());
+
+  it('正式楼长只修改仍由本人负责的同校区门店所属楼栋', async () => {
+    const base = mocked();
+    const db = { ...base,
+      building: {
+        findUniqueOrThrow: jest.fn().mockResolvedValue({ nightDeliveryThreshold: 1050 }),
+        update: jest.fn().mockResolvedValue({ nightDeliveryThreshold: 0 }),
+      },
+      auditLog: { create: jest.fn() },
+    };
+    db.$transaction.mockImplementation(work => work(db));
+    const service = new NightRiderService(db as unknown as PrismaService, {} as NightOrderService);
+    await expect(service.setDeliveryThreshold('staff', 'other-campus', 'store', 0)).rejects.toThrow('本校区');
+    await expect(service.setDeliveryThreshold('former-manager', 'campus', 'store', 0)).rejects.toThrow('经营资格已变化');
+    expect(db.building.update).not.toHaveBeenCalled();
+    await expect(service.setDeliveryThreshold('staff', 'campus', 'store', 0)).resolves.toEqual({ nightDeliveryThreshold: 0 });
+    expect(db.building.update).toHaveBeenCalledWith({
+      where: { id: 'building-a', campusId: 'campus' }, select: { nightDeliveryThreshold: true }, data: { nightDeliveryThreshold: 0 },
+    });
+    expect(db.auditLog.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+      operator: 'staff', entityId: 'store', before: { nightDeliveryThreshold: 1050 }, after: { nightDeliveryThreshold: 0 },
+    }) });
+  });
+
+  it('楼长起送价请求只接受数据库范围内的非负整数分', () => {
+    for (const amount of [0, 1088, 2_147_483_647])
+      expect(validateSync(Object.assign(new NightDeliveryThresholdDto(), { nightDeliveryThreshold: amount }))).toHaveLength(0);
+    for (const amount of [-1, 1.5, null, '100', 2_147_483_648])
+      expect(validateSync(Object.assign(new NightDeliveryThresholdDto(), { nightDeliveryThreshold: amount }))).not.toHaveLength(0);
+  });
 
   it('押金档位由服务端校验，选择1500元档只收当前余额到目标档的差额', async () => {
     const db = {

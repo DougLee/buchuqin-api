@@ -103,7 +103,7 @@ export class NightRiderService {
     const store = await this.db.nightStore.findFirst({
       where: { managerStaffId: staffId, campusId: staff.campusId },
       include: {
-        building: { select: { id: true, name: true } },
+        building: { select: { id: true, name: true, nightDeliveryThreshold: true } },
         campus: {
           select: {
             id: true,
@@ -242,6 +242,23 @@ export class NightRiderService {
 
   /* ==================== 营业管理 ==================== */
 
+  async setDeliveryThreshold(staffId: string, campusId: string, storeId: string, nightDeliveryThreshold: number) {
+    return this.db.$transaction(async tx => {
+      // 与楼长换绑共用门店锁，拒绝旧工作台在交接后提交的修改。
+      const store = await this.inventory.lockStore(tx, storeId, staffId);
+      if (store.campusId !== campusId) throw new ForbiddenException('仅可设置本校区本人门店的起送价');
+      const where = { id: store.buildingId, campusId };
+      const select = { nightDeliveryThreshold: true };
+      const previous = await tx.building.findUniqueOrThrow({ where, select });
+      const updated = await tx.building.update({ where, select, data: { nightDeliveryThreshold } });
+      await tx.auditLog.create({ data: {
+        campusId, operator: staffId, action: 'night.store.delivery-threshold', entityType: 'nightStore', entityId: store.id,
+        before: previous, after: updated,
+      } });
+      return updated;
+    });
+  }
+
   openStore(staffId: string) { return this.changeStoreStatus(staffId, 'open'); }
   pauseStore(staffId: string) { return this.changeStoreStatus(staffId, 'pause'); }
   resumeStore(staffId: string) { return this.changeStoreStatus(staffId, 'resume'); }
@@ -275,6 +292,11 @@ export class NightRiderService {
     }, { timeout: 20000 });
   }
 
+  /** 备货页只需库存额度，与工作台、提交进货申请共用同一个计算口径。 */
+  stockQuota(storeId: string) {
+    return this.inventory.summary(storeId);
+  }
+
   /** 工作台：场次/营业态/押金/待接单/今日销售额/库存货值/佣金汇总。 */
   async dashboard(staffId: string) {
     const store = await this.myStore(staffId);
@@ -300,6 +322,7 @@ export class NightRiderService {
         id: store.id,
         status: store.status,
         buildingName: store.building.name,
+        nightDeliveryThreshold: store.building.nightDeliveryThreshold,
         commissionRate: store.commissionRate,
       },
       campus: {

@@ -351,6 +351,13 @@ export class NightOrderService implements NightPaymentHandler {
       const currentCampus = await tx.campus.findUniqueOrThrow({ where: { id: store.campusId } });
       await this.assertStoreWindow(tx, freshStore, currentCampus);
       if ((currentCampus.nightDeliveryFee ?? currentCampus.deliveryFeeInstant) !== deliveryFee) throw new BadRequestException('配送费已变化，请重新确认金额');
+      const { nightDeliveryThreshold } = await tx.building.findUniqueOrThrow({
+        where: { id: freshStore.buildingId }, select: { nightDeliveryThreshold: true },
+      });
+      if (productAmount < nightDeliveryThreshold) {
+        const gap = nightDeliveryThreshold - productAmount;
+        throw new BadRequestException(`本楼夜宵满 ¥${(nightDeliveryThreshold / 100).toFixed(2)} 起送，还差 ¥${(gap / 100).toFixed(2)}`);
+      }
       if (userCoupon) {
         const freshCoupon = await tx.coupon.findUniqueOrThrow({ where: { id: userCoupon.couponId } });
         if ((freshCoupon.expiresAt && freshCoupon.expiresAt <= new Date()) || freshCoupon.amount !== userCoupon.coupon.amount || freshCoupon.threshold !== userCoupon.coupon.threshold || JSON.stringify(freshCoupon.nightProductIds) !== JSON.stringify(userCoupon.coupon.nightProductIds)) throw new BadRequestException('优惠券状态已变化，请重新选择');
@@ -1537,7 +1544,7 @@ export class NightOrderService implements NightPaymentHandler {
 
   async adminOrdersPage(campusId: string, filters: { storeId?: string; status?: string; date?: string; keyword?: string; afterSaleStatus?: string }, page?: string, pageSize?: string) {
     if (filters.status && !Object.keys(STATUS_TEXT).includes(filters.status)) throw new BadRequestException('订单状态无效');
-    if (filters.date && !/^\\d{4}-\\d{2}-\\d{2}$/.test(filters.date)) throw new BadRequestException('营业日格式无效');
+    if (filters.date && !/^\d{4}-\d{2}-\d{2}$/.test(filters.date)) throw new BadRequestException('营业日格式无效');
     if (filters.afterSaleStatus && !['requested', 'refund-processing', 'resolved', 'rejected', 'withdrawn'].includes(filters.afterSaleStatus)) throw new BadRequestException('售后状态无效');
     const keyword = filters.keyword?.trim().slice(0, 80);
     const where: Prisma.NightOrderWhereInput = {

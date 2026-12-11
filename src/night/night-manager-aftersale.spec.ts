@@ -300,5 +300,21 @@ describe('楼长售后处理（IKXW9K）', () => {
       const rejected = page.items.find((x: { id: string }) => x.id === 'o-rejected');
       expect(rejected).toMatchObject({ afterSaleOperatorName: '楼长 张三' });
     });
+
+    it('按营业日筛选支持合法 YYYY-MM-DD 并拦截非法格式', async () => {
+      const db = makeDb();
+      (db.nightOrder.findMany as jest.Mock).mockResolvedValue([]);
+      (db.nightOrder.count as jest.Mock).mockResolvedValue(0);
+      const svc = makeService(db);
+      await svc.adminOrdersPage('campus-1', { date: '2026-12-01' });
+      expect(db.nightOrder.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ businessDate: '2026-12-01' }),
+        }),
+      );
+      await expect(
+        svc.adminOrdersPage('campus-1', { date: '2026/12/01' }),
+      ).rejects.toThrow(BadRequestException);
+    });
   });
 });
