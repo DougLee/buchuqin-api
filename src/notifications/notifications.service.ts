@@ -1380,7 +1380,6 @@ export class NotificationsService {
         process.env.WX_APPID_USER?.trim() ||
         process.env.WX_APPID?.trim() ||
         '';
-      if (!userAppId) return;
       const templateId =
         process.env.WX_GZH_PARCEL_PICKUP_TEMPLATE_ID?.trim() || cfg.templateId;
       const payable = Math.max(0, order.fee - order.discount);
@@ -1395,20 +1394,55 @@ export class NotificationsService {
         resolved: '异常已处理·点击查看说明',
       };
       const summary = summaryByStage[stage].slice(0, 20);
-      await this.sendGzhTemplate(
-        binding.gzhOpenid,
-        {
-          character_string2: { value: order.id.slice(-16) },
-          amount3: { value: `¥${(payable / 100).toFixed(2)}` },
-          thing4: { value: summary },
-          time5: { value: NotificationsService.fmtCn(new Date(), true) },
-        },
-        { ...cfg, templateId },
-        userAppId,
-        `pages/parcel/detail?id=${encodeURIComponent(order.id)}`,
-      );
-      this.logger.log(
-        `跑腿服务号推送成功 stage=${stage} order=${order.id} buyer=${order.buyerId}`,
+      const payload = {
+        character_string2: { value: order.id.slice(-16) },
+        amount3: { value: `¥${(payable / 100).toFixed(2)}` },
+        thing4: { value: summary },
+        time5: { value: NotificationsService.fmtCn(new Date(), true) },
+      };
+      const attempts: Array<{ label: string; appId: string; page: string }> = [
+        ...(userAppId
+          ? [
+              {
+                label: 'detail',
+                appId: userAppId,
+                page: `pages/parcel/detail?id=${encodeURIComponent(order.id)}`,
+              },
+              {
+                label: 'orders',
+                appId: userAppId,
+                page: 'pages/orders/index',
+              },
+            ]
+          : []),
+        { label: 'plain', appId: '', page: '' },
+      ];
+      let lastError: unknown;
+      for (const attempt of attempts) {
+        try {
+          await this.sendGzhTemplate(
+            binding.gzhOpenid,
+            payload,
+            { ...cfg, templateId },
+            attempt.appId,
+            attempt.page,
+          );
+          this.logger.log(
+            `跑腿服务号推送成功 stage=${stage} tier=${attempt.label} order=${order.id} buyer=${order.buyerId}`,
+          );
+          return;
+        } catch (error) {
+          lastError = error;
+          const msg = (error as Error).message || '';
+          // 用户取关/无效openid/模板ID无效属于不可通过降级跳转修复的错误，直接终止
+          if (/\b(43004|40003|40037)\b/.test(msg)) break;
+          this.logger.warn(
+            `跑腿服务号推送(${attempt.label})失败，准备降级重试 stage=${stage} order=${order.id}: ${msg}`,
+          );
+        }
+      }
+      this.logger.warn(
+        `跑腿服务号推送最终失败（已忽略）stage=${stage} order=${order.id}: ${(lastError as Error)?.message || String(lastError)}`,
       );
     } catch (error) {
       this.logger.warn(
@@ -1624,20 +1658,23 @@ export class NotificationsService {
     page = 'pages/tasks/index',
   ): Promise<void> {
     const token = await this.gzhAccessToken(config);
+    const bodyPayload: Record<string, unknown> = {
+      touser: openid,
+      template_id: config.templateId,
+      data,
+    };
+    if (deliveryAppId) {
+      bodyPayload.miniprogram = {
+        appid: deliveryAppId,
+        pagepath: page,
+      };
+    }
     const res = await fetch(
       `https://api.weixin.qq.com/cgi-bin/message/template/send?access_token=${token}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          touser: openid,
-          template_id: config.templateId,
-          data,
-          miniprogram: {
-            appid: deliveryAppId,
-            pagepath: page,
-          },
-        }),
+        body: JSON.stringify(bodyPayload),
         signal: AbortSignal.timeout(6000),
       },
     );
