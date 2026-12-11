@@ -18,6 +18,28 @@ const validDate = (v: unknown) => {
   return new Date(v);
 };
 
+const stringList = (v: unknown): string[] =>
+  Array.isArray(v)
+    ? [...new Set(v.filter((x): x is string => typeof x === 'string').map((x) => x.trim()).filter(Boolean))]
+    : [];
+
+const optionalPositiveInt = (v: unknown, name: string): number | undefined => {
+  if (v === undefined || v === null || v === '') return undefined;
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1 || v > 2147483647)
+    throw new BadRequestException(name + '必须是正整数');
+  return v;
+};
+
+export interface IssueParcelCouponInput {
+  userId?: string;
+  userIds?: string[];
+  phones?: string[];
+  buildingId?: string;
+  floor?: number;
+  roomNos?: string[];
+  count?: number;
+}
+
 export class ParcelCouponService {
   constructor(protected readonly db: PrismaService) {}
 
@@ -112,8 +134,160 @@ export class ParcelCouponService {
     return this.grant(userId, campusId, templateId, true);
   }
 
-  issueCoupon(campusId: string, templateId: string, userId: string, operator?: string) {
-    return this.grant(userId, campusId, templateId, false, operator);
+  async issueCoupon(
+    campusId: string,
+    templateId: string,
+    target: string | IssueParcelCouponInput | unknown,
+    operator?: string,
+  ) {
+    const body = typeof target === 'string' ? { userId: target } : fields(target);
+    const singleUserId = typeof body.userId === 'string' ? body.userId.trim() : '';
+    const explicit = [...new Set([...(singleUserId ? [singleUserId] : []), ...stringList(body.userIds)])];
+    const phones = stringList(body.phones);
+    const buildingId = typeof body.buildingId === 'string' ? body.buildingId.trim() : '';
+    const floor = optionalPositiveInt(body.floor, '楼层');
+    const roomNos = stringList(body.roomNos);
+    const requestedCount = optionalPositiveInt(body.count, '发放张数') ?? 1;
+
+    if (buildingId) {
+      const building = await this.db.building.findFirst({
+        where: { id: buildingId, campusId },
+        select: { id: true },
+      });
+      if (!building) throw new BadRequestException('所选楼栋不存在或不属于当前校区');
+    }
+
+    if (explicit.length) {
+      const found = await this.db.user.findMany({
+        where: { id: { in: explicit }, campusId },
+        select: { id: true },
+      });
+      if (found.length !== explicit.length)
+        throw new BadRequestException('部分用户不存在或不在当前校园');
+    }
+
+    const targeted: string[] = [];
+    if (phones.length) {
+      const users = await this.db.user.findMany({
+        where: {
+          campusId,
+          OR: [{ phone: { in: phones } }, { verifiedPhone: { in: phones } }],
+        },
+        select: { id: true },
+      });
+      targeted.push(...users.map((u) => u.id));
+    }
+    if (buildingId) {
+      const users = await this.db.user.findMany({
+        where: {
+          campusId,
+          addresses: {
+            some: {
+              buildingId,
+              ...(floor ? { floor } : {}),
+              ...(roomNos.length ? { room: { in: roomNos } } : {}),
+            },
+          },
+        },
+        select: { id: true },
+      });
+      targeted.push(...users.map((u) => u.id));
+    }
+
+    const userIds = [...new Set([...explicit, ...targeted])];
+    if (!userIds.length) {
+      throw new BadRequestException(
+        phones.length || buildingId
+          ? '定向条件未匹配到任何用户，请检查手机号/寝室范围'
+          : '请选择发放对象',
+      );
+    }
+
+    return this.db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "ParcelCouponTemplate" WHERE id = ${templateId} FOR UPDATE`;
+      const t = await tx.parcelCouponTemplate.findUnique({ where: { id: templateId } });
+      const now = new Date();
+      if (!t || t.campusId !== campusId) throw new NotFoundException('券模板不存在');
+      if (!t.active) throw new BadRequestException('已停发的优惠券不能发放');
+      if (t.endsAt <= now) throw new BadRequestException('已过期的优惠券不能发放');
+
+      const holdings = await tx.parcelVoucher.findMany({
+        where: { templateId, userId: { in: userIds } },
+        select: { userId: true },
+      });
+      const heldCount = new Map<string, number>();
+      for (const h of holdings) heldCount.set(h.userId, (heldCount.get(h.userId) ?? 0) + 1);
+
+      const wantCount = Math.min(requestedCount, t.perUser);
+      const grants = userIds
+        .map((uid) => ({
+          userId: uid,
+          count: Math.min(wantCount, Math.max(0, t.perUser - (heldCount.get(uid) ?? 0))),
+        }))
+        .filter((g) => g.count > 0);
+
+      if (!grants.length) {
+        throw new BadRequestException(
+          phones.length || buildingId
+            ? '定向条件未匹配到可发放的用户（命中用户均已达到每人限领张数）'
+            : '所选用户均已达到每人限领张数',
+        );
+      }
+
+      const totalGrant = grants.reduce((sum, g) => sum + g.count, 0);
+      const remain = t.stock - t.issued;
+      if (totalGrant > remain) {
+        throw new BadRequestException(`发放数量（${totalGrant} 张）超过优惠券剩余额度（剩余 ${remain} 张）`);
+      }
+
+      const subsidy = await this.subsidy(tx, campusId);
+      await tx.parcelVoucher.createMany({
+        data: grants.flatMap((g) =>
+          Array.from({ length: g.count }, () => ({
+            templateId,
+            userId: g.userId,
+            campusId,
+            ...subsidy,
+            name: t.name,
+            amount: t.amount,
+            minSpend: t.minSpend,
+            startsAt: t.startsAt,
+            endsAt: t.endsAt,
+          })),
+        ),
+      });
+      await tx.parcelCouponTemplate.update({
+        where: { id: templateId },
+        data: { issued: { increment: totalGrant } },
+      });
+      const skipped = userIds.filter((uid) => !grants.some((g) => g.userId === uid));
+      if (operator) {
+        await tx.auditLog.create({
+          data: {
+            campusId,
+            operator,
+            entityType: 'parcelCoupon',
+            entityId: t.id,
+            action: 'parcel.coupon.issue',
+            after: {
+              issued: totalGrant,
+              grants,
+              skipped,
+              ...(phones.length ? { phones } : {}),
+              ...(buildingId
+                ? { buildingId, ...(floor ? { floor } : {}), ...(roomNos.length ? { roomNos } : {}) }
+                : {}),
+            },
+          },
+        });
+      }
+      return {
+        issued: totalGrant,
+        targets: grants.map((g) => g.userId),
+        skipped: skipped.length,
+        templateId,
+      };
+    });
   }
 
   private grant(userId: string, campusId: string, templateId: string, publicOnly: boolean, operator?: string) {

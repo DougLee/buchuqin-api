@@ -79,7 +79,7 @@ export class ParcelAdminController {
     return ok(await this.finance.createCoupon(await this.scope(r), b, r.user.id));
   }
   @Post('coupons/:id/issue') async issue(@Req() r: RbacRequest, @Param('id') id: string, @Body() b: Input) {
-    return ok(await this.finance.issueCoupon(await this.scope(r), id, stringValue(b.userId, '领取人'), r.user.id));
+    return ok(await this.finance.issueCoupon(await this.scope(r), id, b, r.user.id));
   }
   @Post('coupons/:id/stock') async stock(@Req() r: RbacRequest, @Param('id') id: string, @Body() b: Input) {
     return ok(await this.finance.changeStock(await this.scope(r), id, b.stock, r.user.id));
