@@ -1467,6 +1467,107 @@ export class NotificationsService {
     }
   }
 
+  /** 专职跑腿员超时自动派单提醒（优先走 UserGzhBinding，缺省按同 unionId 查 StaffGzhBinding 兜底，含 3 级自动降级）。 */
+  async notifyParcelRunnerAssigned(
+    order: {
+      id: string;
+      campusId: string;
+      stationName: string;
+      buildingName: string;
+      reward: number;
+    },
+    runnerId: string,
+  ): Promise<void> {
+    try {
+      const cfg = await this.gzhConfig(order.campusId);
+      if (!cfg) return;
+      let gzhOpenid: string | null = null;
+      if (this.db.userGzhBinding) {
+        const ub = await this.db.userGzhBinding
+          .findUnique({
+            where: { userId_gzhAppId: { userId: runnerId, gzhAppId: cfg.appId } },
+            select: { gzhOpenid: true },
+          })
+          .catch(() => null);
+        gzhOpenid = ub?.gzhOpenid ?? null;
+      }
+      if (!gzhOpenid && this.db.staffGzhBinding) {
+        const u = await this.db.user.findUnique({
+          where: { id: runnerId },
+          select: { unionId: true },
+        });
+        if (u?.unionId) {
+          const sb = await this.db.staffGzhBinding
+            .findFirst({
+              where: { gzhAppId: cfg.appId, unionId: u.unionId },
+              select: { gzhOpenid: true },
+            })
+            .catch(() => null);
+          gzhOpenid = sb?.gzhOpenid ?? null;
+        }
+      }
+      if (!gzhOpenid) {
+        this.logger.log(
+          `跑腿专职派单服务号推送跳过（专职未关注服务号）order=${order.id} runner=${runnerId}`,
+        );
+        return;
+      }
+      const organizationId = await campusOrganizationId(this.db, order.campusId);
+      const org = organizationId
+        ? await this.db.organization.findUnique({
+            where: { id: organizationId },
+            select: { wxAppId: true },
+          })
+        : null;
+      const userAppId =
+        org?.wxAppId?.trim() ||
+        process.env.WX_APPID_USER?.trim() ||
+        process.env.WX_APPID?.trim() ||
+        '';
+      const templateId =
+        process.env.WX_GZH_PARCEL_PICKUP_TEMPLATE_ID?.trim() || cfg.templateId;
+      const summary = `专职派单·前往${order.stationName}取件`.slice(0, 20);
+      const payload = {
+        character_string2: { value: order.id.slice(-16) },
+        amount3: { value: `¥${(Math.max(0, order.reward) / 100).toFixed(2)}` },
+        thing4: { value: summary },
+        time5: { value: NotificationsService.fmtCn(new Date(), true) },
+      };
+      const attempts: Array<{ label: string; appId: string; page: string }> = [
+        ...(userAppId
+          ? [
+              { label: 'detail', appId: userAppId, page: `pages/parcel/detail?id=${encodeURIComponent(order.id)}` },
+              { label: 'orders', appId: userAppId, page: 'pages/orders/index' },
+            ]
+          : []),
+        { label: 'plain', appId: '', page: '' },
+      ];
+      for (const attempt of attempts) {
+        try {
+          await this.sendGzhTemplate(
+            gzhOpenid,
+            payload,
+            { ...cfg, templateId },
+            attempt.appId,
+            attempt.page,
+            { scene: 'parcel-auto-assign', orderId: order.id },
+          );
+          this.logger.log(
+            `跑腿专职派单服务号推送成功 tier=${attempt.label} order=${order.id} runner=${runnerId}`,
+          );
+          return;
+        } catch (error) {
+          const msg = (error as Error).message || '';
+          if (/\b(43004|40003|40037)\b/.test(msg)) break;
+        }
+      }
+    } catch (error) {
+      this.logger.warn(
+        `跑腿专职派单服务号推送失败（已忽略）order=${order.id} runner=${runnerId}: ${(error as Error).message}`,
+      );
+    }
+  }
+
   /** 兼容别名：拍照取件节点推送。 */
   async notifyParcelPickedUp(order: {
     id: string;

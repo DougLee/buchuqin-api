@@ -12,6 +12,7 @@ import {
   RUNNER_DAILY_RELEASE_LIMIT,
   acceptWindowMs,
   activeStatuses,
+  buyerInterventionMs,
   normalizeStationFields,
   requireThat,
   settingsOf,
@@ -41,6 +42,8 @@ export async function event(tx: Tx, o: ParcelOrder, actorId: string, kind: strin
     resolve: '异常反馈已处理',
     release: '跑腿员已退回大厅，等待重新接单',
     'pickup-timeout-release': '原接单人超时未取件，已重新开放抢单',
+    'buyer-timeout-release': '接单人超时未取件，下单人已强制退回大厅',
+    'auto-assign': '大厅等待超时，已由校区专职跑腿员接单',
   };
   if (titles[kind]) {
     const recipients = [...new Set([o.buyerId, o.runnerId].filter((x): x is string => !!x))];
@@ -299,17 +302,27 @@ export class ParcelOrdersService {
     const hallVisible = o.status === 'waiting' && o.campusId === campusId && !!o.acceptBy && o.acceptBy > new Date();
     if (!buyer && !runner && !hallVisible) throw new NotFoundException('订单不在可见范围');
 
+    const snap = snapshot(o);
     const nowMs = Date.now();
     const cancelBy =
       o.status === 'accepted' && !o.pickedAt && o.acceptedAt
         ? new Date(o.acceptedAt.getTime() + BUYER_ACCEPTED_CANCEL_MS)
         : null;
+    const interventionMs = buyerInterventionMs(snap);
+    const interventionAt =
+      o.status === 'accepted' && !o.pickedAt && o.acceptedAt
+        ? new Date(o.acceptedAt.getTime() + interventionMs)
+        : null;
+    const overdueForBuyer =
+      o.status === 'accepted' && !o.pickedAt && !!interventionAt && nowMs >= interventionAt.getTime();
     const canBuyerCancel =
       ['pending_payment', 'waiting'].includes(o.status) ||
-      (o.status === 'accepted' && !o.pickedAt && !!cancelBy && cancelBy.getTime() > nowMs);
+      (o.status === 'accepted' && !o.pickedAt && !!cancelBy && cancelBy.getTime() > nowMs) ||
+      overdueForBuyer;
     const actions: string[] = [];
     if (buyer) {
       if (o.status === 'pending_payment' && o.payBy > new Date()) actions.push('pay');
+      if (overdueForBuyer) actions.push('requeue');
       if (canBuyerCancel) actions.push('cancel');
       if (['pending_payment', 'waiting', 'accepted'].includes(o.status)) actions.push('correct');
       if (hasCurrentDelivery(o)) actions.push('confirm');
@@ -348,7 +361,6 @@ export class ParcelOrdersService {
         : Promise.resolve(null),
     ]);
 
-    const snap = snapshot(o);
     const storedFields = Array.isArray(snap.pickupFields) && snap.pickupFields.length
       ? snap.pickupFields
       : o.pickupCode
@@ -406,7 +418,17 @@ export class ParcelOrdersService {
             deliveryPhoto: o.deliveryPhoto,
           }
         : {}),
-      ...(buyer ? { receiptCode: o.receiptCode, payBy: o.payBy, cancelBy, couponId: o.couponId, ...(buyerGzh ?? {}) } : {}),
+      ...(buyer
+        ? {
+            receiptCode: o.receiptCode,
+            payBy: o.payBy,
+            cancelBy,
+            interventionAt,
+            buyerInterventionMinutes: Math.round(interventionMs / 60000),
+            couponId: o.couponId,
+            ...(buyerGzh ?? {}),
+          }
+        : {}),
     };
   }
 
@@ -436,18 +458,61 @@ export class ParcelOrdersService {
       } else if (action === 'cancel') {
         requireThat(buyer, '仅下单人可取消');
         if (o.status === 'closed') return;
+        const snap = snapshot(o);
         const withinGrace =
           o.status === 'accepted' &&
           !o.pickedAt &&
           !!o.acceptedAt &&
           now.getTime() - o.acceptedAt.getTime() <= BUYER_ACCEPTED_CANCEL_MS;
-        if (o.status === 'accepted' && !o.pickedAt && !withinGrace) {
-          requireThat(false, '接单已超过3分钟，请联系跑腿员退回大厅或反馈问题');
+        const overdueForBuyer =
+          o.status === 'accepted' &&
+          !o.pickedAt &&
+          !!o.acceptedAt &&
+          now.getTime() >= o.acceptedAt.getTime() + buyerInterventionMs(snap);
+        if (o.status === 'accepted' && !o.pickedAt && !withinGrace && !overdueForBuyer) {
+          const mins = Math.round(buyerInterventionMs(snap) / 60000);
+          requireThat(false, `接单已超过3分钟，若超过${mins}分钟仍未取件可直接取消或退回大厅`);
         }
-        requireThat(['waiting', 'pending_payment'].includes(o.status) || withinGrace, '订单已取件，请反馈问题');
+        requireThat(['waiting', 'pending_payment'].includes(o.status) || withinGrace || overdueForBuyer, '订单已取件，请反馈问题');
         const wasPaid = o.status !== 'pending_payment';
-        await this.close(tx, o, userId, withinGrace ? '接单3分钟内消费者取消' : '消费者取消');
+        const reason = overdueForBuyer
+          ? '接单人超时未取件，消费者取消'
+          : withinGrace
+            ? '接单3分钟内消费者取消'
+            : '消费者取消';
+        await this.close(tx, o, userId, reason);
         return { kind: 'refund' as const, orderId: o.id, notifyStage: wasPaid ? ('closed' as const) : undefined, order: o };
+      } else if (action === 'requeue') {
+        requireThat(buyer, '仅下单人可强制退回大厅');
+        requireThat(o.status === 'accepted' && !o.pickedAt, '订单已取件，无法退回大厅');
+        const snap = snapshot(o);
+        const waitMs = buyerInterventionMs(snap);
+        requireThat(
+          !!o.acceptedAt && now.getTime() >= o.acceptedAt.getTime() + waitMs,
+          `接单未满${Math.round(waitMs / 60000)}分钟，暂不可强制退回大厅`,
+        );
+        const prevRunnerId = o.runnerId;
+        const nextAcceptBy = new Date(Math.max(o.acceptBy?.getTime() ?? 0, now.getTime() + acceptWindowMs(snap)));
+        await tx.parcelOrder.update({
+          where: { id },
+          data: {
+            status: 'waiting',
+            runnerId: null,
+            acceptedAt: null,
+            pickupBy: null,
+            acceptBy: nextAcceptBy,
+            codeFailures: 0,
+            codeBlockedUntil: null,
+          },
+        });
+        await event(
+          tx,
+          { ...o, runnerId: prevRunnerId },
+          userId,
+          'buyer-timeout-release',
+          `接单超过${Math.round(waitMs / 60000)}分钟未取件，下单人已强制退回抢单大厅`,
+        );
+        return { kind: 'progress' as const, stage: 'released' as const, order: o };
       } else if (action === 'release') {
         requireThat(runner, '仅当前接单人可退回大厅');
         requireThat(o.status === 'accepted' && !o.pickedAt, '已取件订单不可退回大厅');
@@ -584,6 +649,25 @@ export class ParcelOrdersService {
           discount: o.discount,
         },
         stage,
+      )
+      .catch(() => undefined);
+  }
+
+  notifyRunnerAssigned(
+    o: Pick<ParcelOrder, 'id' | 'campusId' | 'stationName' | 'buildingName' | 'reward'>,
+    runnerId: string,
+  ) {
+    if (!this.notifications) return;
+    void this.notifications
+      .notifyParcelRunnerAssigned(
+        {
+          id: o.id,
+          campusId: o.campusId,
+          stationName: o.stationName,
+          buildingName: o.buildingName,
+          reward: o.reward,
+        },
+        runnerId,
       )
       .catch(() => undefined);
   }

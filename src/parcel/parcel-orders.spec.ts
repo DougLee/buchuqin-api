@@ -60,13 +60,14 @@ describe('校园跑腿核心全链路与权限校验', () => {
         { id: otherBuildingId, name: '西区9栋', campusId },
       ],
     });
-    for (const id of [buyer, runner, outsider]) {
+    for (const [idx, id] of [buyer, runner, outsider].entries()) {
+      const p = `1380000000${idx}`;
       await db.user.create({
         data: {
           id,
           nickname: id,
-          phone: '13800000000',
-          verifiedPhone: '13800000000',
+          phone: p,
+          verifiedPhone: p,
           phoneVerificationSource: 'wechat',
           phoneVerifiedAt: new Date(),
           campusId,
@@ -250,6 +251,55 @@ describe('校园跑腿核心全链路与权限校验', () => {
     await timeouts.sweep(campusId);
     const after2 = await db.parcelOrder.findUniqueOrThrow({ where: { id } });
     expect(after2.status).toBe('closed');
+  });
+
+  it('接单超过买家介入超时(默认30分钟)未取件，买家可强制退回大厅或直接取消退款', async () => {
+    const id1 = String((await free()).id);
+    await orders.mutate(campusId, runner, id1, 'accept', {});
+    await db.parcelOrder.update({ where: { id: id1 }, data: { acceptedAt: new Date(Date.now() - 31 * 60000) } });
+    const d1 = await orders.detail(campusId, buyer, id1);
+    expect(d1.actions).toContain('requeue');
+    expect(d1.actions).toContain('cancel');
+
+    await orders.mutate(campusId, buyer, id1, 'requeue', {});
+    const afterRequeue = await db.parcelOrder.findUniqueOrThrow({ where: { id: id1 } });
+    expect(afterRequeue.status).toBe('waiting');
+    expect(afterRequeue.runnerId).toBeNull();
+    await orders.mutate(campusId, buyer, id1, 'cancel', {});
+
+    const o2 = await free();
+    const id2 = String(o2.id);
+    await orders.mutate(campusId, runner, id2, 'accept', {});
+    await db.parcelOrder.update({ where: { id: id2 }, data: { acceptedAt: new Date(Date.now() - 31 * 60000) } });
+    await orders.mutate(campusId, buyer, id2, 'cancel', {});
+    expect((await db.parcelOrder.findUniqueOrThrow({ where: { id: id2 } })).status).toBe('closed');
+    expect((await db.parcelVoucher.findUniqueOrThrow({ where: { id: String(o2.couponId) } })).status).toBe('available');
+  });
+
+  it('大厅等待超过专职超时时间后，自动派单给校区专职跑腿员（含送到寝室单）', async () => {
+    const runnerUser = await db.user.findUniqueOrThrow({ where: { id: runner }, select: { phone: true } });
+    await admin.save(
+      campusId,
+      'settings',
+      {
+        ...settings,
+        autoAssignMinutes: 15,
+        dedicatedRunners: [{ phone: runnerUser.phone, enabled: true, buildingIds: [] }],
+      },
+      'ops',
+    );
+    const idRoom = String((await free('room')).id);
+    await db.parcelOrder.update({
+      where: { id: idRoom },
+      data: { effectiveAt: new Date(Date.now() - 20 * 60000) },
+    });
+    await timeouts.sweep(campusId);
+    const assigned = await db.parcelOrder.findUniqueOrThrow({ where: { id: idRoom } });
+    expect(assigned.status).toBe('accepted');
+    expect(assigned.runnerId).toBe(runner);
+    expect(await db.parcelEvent.count({ where: { orderId: idRoom, kind: 'auto-assign' } })).toBe(1);
+    await admin.action(campusId, idRoom, 'ops', { action: 'terminate', reason: '清理' });
+    await admin.save(campusId, 'settings', settings, 'ops');
   });
 
   afterAll(async () => {

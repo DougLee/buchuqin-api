@@ -37,9 +37,26 @@ export class ParcelConfigService {
         select: { id: true, name: true },
       }),
     ]);
+    const s = normalizeSettings(settingsOf(row));
+    const runnerIds = [...new Set((s.dedicatedRunners ?? []).map((r) => r.userId).filter((x): x is string => !!x))];
+    if (runnerIds.length) {
+      const users = await this.db.user.findMany({
+        where: { id: { in: runnerIds } },
+        select: { id: true, nickname: true, phone: true, verifiedPhone: true },
+      });
+      const userMap = new Map(users.map((u) => [u.id, u]));
+      s.dedicatedRunners = (s.dedicatedRunners ?? []).map((r) => {
+        const u = r.userId ? userMap.get(r.userId) : undefined;
+        return {
+          ...r,
+          name: u?.nickname?.trim() || r.name || r.phone || r.userId || '',
+          phone: u?.verifiedPhone || u?.phone || r.phone || '',
+        };
+      });
+    }
     return {
       campusId,
-      settings: settingsOf(row),
+      settings: s,
       platform: platformOf(row),
       buildings,
       platformEditable,
@@ -54,6 +71,36 @@ export class ParcelConfigService {
     await lockKey(tx, 'campus:' + campusId);
     const old = await tx.parcelConfig.findUnique({ where: { campusId } });
     const settings = normalizeSettings(kind === 'settings' ? (value as Settings) : settingsOf(old));
+    if (kind === 'settings' && settings.dedicatedRunners?.length) {
+      const resolved: NonNullable<Settings['dedicatedRunners']> = [];
+      const seenUserIds = new Set<string>();
+      for (const r of settings.dedicatedRunners) {
+        const phoneStr = (r.phone || '').trim();
+        const uid = (r.userId || '').trim();
+        const user = uid
+          ? await tx.user.findFirst({
+              where: { id: uid, campusId },
+              select: { id: true, nickname: true, phone: true, verifiedPhone: true },
+            })
+          : phoneStr
+            ? await tx.user.findFirst({
+                where: { campusId, OR: [{ phone: phoneStr }, { verifiedPhone: phoneStr }] },
+                select: { id: true, nickname: true, phone: true, verifiedPhone: true },
+              })
+            : null;
+        requireThat(user, `专职跑腿账号「${phoneStr || uid}」在本校区未找到，请确认该人员已登录本校区小程序并绑定手机号`);
+        if (seenUserIds.has(user.id)) continue;
+        seenUserIds.add(user.id);
+        resolved.push({
+          userId: user.id,
+          name: user.nickname?.trim() || phoneStr || user.id,
+          phone: user.verifiedPhone || user.phone || phoneStr,
+          enabled: r.enabled !== false,
+          buildingIds: r.buildingIds ?? [],
+        });
+      }
+      settings.dedicatedRunners = resolved;
+    }
     const rawP = (kind === 'platform' ? value : platformOf(old)) as Partial<Platform>;
     const platform: Platform = {
       ...rawP,
@@ -177,6 +224,7 @@ export class ParcelConfigService {
         platformCouponBps: p.platformCouponBps ?? 3000,
         acceptMinutes: s.acceptMinutes ?? 60,
         pickupMinutes: s.pickupMinutes ?? 45,
+        buyerInterventionMinutes: s.buyerInterventionMinutes ?? 30,
         originalFee: fee,
         originalMode: mode,
         originalDiscount: 0,

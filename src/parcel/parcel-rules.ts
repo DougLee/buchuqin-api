@@ -40,10 +40,21 @@ export function normalizeStationFields(st?: Pick<Station, 'fields'> | null): Pic
   return list.length ? list : DEFAULT_PICKUP_FIELDS;
 }
 
+export type DedicatedRunner = {
+  userId?: string;
+  phone?: string;
+  name?: string;
+  enabled?: boolean;
+  buildingIds?: string[];
+};
+
 export type Settings = {
   open?: boolean;
   acceptMinutes?: number;
   pickupMinutes?: number;
+  buyerInterventionMinutes?: number;
+  autoAssignMinutes?: number;
+  dedicatedRunners?: DedicatedRunner[];
   limit?: number;
   primaryContact?: string;
   stations: Station[];
@@ -66,6 +77,7 @@ export type OrderSnapshot = {
   platformCouponBps: number;
   acceptMinutes?: number;
   pickupMinutes: number;
+  buyerInterventionMinutes?: number;
   originalFee: number;
   originalMode: Mode;
   originalDiscount: number;
@@ -77,6 +89,11 @@ export const ACCEPT_WINDOW_MS = 60 * 60 * 1000;
 export function acceptWindowMs(snap?: { acceptMinutes?: number } | null) {
   const mins = snap?.acceptMinutes;
   return typeof mins === 'number' && Number.isFinite(mins) && mins >= 1 ? mins * 60000 : ACCEPT_WINDOW_MS;
+}
+export const BUYER_INTERVENTION_MINUTES_DEFAULT = 30;
+export function buyerInterventionMs(snap?: { buyerInterventionMinutes?: number } | null) {
+  const mins = snap?.buyerInterventionMinutes;
+  return (typeof mins === 'number' && Number.isFinite(mins) && mins >= 1 ? mins : BUYER_INTERVENTION_MINUTES_DEFAULT) * 60000;
 }
 export const AUTO_CONFIRM_MS = 24 * 60 * 60 * 1000;
 export const BUYER_ACCEPTED_CANCEL_MS = 3 * 60 * 1000;
@@ -119,6 +136,21 @@ export function normalizeSettings(raw: Settings): Settings {
     open: raw.open !== false,
     acceptMinutes: raw.acceptMinutes ?? 60,
     pickupMinutes: raw.pickupMinutes ?? 45,
+    buyerInterventionMinutes: raw.buyerInterventionMinutes ?? BUYER_INTERVENTION_MINUTES_DEFAULT,
+    autoAssignMinutes: raw.autoAssignMinutes ?? 0,
+    dedicatedRunners: Array.isArray(raw.dedicatedRunners)
+      ? raw.dedicatedRunners
+          .map((r) => ({
+            userId: typeof r?.userId === 'string' ? r.userId.trim() : '',
+            phone: typeof r?.phone === 'string' ? r.phone.trim() : '',
+            name: typeof r?.name === 'string' ? r.name.trim() : '',
+            enabled: r?.enabled !== false,
+            buildingIds: Array.isArray(r?.buildingIds)
+              ? [...new Set(r.buildingIds.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim()))]
+              : [],
+          }))
+          .filter((r) => !!r.userId || !!r.phone)
+      : [],
     limit: raw.limit ?? 5,
     primaryContact: typeof raw.primaryContact === 'string' ? raw.primaryContact.trim() : '',
     stations: Array.isArray(raw.stations)
@@ -170,6 +202,11 @@ export function validateConfig(s: Settings, p: Platform) {
   requireThat(p.campusCouponBps + p.platformCouponBps === 10000, '优惠承担比例合计须为 100%');
   integer(ns.acceptMinutes ?? 60, 5, 1440, '接单时限');
   integer(ns.pickupMinutes ?? 45, 1, 10080, '取件时限');
+  integer(ns.buyerInterventionMinutes ?? BUYER_INTERVENTION_MINUTES_DEFAULT, 5, 1440, '未取件用户可退单时限');
+  integer(ns.autoAssignMinutes ?? 0, 0, 1440, '专职自动接单时限');
+  if ((ns.autoAssignMinutes ?? 0) > 0) {
+    requireThat((ns.autoAssignMinutes ?? 0) < (ns.acceptMinutes ?? 60), '专职自动接单时限必须小于无人接单自动关闭时限');
+  }
   integer(ns.limit ?? 5, 1, 999, '接单上限');
   requireThat(ns.prices && typeof ns.prices === 'object', '请填写配送服务费');
   for (const size of sizes) {
