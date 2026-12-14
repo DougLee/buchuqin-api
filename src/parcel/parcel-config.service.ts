@@ -4,7 +4,9 @@ import { PrismaService } from '../database/prisma.service';
 import { parcelAccess } from '../common/parcel-access';
 import {
   DEFAULT_SPLIT,
+  MAX_PACKAGES_PER_ORDER,
   Mode,
+  type ParcelPackageItem,
   Platform,
   Settings,
   Size,
@@ -195,9 +197,24 @@ export class ParcelConfigService {
     const p = platformOf(row);
     requireThat(await this.isEnabled(tx, campusId, p), '当前校区未开启跑腿服务');
     requireThat(s.open !== false, '当前暂未营业');
-    const size = body.size as Size;
     const mode = body.mode as Mode;
-    requireThat(sizes.includes(size) && modes.includes(mode), '请选择包裹大小和配送方式');
+    requireThat(modes.includes(mode), '请选择配送方式');
+    const rawItems = Array.isArray(body.items) ? body.items : null;
+    const itemSpecs: Array<{ size: Size; code: string }> = [];
+    if (rawItems && rawItems.length > 0) {
+      requireThat(rawItems.length <= MAX_PACKAGES_PER_ORDER, `每单最多支持 ${MAX_PACKAGES_PER_ORDER} 个取件码`);
+      for (const raw of rawItems) {
+        const entry = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+        const itemSize = entry.size as Size;
+        requireThat(sizes.includes(itemSize), '请为每个包裹选择规格');
+        const itemCode = typeof entry.code === 'string' ? entry.code.trim().slice(0, 80) : '';
+        itemSpecs.push({ size: itemSize, code: itemCode });
+      }
+    } else {
+      const size = body.size as Size;
+      requireThat(sizes.includes(size), '请选择包裹大小和配送方式');
+      itemSpecs.push({ size, code: typeof body.pickupCode === 'string' ? body.pickupCode.trim().slice(0, 80) : '' });
+    }
     const st = (s.stations ?? []).find((x) => x.enabled && x.id === body.stationId);
     requireThat(st && typeof body.buildingId === 'string' && body.buildingId, '站点或楼栋不可用');
     const live = await tx.building.findFirst({
@@ -208,15 +225,23 @@ export class ParcelConfigService {
     const saved = (s.buildings ?? []).find((x) => x.id === live.id);
     const point = saved?.point || '楼下门口';
     const requirement = saved?.requirement || '';
-    const fee = s.prices[size][mode];
+    const packages: ParcelPackageItem[] = itemSpecs.map((it) => ({
+      code: it.code,
+      size: it.size,
+      fee: s.prices[it.size][mode],
+    }));
+    const fee = packages.reduce((sum, it) => sum + it.fee, 0);
+    const sizeRank: Record<Size, number> = { small: 1, medium: 2, large: 3 };
+    const primarySize = packages.reduce<Size>((best, it) => (sizeRank[it.size] > sizeRank[best] ? it.size : best), packages[0]!.size);
     const split = computeSplit(fee, resolveSplitRules(p));
     return {
       st,
       b: { id: live.id, point, requirement },
       name: live.name,
-      size,
+      size: primarySize,
       mode,
       fee,
+      packages,
       snapshot: {
         split,
         stationPayee: st.payee || st.name,
@@ -229,6 +254,7 @@ export class ParcelConfigService {
         originalMode: mode,
         originalDiscount: 0,
         originalPoint: point,
+        packages,
       },
     };
   }

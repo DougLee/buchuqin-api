@@ -302,6 +302,111 @@ describe('校园跑腿核心全链路与权限校验', () => {
     await admin.save(campusId, 'settings', settings, 'ops');
   });
 
+  it('单笔最多支持10个取件码按件独立选规格计费，取件需上传1张全景图+每件面单照', async () => {
+    const items = [
+      { size: 'small' as const, code: '11-1-101' },
+      { size: 'small' as const, code: '11-1-102' },
+      { size: 'large' as const, code: '22-3-305' },
+    ];
+    // 超过 10 件拒绝报价
+    await expect(
+      orders.quote(campusId, buyer, {
+        stationId: 's1',
+        buildingId,
+        mode: 'downstairs',
+        items: Array.from({ length: 11 }, (_, i) => ({ size: 'small', code: `C-${i}` })),
+      }),
+    ).rejects.toThrow(/最多支持/);
+
+    // 报价 = 200 + 200 + 500 = 900；叠加 1000 分券时实付钳制为 0
+    const bigTpl = await finance.createCoupon(campusId, {
+      name: '大额满减券',
+      amount: 1000,
+      minSpend: 0,
+      stock: 5,
+      perUser: 5,
+      startsAt: new Date(Date.now() - 1000).toISOString(),
+      endsAt: new Date(Date.now() + 86400000).toISOString(),
+      public: true,
+    });
+    const bigVoucher = await finance.claim(buyer, campusId, bigTpl.id);
+    const q = await orders.quote(campusId, buyer, {
+      stationId: 's1',
+      buildingId,
+      mode: 'downstairs',
+      items,
+      couponId: bigVoucher.id,
+    });
+    expect(q.fee).toBe(900);
+    expect(q.packageCount).toBe(3);
+    expect(q.payable).toBe(0);
+
+    const created = await orders.create(campusId, buyer, {
+      ...base('downstairs'),
+      size: 'large',
+      quotedFee: 900,
+      items,
+      pickupCode: '11-1-101 / 11-1-102 / 22-3-305',
+      couponId: bigVoucher.id,
+    });
+    const id = String(created.id);
+    expect(created.status).toBe('waiting');
+
+    const hallList = (await orders.hall(campusId, runner, {})).list;
+    const hallRow = hallList.find((o) => o.id === id);
+    expect(hallRow?.packageCount).toBe(3);
+    expect(hallRow?.packageSizes).toEqual(['small', 'small', 'large']);
+
+    await orders.mutate(campusId, runner, id, 'accept', {});
+    const pOverview = (await photos.upload(runner, id, 'pickup', file)).id;
+    const pWay0 = (await photos.upload(runner, id, 'pickup', file)).id;
+    const pWay1 = (await photos.upload(runner, id, 'pickup', file)).id;
+    const pWay2 = (await photos.upload(runner, id, 'pickup', file)).id;
+
+    // 缺少第 3 件面单照应拒绝
+    await expect(
+      orders.mutate(campusId, runner, id, 'pickup', {
+        photos: [
+          { kind: 'overview', photoId: pOverview },
+          { kind: 'waybill', photoId: pWay0, packageIndex: 0 },
+          { kind: 'waybill', photoId: pWay1, packageIndex: 1 },
+        ],
+      }),
+    ).rejects.toThrow(/全景图|面单/);
+
+    // 缺少全景图应拒绝
+    await expect(
+      orders.mutate(campusId, runner, id, 'pickup', {
+        photos: [
+          { kind: 'waybill', photoId: pWay0, packageIndex: 0 },
+          { kind: 'waybill', photoId: pWay1, packageIndex: 1 },
+          { kind: 'waybill', photoId: pWay2, packageIndex: 2 },
+        ],
+      }),
+    ).rejects.toThrow(/全景图/);
+
+    // 拍齐 1 张全景图 + 3 张面单照成功进入配送中
+    await orders.mutate(campusId, runner, id, 'pickup', {
+      photos: [
+        { kind: 'overview', photoId: pOverview },
+        { kind: 'waybill', photoId: pWay0, packageIndex: 0 },
+        { kind: 'waybill', photoId: pWay1, packageIndex: 1 },
+        { kind: 'waybill', photoId: pWay2, packageIndex: 2 },
+      ],
+    });
+    const buyerDetail = await orders.detail(campusId, buyer, id);
+    expect(buyerDetail.status).toBe('delivering');
+    expect(buyerDetail.packageCount).toBe(3);
+    expect(buyerDetail.packages?.map((p) => p.code)).toEqual(['11-1-101', '11-1-102', '22-3-305']);
+    expect(buyerDetail.pickupPhotos).toHaveLength(4);
+
+    const adminDetail = await admin.detail(campusId, id);
+    expect(adminDetail.pickupPhotos).toHaveLength(4);
+    expect(adminDetail.packages).toHaveLength(3);
+
+    await admin.action(campusId, id, 'ops', { action: 'terminate', reason: '清理' });
+  });
+
   afterAll(async () => {
     const where = { campusId };
     const ids = (await db.parcelOrder.findMany({ where, select: { id: true } })).map((o) => o.id);

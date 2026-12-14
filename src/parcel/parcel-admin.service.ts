@@ -93,6 +93,7 @@ export class ParcelAdminService {
           acceptedAt: true,
           pickupBy: true,
           acceptBy: true,
+          snapshot: true,
         },
         skip: (page - 1) * pageSize,
         take: pageSize,
@@ -101,12 +102,16 @@ export class ParcelAdminService {
       this.db.parcelOrder.count({ where }),
     ]);
     const names = await this.userNameMap(rawList.flatMap((o) => [o.buyerId, o.runnerId, o.custodianId]));
-    const list = rawList.map((o) => ({
-      ...o,
-      buyerName: names.get(o.buyerId) || o.buyerId,
-      runnerName: o.runnerId ? names.get(o.runnerId) || o.runnerId : null,
-      custodianName: o.custodianId ? names.get(o.custodianId) || o.custodianId : null,
-    }));
+    const list = rawList.map(({ snapshot: stored, ...o }) => {
+      const snap = (stored && typeof stored === 'object' ? stored : {}) as { packages?: unknown[] };
+      return {
+        ...o,
+        packageCount: Array.isArray(snap.packages) && snap.packages.length ? snap.packages.length : 1,
+        buyerName: names.get(o.buyerId) || o.buyerId,
+        runnerName: o.runnerId ? names.get(o.runnerId) || o.runnerId : null,
+        custodianName: o.custodianId ? names.get(o.custodianId) || o.custodianId : null,
+      };
+    });
     return { list, total, page, pageSize };
   }
 
@@ -133,15 +138,24 @@ export class ParcelAdminService {
       ...o.events.map((e) => e.actorId),
       ...postings.filter((p) => p.role === 'runner').map((p) => p.payee),
     ]);
-    const snap = (o.snapshot && typeof o.snapshot === 'object' ? o.snapshot : {}) as { pickupFields?: Array<{ key: string; label: string; value: string }> };
+    const snap = (o.snapshot && typeof o.snapshot === 'object' ? o.snapshot : {}) as {
+      pickupFields?: Array<{ key: string; label: string; value: string }>;
+      packages?: Array<{ code: string; size: string; fee: number }>;
+      pickupPhotos?: Array<{ kind: string; photoId: string; packageIndex?: number; label?: string }>;
+    };
     const pickupFields = Array.isArray(snap.pickupFields) && snap.pickupFields.length
       ? snap.pickupFields
       : o.pickupCode
         ? [{ key: 'pickupCode', label: '取件码', value: o.pickupCode }]
         : [];
+    const packages = Array.isArray(snap.packages) && snap.packages.length ? snap.packages : [{ code: o.pickupCode, size: o.size, fee: o.fee }];
+    const pickupPhotos = Array.isArray(snap.pickupPhotos) && snap.pickupPhotos.length ? snap.pickupPhotos : [];
     return {
       ...o,
       pickupFields,
+      packages,
+      packageCount: packages.length,
+      pickupPhotos,
       events: o.events.map((e) => ({ ...e, actorName: names.get(e.actorId) || e.actorId })),
       buyerName: names.get(o.buyerId) || o.buyerId,
       runnerName: o.runnerId ? names.get(o.runnerId) || o.runnerId : null,

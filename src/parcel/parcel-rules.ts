@@ -70,6 +70,21 @@ export type Platform = {
   splits?: Record<string, Record<Size, Record<Mode, Record<Party, Rule>>>>;
 };
 
+export type ParcelPackageItem = {
+  code: string;
+  size: Size;
+  fee: number;
+};
+
+export type PickupPhotoItem = {
+  kind: 'waybill' | 'overview';
+  photoId: string;
+  packageIndex?: number;
+  label?: string;
+};
+
+export const MAX_PACKAGES_PER_ORDER = 10;
+
 export type OrderSnapshot = {
   split: Split;
   stationPayee: string;
@@ -83,6 +98,8 @@ export type OrderSnapshot = {
   originalDiscount: number;
   originalPoint: string;
   pickupFields?: Array<{ key: string; label: string; value: string }>;
+  packages?: ParcelPackageItem[];
+  pickupPhotos?: PickupPhotoItem[];
 };
 
 export const ACCEPT_WINDOW_MS = 60 * 60 * 1000;

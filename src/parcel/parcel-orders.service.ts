@@ -9,7 +9,10 @@ import { ParcelFinanceService } from './parcel-finance.service';
 import {
   BUYER_ACCEPTED_CANCEL_MS,
   OrderSnapshot,
+  type ParcelPackageItem,
+  type PickupPhotoItem,
   RUNNER_DAILY_RELEASE_LIMIT,
+  type Size,
   acceptWindowMs,
   activeStatuses,
   buyerInterventionMs,
@@ -107,7 +110,13 @@ export class ParcelOrdersService {
   async quote(campusId: string, buyerId: string, body: Input) {
     const q = await this.config.quote(this.db, campusId, body);
     const c = await this.finance.couponQuote(this.db, campusId, buyerId, body.couponId as string | undefined, q.fee);
-    return { fee: q.fee, discount: c.discount, payable: q.fee - c.discount };
+    return {
+      fee: q.fee,
+      discount: c.discount,
+      payable: Math.max(0, q.fee - c.discount),
+      packageCount: q.packages.length,
+      packages: q.packages.map(({ size, fee }) => ({ size, fee })),
+    };
   }
 
   async create(campusId: string, buyerId: string, body: Input) {
@@ -125,19 +134,45 @@ export class ParcelOrdersService {
       const now = new Date();
       const free = q.fee === c.discount;
       const defs = normalizeStationFields(q.st);
+      const pickupCodeDef = defs.find((f) => f.key === 'pickupCode');
+      const hasMultiItems = Array.isArray(body.items) && body.items.length > 0;
+      const packages: ParcelPackageItem[] = q.packages.map((p, idx) => {
+        const label = q.packages.length > 1 ? `第 ${idx + 1} 个${pickupCodeDef?.label || '取件码'}` : pickupCodeDef?.label || '取件码';
+        const code =
+          hasMultiItems
+            ? stringValue(p.code, label, 80, !(pickupCodeDef?.required || q.packages.length > 1))
+            : p.code;
+        return { ...p, code };
+      });
+      const joinedCodes = packages
+        .map((p) => p.code)
+        .filter(Boolean)
+        .join('、')
+        .slice(0, 180);
       const rawFields =
         body.pickupFields && typeof body.pickupFields === 'object' && !Array.isArray(body.pickupFields)
           ? (body.pickupFields as Record<string, unknown>)
           : undefined;
       const pickupFields = defs.map((f) => {
-        const raw = rawFields ? rawFields[f.key] : f.key === 'pickupCode' ? body.pickupCode : undefined;
+        const raw =
+          f.key === 'pickupCode' && joinedCodes
+            ? joinedCodes
+            : rawFields
+              ? rawFields[f.key]
+              : f.key === 'pickupCode'
+                ? body.pickupCode
+                : undefined;
         const val = stringValue(raw, f.label, 180, !f.required);
         return { key: f.key, label: f.label, value: val };
       });
       const primaryCode =
+        joinedCodes ||
         pickupFields.find((f) => f.key === 'pickupCode' && f.value)?.value ||
         pickupFields.find((f) => f.value)?.value ||
         stringValue(body.pickupCode, '取件码', 180, true);
+      if (packages.length === 1 && !packages[0]!.code && primaryCode) {
+        packages[0]!.code = primaryCode;
+      }
       const order = await tx.parcelOrder.create({
         data: {
           requestId,
@@ -165,6 +200,7 @@ export class ParcelOrdersService {
           reward: q.snapshot.split.runner,
           snapshot: {
             ...q.snapshot,
+            packages,
             originalDiscount: c.discount,
             pickupFields,
             ...(couponId ? { campusCouponBps: c.campusCouponBps, platformCouponBps: c.platformCouponBps } : {}),
@@ -246,11 +282,15 @@ export class ParcelOrdersService {
     });
     const ranked = all
       .map(({ snapshot: stored, ...o }) => {
+        const snap = stored as unknown as OrderSnapshot;
+        const pkgs = Array.isArray(snap.packages) && snap.packages.length ? snap.packages : [{ code: '', size: o.size as Size, fee: o.fee }];
         const canAccept = o.mode === 'downstairs' || perm.allowed.has(o.buildingId);
         return {
           ...o,
+          packageCount: pkgs.length,
+          packageSizes: pkgs.map((p) => p.size),
           canAccept,
-          pickupBy: new Date(Date.now() + ((stored as unknown as OrderSnapshot).pickupMinutes ?? 45) * 60000),
+          pickupBy: new Date(Date.now() + (snap.pickupMinutes ?? 45) * 60000),
           actions: canAccept ? ['accept'] : [],
         };
       })
@@ -366,12 +406,24 @@ export class ParcelOrdersService {
       : o.pickupCode
         ? [{ key: 'pickupCode', label: '取件码', value: o.pickupCode }]
         : [];
+    const storedPackages: ParcelPackageItem[] =
+      Array.isArray(snap.packages) && snap.packages.length
+        ? snap.packages
+        : [{ code: o.pickupCode, size: o.size as Size, fee: o.fee }];
+    const storedPickupPhotos: PickupPhotoItem[] =
+      Array.isArray(snap.pickupPhotos) && snap.pickupPhotos.length
+        ? snap.pickupPhotos
+        : o.pickupPhoto
+          ? [{ kind: 'overview', photoId: o.pickupPhoto, label: '取件照' }]
+          : [];
     const opsEvent = [...o.events]
       .reverse()
       .find((e) => ['closed', 'refund', 'resolve', 'admin-confirm'].includes(e.kind) && e.note?.trim());
     const publicRow = Object.fromEntries(Object.keys(publicSelect).map((k) => [k, o[k as keyof ParcelOrder]]));
     return {
       ...publicRow,
+      packageCount: storedPackages.length,
+      packageSizes: storedPackages.map((p) => p.size),
       actions,
       canAccept: !buyer && hallVisible ? roomAllowed : undefined,
       servicePhone: financeVisible ? settingsOf(cfg).primaryContact || campus?.servicePhone || '' : undefined,
@@ -411,10 +463,12 @@ export class ParcelOrdersService {
             contactPhone: o.contactPhone,
             pickupCode: o.pickupCode,
             pickupFields: storedFields,
+            packages: storedPackages,
             pickupName: o.pickupName,
             pickupPhone: o.pickupPhone,
             pickupScreenshot: o.pickupScreenshot,
             pickupPhoto: o.pickupPhoto,
+            pickupPhotos: storedPickupPhotos,
             deliveryPhoto: o.deliveryPhoto,
           }
         : {}),
@@ -574,13 +628,55 @@ export class ParcelOrdersService {
         const picking = action === 'pickup';
         if (picking ? !!o.pickedAt : o.deliveredAt && o.status !== 'delivering') return;
         requireThat(o.status === (picking ? 'accepted' : 'delivering'), '订单状态已变化');
-        const photo = await this.photo(tx, o, userId, picking ? 'pickup' : 'delivery', body.photo);
-        await tx.parcelOrder.update({
-          where: { id },
-          data: picking
-            ? { status: 'delivering', pickedAt: now, pickupPhoto: photo, custodianId: userId }
-            : { status: 'delivered', deliveredAt: now, deliveryPhoto: photo },
-        });
+        if (picking && Array.isArray(body.photos)) {
+          const snap = snapshot(o);
+          const pkgs = Array.isArray(snap.packages) && snap.packages.length ? snap.packages : [{ code: o.pickupCode, size: o.size as Size, fee: o.fee }];
+          const rawPhotos = body.photos as Array<Record<string, unknown>>;
+          requireThat(rawPhotos.length >= pkgs.length + 1, `请拍摄 1 张包裹全景图及全部 ${pkgs.length} 件快递面单照`);
+          const verified: PickupPhotoItem[] = [];
+          const seenWaybill = new Set<number>();
+          let overviewId = '';
+          for (const item of rawPhotos) {
+            const kind = item?.kind === 'waybill' ? 'waybill' : item?.kind === 'overview' ? 'overview' : '';
+            requireThat(kind === 'waybill' || kind === 'overview', '照片类型不正确');
+            const photoId = await this.photo(tx, o, userId, 'pickup', item?.photoId);
+            if (kind === 'overview') {
+              if (!overviewId) overviewId = photoId;
+              verified.push({ kind: 'overview', photoId, label: '包裹全景图' });
+            } else {
+              const idx = typeof item?.packageIndex === 'number' && Number.isInteger(item.packageIndex) ? item.packageIndex : -1;
+              requireThat(idx >= 0 && idx < pkgs.length, '面单对应包裹编号不正确');
+              seenWaybill.add(idx);
+              const code = pkgs[idx]?.code;
+              verified.push({
+                kind: 'waybill',
+                photoId,
+                packageIndex: idx,
+                label: code ? `包裹 ${idx + 1} 面单（${code}）` : `包裹 ${idx + 1} 面单`,
+              });
+            }
+          }
+          requireThat(!!overviewId, '请拍摄 1 张包裹全景图');
+          requireThat(seenWaybill.size === pkgs.length, `每件包裹的面单均须拍照（还缺 ${pkgs.length - seenWaybill.size} 件）`);
+          await tx.parcelOrder.update({
+            where: { id },
+            data: {
+              status: 'delivering',
+              pickedAt: now,
+              pickupPhoto: overviewId,
+              custodianId: userId,
+              snapshot: { ...snap, pickupPhotos: verified } as unknown as Prisma.InputJsonValue,
+            },
+          });
+        } else {
+          const photo = await this.photo(tx, o, userId, picking ? 'pickup' : 'delivery', body.photo);
+          await tx.parcelOrder.update({
+            where: { id },
+            data: picking
+              ? { status: 'delivering', pickedAt: now, pickupPhoto: photo, custodianId: userId }
+              : { status: 'delivered', deliveredAt: now, deliveryPhoto: photo },
+          });
+        }
       } else if (action === 'confirm' || action === 'verify') {
         requireThat(action === 'confirm' ? buyer : runner, '无权确认此订单');
         if (o.status === 'completed') return;
