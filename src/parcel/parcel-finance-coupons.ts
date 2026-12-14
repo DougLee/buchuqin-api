@@ -65,8 +65,131 @@ export class ParcelCouponService {
     return { available: available.filter((c) => c.issued < c.stock), owned };
   }
 
-  adminCoupons(campusId: string) {
-    return this.db.parcelCouponTemplate.findMany({ where: { campusId }, orderBy: { createdAt: 'desc' } });
+  async adminCoupons(campusId: string) {
+    const [templates, usedGroups] = await Promise.all([
+      this.db.parcelCouponTemplate.findMany({ where: { campusId }, orderBy: { createdAt: 'desc' } }),
+      this.db.parcelVoucher.groupBy({
+        by: ['templateId'],
+        where: { campusId, status: 'used' },
+        _count: { _all: true },
+      }),
+    ]);
+    const usedMap = new Map(usedGroups.map((g) => [g.templateId, g._count._all]));
+    return templates.map((t) => ({ ...t, used: usedMap.get(t.id) ?? 0 }));
+  }
+
+  async couponRecords(
+    campusId: string,
+    query: {
+      couponId?: string;
+      status?: string;
+      keyword?: string;
+      start?: string;
+      end?: string;
+      page?: string | number;
+      pageSize?: string | number;
+    },
+  ) {
+    const page = Math.max(1, Math.trunc(Number(query.page) || 1));
+    const pageSize = Math.min(100, Math.max(1, Math.trunc(Number(query.pageSize) || 20)));
+    const now = new Date();
+    const where: Prisma.ParcelVoucherWhereInput = { campusId };
+    if (query.couponId?.trim()) where.templateId = query.couponId.trim();
+    if (query.status === 'used') {
+      where.status = 'used';
+    } else if (query.status === 'locked') {
+      where.status = 'locked';
+    } else if (query.status === 'claimed' || query.status === 'available') {
+      where.status = 'available';
+      where.endsAt = { gt: now };
+    } else if (query.status === 'expired') {
+      where.status = 'available';
+      where.endsAt = { lte: now };
+    }
+    const createdAt: Prisma.DateTimeFilter = {};
+    if (query.start && /^\d{4}-\d{2}-\d{2}$/.test(query.start)) {
+      createdAt.gte = new Date(`${query.start}T00:00:00+08:00`);
+    }
+    if (query.end && /^\d{4}-\d{2}-\d{2}$/.test(query.end)) {
+      createdAt.lte = new Date(`${query.end}T23:59:59.999+08:00`);
+    }
+    if (createdAt.gte || createdAt.lte) where.createdAt = createdAt;
+
+    const kw = query.keyword?.trim();
+    if (kw) {
+      const matchedUsers = await this.db.user.findMany({
+        where: {
+          campusId,
+          OR: [
+            { nickname: { contains: kw, mode: 'insensitive' } },
+            { phone: { contains: kw } },
+            { verifiedPhone: { contains: kw } },
+          ],
+        },
+        select: { id: true },
+        take: 500,
+      });
+      const userIds = matchedUsers.map((u) => u.id);
+      where.OR = [
+        { orderId: { contains: kw, mode: 'insensitive' } },
+        ...(userIds.length ? [{ userId: { in: userIds } }] : []),
+      ];
+    }
+
+    const [rows, total] = await Promise.all([
+      this.db.parcelVoucher.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+      }),
+      this.db.parcelVoucher.count({ where }),
+    ]);
+
+    const userIds = [...new Set(rows.map((r) => r.userId))];
+    const orderIds = [...new Set(rows.map((r) => r.orderId).filter((x): x is string => !!x))];
+    const [users, orders] = await Promise.all([
+      userIds.length
+        ? this.db.user.findMany({
+            where: { id: { in: userIds } },
+            select: { id: true, nickname: true, phone: true, verifiedPhone: true },
+          })
+        : Promise.resolve([]),
+      orderIds.length
+        ? this.db.parcelOrder.findMany({
+            where: { id: { in: orderIds } },
+            select: { id: true, effectiveAt: true, completedAt: true, createdAt: true },
+          })
+        : Promise.resolve([]),
+    ]);
+    const userMap = new Map(users.map((u) => [u.id, u]));
+    const orderMap = new Map(orders.map((o) => [o.id, o]));
+
+    return {
+      items: rows.map((r) => {
+        const u = userMap.get(r.userId);
+        const o = r.orderId ? orderMap.get(r.orderId) : undefined;
+        const effectiveStatus =
+          r.status === 'available' && r.endsAt <= now ? 'expired' : r.status === 'available' ? 'claimed' : r.status;
+        return {
+          id: r.id,
+          couponId: r.templateId,
+          couponName: r.name,
+          amount: r.amount,
+          minSpend: r.minSpend,
+          userId: r.userId,
+          userNickname: u?.nickname || r.userId,
+          userPhone: u?.verifiedPhone || u?.phone || '',
+          status: effectiveStatus,
+          claimedAt: r.createdAt,
+          orderNo: r.orderId || null,
+          usedAt: r.status === 'used' ? (o?.effectiveAt || o?.completedAt || o?.createdAt || null) : null,
+        };
+      }),
+      total,
+      page,
+      pageSize,
+    };
   }
 
   async createCoupon(campusId: string, raw: unknown, operator?: string) {

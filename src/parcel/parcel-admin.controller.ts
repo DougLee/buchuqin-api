@@ -71,8 +71,12 @@ export class ParcelAdminController {
   async photo(@Req() r: RbacRequest, @Param('id') id: string) {
     return this.photos.read(id, { campusId: await this.scope(r) });
   }
-  @Get('coupons') async coupons(@Req() r: RbacRequest) {
-    const list = await this.finance.adminCoupons(await this.scope(r));
+  @Get('coupons') async coupons(@Req() r: RbacRequest, @Query() q: Record<string, string>) {
+    const campus = await this.scope(r);
+    if (q.view === 'records') {
+      return ok(await this.finance.couponRecords(campus, q));
+    }
+    const list = await this.finance.adminCoupons(campus);
     return ok({ list, total: list.length });
   }
   @Post('coupons') async createCoupon(@Req() r: RbacRequest, @Body() b: Input) {

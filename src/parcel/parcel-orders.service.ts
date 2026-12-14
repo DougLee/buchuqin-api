@@ -226,39 +226,36 @@ export class ParcelOrdersService {
 
   async hall(campusId: string, userId: string, query: Record<string, string>) {
     const perm = await this.permission(this.db, userId, campusId);
-    const accessible = [...perm.allowed];
-    const roomVisibility: Prisma.ParcelOrderWhereInput =
-      accessible.length > 0
-        ? { OR: [{ mode: 'downstairs' }, { mode: 'room', buildingId: { in: accessible } }] }
-        : { mode: 'downstairs' };
     const where: Prisma.ParcelOrderWhereInput = {
       campusId,
       buyerId: { not: userId },
       status: 'waiting',
       acceptBy: { gt: new Date() },
-      AND: [roomVisibility],
       ...(query.stationId ? { stationId: query.stationId } : {}),
       ...(query.buildingId ? { buildingId: query.buildingId } : {}),
       ...(query.mode ? { mode: query.mode } : {}),
     };
     const { page, pageSize } = parsePagination(query.page, query.pageSize);
-    const [list, total] = await Promise.all([
-      this.db.parcelOrder.findMany({
-        where,
-        select: { ...publicSelect, snapshot: true },
-        skip: (page - 1) * pageSize,
-        take: pageSize,
-        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      }),
-      this.db.parcelOrder.count({ where }),
-    ]);
+    const all = await this.db.parcelOrder.findMany({
+      where,
+      select: { ...publicSelect, snapshot: true },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+    const ranked = all
+      .map(({ snapshot: stored, ...o }) => {
+        const canAccept = o.mode === 'downstairs' || perm.allowed.has(o.buildingId);
+        return {
+          ...o,
+          canAccept,
+          pickupBy: new Date(Date.now() + ((stored as unknown as OrderSnapshot).pickupMinutes ?? 45) * 60000),
+          actions: canAccept ? ['accept'] : [],
+        };
+      })
+      .sort((a, b) => Number(b.canAccept) - Number(a.canAccept) || +a.createdAt - +b.createdAt || a.id.localeCompare(b.id));
+    const offset = (page - 1) * pageSize;
     return {
-      list: list.map(({ snapshot: stored, ...o }) => ({
-        ...o,
-        pickupBy: new Date(Date.now() + ((stored as unknown as OrderSnapshot).pickupMinutes ?? 45) * 60000),
-        actions: ['accept'],
-      })),
-      total,
+      list: ranked.slice(offset, offset + pageSize),
+      total: ranked.length,
       page,
       pageSize,
       userBuildingId: perm.userBuildingId,
@@ -299,7 +296,7 @@ export class ParcelOrdersService {
     if (!buyer && !runner && o.mode === 'room') {
       roomAllowed = (await this.permission(this.db, userId, campusId)).allowed.has(o.buildingId);
     }
-    const hallVisible = o.status === 'waiting' && o.campusId === campusId && roomAllowed && !!o.acceptBy && o.acceptBy > new Date();
+    const hallVisible = o.status === 'waiting' && o.campusId === campusId && !!o.acceptBy && o.acceptBy > new Date();
     if (!buyer && !runner && !hallVisible) throw new NotFoundException('订单不在可见范围');
 
     const nowMs = Date.now();
@@ -316,7 +313,7 @@ export class ParcelOrdersService {
       if (canBuyerCancel) actions.push('cancel');
       if (['pending_payment', 'waiting', 'accepted'].includes(o.status)) actions.push('correct');
       if (hasCurrentDelivery(o)) actions.push('confirm');
-    } else if (hallVisible) {
+    } else if (hallVisible && roomAllowed) {
       actions.push('accept');
     }
     if (runner && o.status === 'accepted') {
@@ -331,13 +328,24 @@ export class ParcelOrdersService {
 
     const financeVisible = buyer || runner;
     const canReadAddress = buyer || (runner && live);
-    const [refunds, cfg, campus, buyerGzh] = await Promise.all([
+    const [refunds, cfg, campus, buyerGzh, runnerUser] = await Promise.all([
       buyer
         ? this.db.parcelRefundLine.findMany({ where: { orderId: o.id }, select: { amount: true, status: true }, orderBy: { createdAt: 'asc' } })
         : Promise.resolve(undefined),
       financeVisible ? this.db.parcelConfig.findUnique({ where: { campusId: o.campusId } }) : Promise.resolve(null),
-      financeVisible ? this.db.campus.findUnique({ where: { id: o.campusId }, select: { servicePhone: true } }) : Promise.resolve(null),
+      financeVisible
+        ? this.db.campus.findUnique({
+            where: { id: o.campusId },
+            select: { servicePhone: true, serviceQrcode: true, serviceKfUrl: true, serviceKfCorpId: true },
+          })
+        : Promise.resolve(null),
       buyer && this.notifications ? this.notifications.resolveUserGzhInfo(userId, o.campusId).catch(() => undefined) : Promise.resolve(undefined),
+      buyer && o.runnerId
+        ? this.db.user.findUnique({
+            where: { id: o.runnerId },
+            select: { nickname: true, phone: true, verifiedPhone: true },
+          })
+        : Promise.resolve(null),
     ]);
 
     const snap = snapshot(o);
@@ -353,7 +361,18 @@ export class ParcelOrdersService {
     return {
       ...publicRow,
       actions,
+      canAccept: !buyer && hallVisible ? roomAllowed : undefined,
       servicePhone: financeVisible ? settingsOf(cfg).primaryContact || campus?.servicePhone || '' : undefined,
+      serviceQrcode: financeVisible ? campus?.serviceQrcode || '' : undefined,
+      serviceKfUrl: financeVisible ? campus?.serviceKfUrl || '' : undefined,
+      serviceKfCorpId: financeVisible ? campus?.serviceKfCorpId || '' : undefined,
+      runnerInfo:
+        buyer && runnerUser
+          ? {
+              name: runnerUser.nickname?.trim() || '跑腿同学',
+              phone: live ? runnerUser.verifiedPhone || runnerUser.phone || '' : '',
+            }
+          : undefined,
       point: o.point,
       pickupBy: o.pickupBy ?? (o.status === 'waiting' ? new Date(Date.now() + (snap.pickupMinutes ?? 45) * 60000) : null),
       ...(financeVisible

@@ -130,17 +130,31 @@ describe('校园跑腿核心全链路与权限校验', () => {
     await admin.save(campusId, 'platform', platform, 'ops');
   });
 
-  it('送到寝室仅同楼栋可见可接，外楼只能看楼下单并拦截越权接单', async () => {
+  it('抢单大厅展示他栋寝室单且可接置顶、他栋置灰禁接，同时拦截越权接单', async () => {
     const roomOrder = await free('room');
     const downstairsOrder = await free('downstairs');
     const outsiderHall = await orders.hall(campusId, outsider, {});
-    expect(outsiderHall.list.some((o) => o.id === roomOrder.id)).toBe(false);
-    expect(outsiderHall.list.some((o) => o.id === downstairsOrder.id)).toBe(true);
-    await expect(orders.detail(campusId, outsider, String(roomOrder.id))).rejects.toThrow('不在可见范围');
+    const outsiderDownstairs = outsiderHall.list.find((o) => o.id === downstairsOrder.id);
+    const outsiderRoom = outsiderHall.list.find((o) => o.id === roomOrder.id);
+    expect(outsiderDownstairs?.canAccept).toBe(true);
+    expect(outsiderDownstairs?.actions).toEqual(['accept']);
+    expect(outsiderRoom?.canAccept).toBe(false);
+    expect(outsiderRoom?.actions).toEqual([]);
+    // Accessible orders rank before inaccessible other-building room orders
+    expect(outsiderHall.list.findIndex((o) => o.id === downstairsOrder.id)).toBeLessThan(
+      outsiderHall.list.findIndex((o) => o.id === roomOrder.id),
+    );
+    const outsiderDetail = await orders.detail(campusId, outsider, String(roomOrder.id));
+    expect(outsiderDetail.canAccept).toBe(false);
+    expect(outsiderDetail.actions).toEqual([]);
+    expect(outsiderDetail).not.toHaveProperty('pickupCode');
+    expect(outsiderDetail).not.toHaveProperty('room');
     await expect(orders.mutate(campusId, outsider, String(roomOrder.id), 'accept', { canEnter: true })).rejects.toThrow('同楼栋');
 
     const sameHall = await orders.hall(campusId, runner, {});
-    expect(sameHall.list.some((o) => o.id === roomOrder.id)).toBe(true);
+    const sameRoom = sameHall.list.find((o) => o.id === roomOrder.id);
+    expect(sameRoom?.canAccept).toBe(true);
+    expect(sameRoom?.actions).toEqual(['accept']);
     await orders.mutate(campusId, buyer, String(roomOrder.id), 'cancel', {});
     await orders.mutate(campusId, buyer, String(downstairsOrder.id), 'cancel', {});
   });
@@ -160,6 +174,12 @@ describe('校园跑腿核心全链路与权限校验', () => {
     await expect(orders.mutate(campusId, runner, id, 'accept', { canEnter: false })).rejects.toThrow('上楼条件');
     await orders.mutate(campusId, runner, id, 'accept', { canEnter: true });
 
+    // Buyer can see runner info & phone while order is in progress
+    const buyerLive = await orders.detail(campusId, buyer, id);
+    expect(buyerLive.runnerInfo?.name).toBeTruthy();
+    expect(buyerLive.runnerInfo?.phone).toMatch(/^1\d{10}$/);
+    expect(buyerLive).toHaveProperty('serviceQrcode');
+
     const pickupPhoto = await photos.upload(runner, id, 'pickup', file);
     await orders.mutate(campusId, runner, id, 'pickup', { photo: pickupPhoto.id });
     const deliveryPhoto = await photos.upload(runner, id, 'delivery', file);
@@ -170,6 +190,10 @@ describe('校园跑腿核心全链路与权限校验', () => {
 
     const done = await db.parcelOrder.findUniqueOrThrow({ where: { id } });
     expect(done.status).toBe('completed');
+    // Runner phone is hidden once completed
+    const buyerDone = await orders.detail(campusId, buyer, id);
+    expect(buyerDone.runnerInfo?.name).toBeTruthy();
+    expect(buyerDone.runnerInfo?.phone).toBe('');
     expect(await db.parcelPosting.count({ where: { orderId: id, role: 'runner', payee: runner, amount: 210 } })).toBe(1);
     const stream = await photos.read(deliveryPhoto.id, { orderId: id, actorId: buyer });
     expect(stream.getHeaders().type).toBe('image/webp');
