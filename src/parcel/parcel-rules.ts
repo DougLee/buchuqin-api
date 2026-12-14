@@ -100,6 +100,7 @@ export type OrderSnapshot = {
   pickupFields?: Array<{ key: string; label: string; value: string }>;
   packages?: ParcelPackageItem[];
   pickupPhotos?: PickupPhotoItem[];
+  excludedRunnerIds?: string[];
 };
 
 export const ACCEPT_WINDOW_MS = 60 * 60 * 1000;

@@ -298,6 +298,19 @@ describe('校园跑腿核心全链路与权限校验', () => {
     expect(assigned.status).toBe('accepted');
     expect(assigned.runnerId).toBe(runner);
     expect(await db.parcelEvent.count({ where: { orderId: idRoom, kind: 'auto-assign' } })).toBe(1);
+
+    // 买家超时强退后，不应再把同一单自动派回给刚刚失约的同一个专职
+    await db.parcelOrder.update({ where: { id: idRoom }, data: { acceptedAt: new Date(Date.now() - 31 * 60000) } });
+    await orders.mutate(campusId, buyer, idRoom, 'requeue', {});
+    await db.parcelEvent.updateMany({
+      where: { orderId: idRoom, kind: 'buyer-timeout-release' },
+      data: { createdAt: new Date(Date.now() - 20 * 60000) },
+    });
+    await timeouts.sweep(campusId);
+    const afterRequeueSweep = await db.parcelOrder.findUniqueOrThrow({ where: { id: idRoom } });
+    expect(afterRequeueSweep.status).toBe('waiting');
+    expect(afterRequeueSweep.runnerId).toBeNull();
+
     await admin.action(campusId, idRoom, 'ops', { action: 'terminate', reason: '清理' });
     await admin.save(campusId, 'settings', settings, 'ops');
   });
@@ -358,6 +371,14 @@ describe('校园跑腿核心全链路与权限校验', () => {
     expect(hallRow?.packageSizes).toEqual(['small', 'small', 'large']);
 
     await orders.mutate(campusId, runner, id, 'accept', {});
+    // 多件订单补正取件码应同步更新 packages[i].code 与 pickupCode
+    await orders.mutate(campusId, buyer, id, 'correct', {
+      packageCodes: ['11-1-101', '11-1-999', '22-3-305'],
+    });
+    const correctedDetail = await orders.detail(campusId, runner, id);
+    expect(correctedDetail.packages?.map((p) => p.code)).toEqual(['11-1-101', '11-1-999', '22-3-305']);
+    expect(correctedDetail.pickupCode).toContain('11-1-999');
+
     const pOverview = (await photos.upload(runner, id, 'pickup', file)).id;
     const pWay0 = (await photos.upload(runner, id, 'pickup', file)).id;
     const pWay1 = (await photos.upload(runner, id, 'pickup', file)).id;
@@ -397,7 +418,7 @@ describe('校园跑腿核心全链路与权限校验', () => {
     const buyerDetail = await orders.detail(campusId, buyer, id);
     expect(buyerDetail.status).toBe('delivering');
     expect(buyerDetail.packageCount).toBe(3);
-    expect(buyerDetail.packages?.map((p) => p.code)).toEqual(['11-1-101', '11-1-102', '22-3-305']);
+    expect(buyerDetail.packages?.map((p) => p.code)).toEqual(['11-1-101', '11-1-999', '22-3-305']);
     expect(buyerDetail.pickupPhotos).toHaveLength(4);
 
     const adminDetail = await admin.detail(campusId, id);

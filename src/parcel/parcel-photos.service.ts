@@ -70,7 +70,8 @@ export class ParcelPhotosService {
       return await this.db.$transaction(async (tx) => {
         if (orderId) this.assertStageAccess(await lockedOrder(tx, orderId), actorId, stage);
         const count = await tx.parcelPhoto.count({ where: { actorId, orderId, stage } });
-        requireThat(count < 16, '已达到此环节照片上限');
+        const maxPerStage = stage === 'pickup' ? 40 : 16;
+        requireThat(count < maxPerStage, '已达到此环节照片上限');
         return tx.parcelPhoto.create({
           data: { actorId, orderId, stage, storageKey, mime: 'image/webp', content: storageKey ? null : new Uint8Array(webpBuffer) },
           select: { id: true },

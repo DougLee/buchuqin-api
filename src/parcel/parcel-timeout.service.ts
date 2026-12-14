@@ -96,9 +96,11 @@ export class ParcelTimeoutService {
             if (lastRelease && ts.getTime() - lastRelease.createdAt.getTime() < waitMins * 60000) {
               return null;
             }
-            const excluded = new Set(
-              priorEvents.filter((e) => e.kind === 'release' && e.actorId && e.actorId !== 'system').map((e) => e.actorId),
-            );
+            const snap = o.snapshot as unknown as OrderSnapshot;
+            const excluded = new Set([
+              ...(Array.isArray(snap.excludedRunnerIds) ? snap.excludedRunnerIds : []),
+              ...priorEvents.filter((e) => e.kind === 'release' && e.actorId && e.actorId !== 'system').map((e) => e.actorId),
+            ]);
             const candidates = runners.filter((r) => {
               if (!r.userId || r.userId === o.buyerId || excluded.has(r.userId)) return false;
               if (o.mode === 'room' && r.buildingIds?.length && !r.buildingIds.includes(o.buildingId)) {
@@ -123,11 +125,13 @@ export class ParcelTimeoutService {
               _count: { _all: true },
             });
             const loadMap = new Map(loadGroups.map((g) => [g.runnerId || '', g._count._all]));
-            const chosen = eligible
+            const maxConcurrent = s.limit ?? 5;
+            const underLimit = eligible.filter((c) => (loadMap.get(c.userId!) ?? 0) < maxConcurrent);
+            if (!underLimit.length) return null;
+            const chosen = underLimit
               .slice()
               .sort((a, b) => (loadMap.get(a.userId!) ?? 0) - (loadMap.get(b.userId!) ?? 0))[0]!;
 
-            const snap = o.snapshot as unknown as OrderSnapshot;
             const pickupBy = new Date(ts.getTime() + (snap.pickupMinutes ?? 45) * 60000);
             const updated = await tx.parcelOrder.update({
               where: { id },
@@ -196,6 +200,8 @@ export class ParcelTimeoutService {
               where: { orderId: id, kind: 'pickup-timeout-release' },
             });
             if (timeoutCount < MAX_TIMEOUT_RELEASES) {
+              const snap = o.snapshot as unknown as OrderSnapshot;
+              const nextExcluded = [...new Set([...(snap.excludedRunnerIds ?? []), ...(o.runnerId ? [o.runnerId] : [])])];
               await tx.parcelOrder.update({
                 where: { id },
                 data: {
@@ -203,9 +209,10 @@ export class ParcelTimeoutService {
                   runnerId: null,
                   acceptedAt: null,
                   pickupBy: null,
-                  acceptBy: new Date(ts.getTime() + acceptWindowMs(o.snapshot as unknown as OrderSnapshot)),
+                  acceptBy: new Date(ts.getTime() + acceptWindowMs(snap)),
                   codeFailures: 0,
                   codeBlockedUntil: null,
+                  snapshot: { ...snap, excludedRunnerIds: nextExcluded } as unknown as Prisma.InputJsonValue,
                 },
               });
               await event(tx, o, 'system', 'pickup-timeout-release', '原接单人超时未取件，已自动退回抢单大厅');

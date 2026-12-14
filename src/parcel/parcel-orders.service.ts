@@ -547,6 +547,7 @@ export class ParcelOrdersService {
         );
         const prevRunnerId = o.runnerId;
         const nextAcceptBy = new Date(Math.max(o.acceptBy?.getTime() ?? 0, now.getTime() + acceptWindowMs(snap)));
+        const nextExcluded = [...new Set([...(snap.excludedRunnerIds ?? []), ...(prevRunnerId ? [prevRunnerId] : [])])];
         await tx.parcelOrder.update({
           where: { id },
           data: {
@@ -557,6 +558,7 @@ export class ParcelOrdersService {
             acceptBy: nextAcceptBy,
             codeFailures: 0,
             codeBlockedUntil: null,
+            snapshot: { ...snap, excludedRunnerIds: nextExcluded } as unknown as Prisma.InputJsonValue,
           },
         });
         await event(
@@ -582,7 +584,9 @@ export class ParcelOrdersService {
           `今日主动退单已达上限（${RUNNER_DAILY_RELEASE_LIMIT}次），如有异常请反馈问题`,
         );
         const reason = stringValue(body.reason, '退单原因', 200, true) || '跑腿员主动退回大厅';
-        const nextAcceptBy = new Date(Math.max(o.acceptBy?.getTime() ?? 0, now.getTime() + acceptWindowMs(snapshot(o))));
+        const snap = snapshot(o);
+        const nextAcceptBy = new Date(Math.max(o.acceptBy?.getTime() ?? 0, now.getTime() + acceptWindowMs(snap)));
+        const nextExcluded = [...new Set([...(snap.excludedRunnerIds ?? []), userId])];
         await tx.parcelOrder.update({
           where: { id },
           data: {
@@ -593,6 +597,7 @@ export class ParcelOrdersService {
             acceptBy: nextAcceptBy,
             codeFailures: 0,
             codeBlockedUntil: null,
+            snapshot: { ...snap, excludedRunnerIds: nextExcluded } as unknown as Prisma.InputJsonValue,
           },
         });
         await event(tx, o, userId, 'release', reason);
@@ -600,22 +605,47 @@ export class ParcelOrdersService {
       } else if (action === 'correct') {
         requireThat(buyer && ['pending_payment', 'waiting', 'accepted'].includes(o.status), '只能在取件前补正');
         const edits: Prisma.ParcelOrderUpdateInput = {};
-        if (body.pickupFields && typeof body.pickupFields === 'object' && !Array.isArray(body.pickupFields)) {
-          const snap = snapshot(o);
+        const snap = snapshot(o);
+        const prevPackages: ParcelPackageItem[] =
+          Array.isArray(snap.packages) && snap.packages.length
+            ? snap.packages
+            : [{ code: o.pickupCode, size: o.size as Size, fee: o.fee }];
+        const prevFields = Array.isArray(snap.pickupFields) && snap.pickupFields.length
+          ? snap.pickupFields
+          : [{ key: 'pickupCode', label: '取件码', value: o.pickupCode }];
+        let nextSnap: OrderSnapshot | null = null;
+        if (Array.isArray(body.packageCodes) && body.packageCodes.length) {
+          requireThat(body.packageCodes.length === prevPackages.length, '包裹数量与原订单不一致');
+          const nextPackages = prevPackages.map((pkg, idx) => ({
+            ...pkg,
+            code: stringValue((body.packageCodes as unknown[])[idx], `包裹 #${idx + 1} 取件码`, 80),
+          }));
+          const joined = nextPackages.map((p) => p.code).filter(Boolean).join('、').slice(0, 180);
+          const nextFields = prevFields.map((f) => (f.key === 'pickupCode' ? { ...f, value: joined } : f));
+          edits.pickupCode = joined;
+          nextSnap = { ...snap, packages: nextPackages, pickupFields: nextFields };
+        } else if (body.pickupFields && typeof body.pickupFields === 'object' && !Array.isArray(body.pickupFields)) {
           const rawMap = body.pickupFields as Record<string, unknown>;
-          const prev = Array.isArray(snap.pickupFields) && snap.pickupFields.length
-            ? snap.pickupFields
-            : [{ key: 'pickupCode', label: '取件码', value: o.pickupCode }];
-          const nextFields = prev.map((f) => ({
+          const nextFields = prevFields.map((f) => ({
             ...f,
             value: rawMap[f.key] != null ? stringValue(rawMap[f.key], f.label, 180, true) : f.value,
           }));
-          edits.snapshot = { ...snap, pickupFields: nextFields } as unknown as Prisma.InputJsonValue;
           const primary = nextFields.find((f) => f.key === 'pickupCode' && f.value)?.value || nextFields.find((f) => f.value)?.value;
           if (primary != null) edits.pickupCode = primary;
+          const nextPackages =
+            prevPackages.length === 1 && primary != null
+              ? [{ ...prevPackages[0]!, code: primary.slice(0, 80) }]
+              : prevPackages;
+          nextSnap = { ...snap, packages: nextPackages, pickupFields: nextFields };
         } else if (body.pickupCode != null) {
-          edits.pickupCode = stringValue(body.pickupCode, '取件码');
+          const nextCode = stringValue(body.pickupCode, '取件码');
+          edits.pickupCode = nextCode;
+          const nextFields = prevFields.map((f) => (f.key === 'pickupCode' ? { ...f, value: nextCode } : f));
+          const nextPackages =
+            prevPackages.length === 1 ? [{ ...prevPackages[0]!, code: nextCode.slice(0, 80) }] : prevPackages;
+          nextSnap = { ...snap, packages: nextPackages, pickupFields: nextFields };
         }
+        if (nextSnap) edits.snapshot = nextSnap as unknown as Prisma.InputJsonValue;
         if (body.pickupName != null) edits.pickupName = stringValue(body.pickupName, '取件人姓名', 80);
         if (body.pickupPhone != null) edits.pickupPhone = phone(body.pickupPhone, '取件电话');
         if (body.contactName != null) edits.contactName = stringValue(body.contactName, '收货联系人', 80);
