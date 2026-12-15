@@ -258,14 +258,22 @@ export abstract class ParcelLedger extends ParcelCouponService {
         )
       : new Map<string, { id: string; period: string; status: string }>();
     const all = [
-      ...activeOrders.map((o) => ({
-        id: 'est:' + o.id,
-        orderId: o.id,
-        amount: o.reward,
-        status: 'estimated',
-        billPeriod: null,
-        createdAt: o.acceptedAt ?? o.createdAt,
-      })),
+      ...activeOrders.map((o) => {
+        const snap = (o.snapshot && typeof o.snapshot === 'object' ? o.snapshot : {}) as { packages?: unknown[] };
+        return {
+          id: 'est:' + o.id,
+          orderId: o.id,
+          amount: o.reward,
+          status: 'estimated',
+          billPeriod: null,
+          createdAt: o.acceptedAt ?? o.createdAt,
+          stationName: o.stationName,
+          buildingName: o.buildingName,
+          mode: o.mode,
+          size: o.size,
+          packageCount: Array.isArray(snap.packages) && snap.packages.length ? snap.packages.length : 1,
+        };
+      }),
       ...postings.map((row) => {
         const bill = row.billId ? billMap.get(row.billId) : undefined;
         return {
@@ -275,12 +283,37 @@ export abstract class ParcelLedger extends ParcelCouponService {
           status: bill?.status === 'paid' ? 'paid' : row.billId ? 'billed' : 'pending',
           billPeriod: bill?.period ?? null,
           createdAt: row.createdAt,
+          stationName: '' as string,
+          buildingName: '' as string,
+          mode: '' as string,
+          size: '' as string,
+          packageCount: 1,
         };
       }),
     ];
+    const slice = all.slice((p - 1) * pageSize, p * pageSize);
+    const missingOrderIds = [...new Set(slice.filter((item) => !item.stationName).map((item) => item.orderId))];
+    if (missingOrderIds.length) {
+      const orderRows = await this.db.parcelOrder.findMany({
+        where: { id: { in: missingOrderIds } },
+        select: { id: true, stationName: true, buildingName: true, mode: true, size: true, snapshot: true },
+      });
+      const orderMap = new Map(orderRows.map((o) => [o.id, o]));
+      for (const item of slice) {
+        if (item.stationName) continue;
+        const o = orderMap.get(item.orderId);
+        if (!o) continue;
+        const snap = (o.snapshot && typeof o.snapshot === 'object' ? o.snapshot : {}) as { packages?: unknown[] };
+        item.stationName = o.stationName;
+        item.buildingName = o.buildingName;
+        item.mode = o.mode;
+        item.size = o.size;
+        item.packageCount = Array.isArray(snap.packages) && snap.packages.length ? snap.packages.length : 1;
+      }
+    }
     return {
       summary,
-      list: all.slice((p - 1) * pageSize, p * pageSize),
+      list: slice,
       total: all.length,
       page: p,
       pageSize,
