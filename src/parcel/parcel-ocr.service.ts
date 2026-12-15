@@ -5,6 +5,7 @@ import sharp from 'sharp';
 export interface PickupOcrResult {
   available: boolean;
   pickupCode: string;
+  pickupCodes: string[];
   phoneTail: string;
   phone: string;
   message?: string;
@@ -64,6 +65,7 @@ function isLikelyDateOrYear(token: string) {
  */
 export function extractPickupFields(lines: string[]): {
   pickupCode: string;
+  pickupCodes: string[];
   phoneTail: string;
   phone: string;
 } {
@@ -89,47 +91,45 @@ export function extractPickupFields(lines: string[]): {
     if (maskedMatch) phoneTail = maskedMatch[1];
   }
 
-  let pickupCode = '';
+  const codes: string[] = [];
+  const pushCode = (candidate: string) => {
+    const c = candidate.trim();
+    if (!c || isLikelyDateOrYear(c) || c === phone || codes.includes(c) || codes.length >= 10) return;
+    codes.push(c);
+  };
 
   // 1. Explicit label near pickup code (same line or immediate next line)
-  for (let i = 0; i < cleaned.length && !pickupCode; i++) {
+  for (let i = 0; i < cleaned.length; i++) {
     const line = cleaned[i];
     const inline = line.match(
       /(?:取件码|取货码|提货码|取件号|货架号|开箱码|取件密码|凭码)[为是：:\s【\[]*([A-Za-z0-9][A-Za-z0-9-]{2,19})/,
     );
-    if (inline && !isLikelyDateOrYear(inline[1])) {
-      pickupCode = inline[1];
-      break;
+    if (inline) {
+      pushCode(inline[1]);
+      continue;
     }
     if (/(?:取件码|取货码|提货码|开箱码|取件号)$/.test(line) && cleaned[i + 1]) {
       const next = cleaned[i + 1].match(/^([A-Za-z0-9][A-Za-z0-9-]{2,19})$/);
-      if (next && !isLikelyDateOrYear(next[1])) {
-        pickupCode = next[1];
-        break;
-      }
+      if (next) pushCode(next[1]);
     }
   }
 
-  // 2. Hyphenated Cainiao / station shelf code (e.g. 14-3-2085, A1-2-304, 12-408)
-  if (!pickupCode) {
-    const shelf = joined.match(
-      /(?<![A-Za-z0-9-])([A-Za-z]?\d{1,3}-\d{1,3}-\d{1,6}|[A-Za-z]?\d{1,3}-\d{3,6})(?![A-Za-z0-9-])/,
-    );
-    if (shelf) pickupCode = shelf[1];
+  // 2. All hyphenated Cainiao / station shelf codes (e.g. 14-3-2085, A1-2-304, 12-408)
+  for (const shelf of joined.matchAll(
+    /(?<![A-Za-z0-9-])([A-Za-z]?\d{1,3}-\d{1,3}-\d{1,6}|[A-Za-z]?\d{1,3}-\d{3,6})(?![A-Za-z0-9-])/g,
+  )) {
+    pushCode(shelf[1]);
   }
 
-  // 3. Standalone 6-8 digit locker code (excluding full phone numbers & dates)
-  if (!pickupCode) {
+  // 3. Standalone 6-8 digit locker codes (excluding full phone numbers & dates)
+  if (!codes.length) {
     for (const line of cleaned) {
       const m = line.match(/(?<!\d)(\d{6,8})(?!\d)/);
-      if (m && !isLikelyDateOrYear(m[1]) && m[1] !== phone) {
-        pickupCode = m[1];
-        break;
-      }
+      if (m) pushCode(m[1]);
     }
   }
 
-  return { pickupCode, phoneTail, phone };
+  return { pickupCode: codes[0] || '', pickupCodes: codes, phoneTail, phone };
 }
 
 @Injectable()
@@ -155,6 +155,7 @@ export class ParcelOcrService {
       return {
         available: false,
         pickupCode: '',
+        pickupCodes: [],
         phoneTail: '',
         phone: '',
         message: '未配置识别服务，请手动核对填写',
@@ -211,6 +212,7 @@ export class ParcelOcrService {
         return {
           available: false,
           pickupCode: '',
+          pickupCodes: [],
           phoneTail: '',
           phone: '',
           message: '暂未识别出取件信息，请手动核对填写',
@@ -233,6 +235,7 @@ export class ParcelOcrService {
       return {
         available: false,
         pickupCode: '',
+        pickupCodes: [],
         phoneTail: '',
         phone: '',
         message: '图片识别超时，请手动核对填写',

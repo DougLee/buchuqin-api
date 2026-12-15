@@ -16,6 +16,7 @@ import {
   acceptWindowMs,
   activeStatuses,
   buyerInterventionMs,
+  maskContactName,
   normalizeStationFields,
   requireThat,
   settingsOf,
@@ -173,6 +174,14 @@ export class ParcelOrdersService {
       if (packages.length === 1 && !packages[0]!.code && primaryCode) {
         packages[0]!.code = primaryCode;
       }
+      const rawShots = Array.isArray(body.pickupScreenshots)
+        ? body.pickupScreenshots
+            .map((v) => stringValue(v, '取件截图', 120, true))
+            .filter(Boolean)
+        : [];
+      const singleShot = body.pickupScreenshot ? stringValue(body.pickupScreenshot, '取件截图') : '';
+      const screenshotIds = [...new Set([...(rawShots.length ? rawShots : singleShot ? [singleShot] : [])])];
+      requireThat(screenshotIds.length <= 10, '最多上传 10 张取件截图');
       const order = await tx.parcelOrder.create({
         data: {
           requestId,
@@ -190,7 +199,7 @@ export class ParcelOrdersService {
           pickupCode: primaryCode,
           pickupName: stringValue(body.pickupName, '取件人姓名', 80, true),
           pickupPhone: phone(body.pickupPhone, '取件手机号', true),
-          pickupScreenshot: body.pickupScreenshot ? stringValue(body.pickupScreenshot, '取件截图') : null,
+          pickupScreenshot: screenshotIds[0] || null,
           contactName: stringValue(body.contactName, '收货联系人', 80),
           contactPhone: phone(body.contactPhone, '收货电话'),
           floor: q.mode === 'room' ? stringValue(typeof body.floor === 'number' ? String(body.floor) : body.floor, '楼层', 20) : '',
@@ -201,6 +210,7 @@ export class ParcelOrdersService {
           snapshot: {
             ...q.snapshot,
             packages,
+            ...(screenshotIds.length ? { pickupScreenshots: screenshotIds } : {}),
             originalDiscount: c.discount,
             pickupFields,
             ...(couponId ? { campusCouponBps: c.campusCouponBps, platformCouponBps: c.platformCouponBps } : {}),
@@ -212,12 +222,12 @@ export class ParcelOrdersService {
           acceptBy: free ? new Date(now.getTime() + acceptWindowMs(q.snapshot)) : null,
         },
       });
-      if (order.pickupScreenshot) {
+      if (screenshotIds.length) {
         const claimed = await tx.parcelPhoto.updateMany({
-          where: { id: order.pickupScreenshot, actorId: buyerId, stage: 'screenshot', orderId: null },
+          where: { id: { in: screenshotIds }, actorId: buyerId, stage: 'screenshot', orderId: null },
           data: { orderId: order.id },
         });
-        requireThat(claimed.count, '取件截图不可用');
+        requireThat(claimed.count === screenshotIds.length, '取件截图不可用');
       }
       await this.finance.lockCoupon(tx, order);
       if (free) await this.finance.activateCoupon(tx, order);
@@ -381,7 +391,7 @@ export class ParcelOrdersService {
 
     const financeVisible = buyer || runner;
     const canReadAddress = buyer || (runner && live);
-    const [refunds, cfg, campus, buyerGzh, runnerUser] = await Promise.all([
+    const [refunds, cfg, campus, buyerGzh, runnerUser, runnerPosting] = await Promise.all([
       buyer
         ? this.db.parcelRefundLine.findMany({ where: { orderId: o.id }, select: { amount: true, status: true }, orderBy: { createdAt: 'asc' } })
         : Promise.resolve(undefined),
@@ -399,6 +409,25 @@ export class ParcelOrdersService {
             select: { nickname: true, phone: true, verifiedPhone: true },
           })
         : Promise.resolve(null),
+      runner && o.status === 'completed'
+        ? this.db.parcelPosting
+            .findFirst({
+              where: { orderId: o.id, role: 'runner', payee: userId },
+              select: { billId: true },
+            })
+            .then(async (p) => {
+              if (!p || !p.billId) return { status: 'pending' as const, billPeriod: null };
+              const bill = await this.db.parcelBill.findUnique({
+                where: { id: p.billId },
+                select: { period: true, status: true },
+              });
+              return {
+                status: (bill?.status === 'paid' ? 'paid' : 'billed') as 'paid' | 'billed',
+                billPeriod: bill?.period ?? null,
+              };
+            })
+            .catch(() => undefined)
+        : Promise.resolve(undefined),
     ]);
 
     const storedFields = Array.isArray(snap.pickupFields) && snap.pickupFields.length
@@ -415,6 +444,12 @@ export class ParcelOrdersService {
         ? snap.pickupPhotos
         : o.pickupPhoto
           ? [{ kind: 'overview', photoId: o.pickupPhoto, label: '取件照' }]
+          : [];
+    const storedScreenshots: string[] =
+      Array.isArray(snap.pickupScreenshots) && snap.pickupScreenshots.length
+        ? snap.pickupScreenshots
+        : o.pickupScreenshot
+          ? [o.pickupScreenshot]
           : [];
     const opsEvent = [...o.events]
       .reverse()
@@ -443,6 +478,9 @@ export class ParcelOrdersService {
         ? {
             buyerId: buyer ? userId : undefined,
             runnerId: runner ? userId : undefined,
+            contactMask: maskContactName(o.contactName),
+            packageSpecs: storedPackages.map(({ size, fee }) => ({ size, fee })),
+            settlement: runnerPosting,
             issueStatus: o.issueStatus,
             issueReason: o.issueReason,
             adminReply: opsEvent ? { kind: opsEvent.kind, note: opsEvent.note, createdAt: opsEvent.createdAt } : undefined,
@@ -467,6 +505,7 @@ export class ParcelOrdersService {
             pickupName: o.pickupName,
             pickupPhone: o.pickupPhone,
             pickupScreenshot: o.pickupScreenshot,
+            pickupScreenshots: storedScreenshots,
             pickupPhoto: o.pickupPhoto,
             pickupPhotos: storedPickupPhotos,
             deliveryPhoto: o.deliveryPhoto,
@@ -645,12 +684,22 @@ export class ParcelOrdersService {
             prevPackages.length === 1 ? [{ ...prevPackages[0]!, code: nextCode.slice(0, 80) }] : prevPackages;
           nextSnap = { ...snap, packages: nextPackages, pickupFields: nextFields };
         }
-        if (nextSnap) edits.snapshot = nextSnap as unknown as Prisma.InputJsonValue;
         if (body.pickupName != null) edits.pickupName = stringValue(body.pickupName, '取件人姓名', 80);
         if (body.pickupPhone != null) edits.pickupPhone = phone(body.pickupPhone, '取件电话');
         if (body.contactName != null) edits.contactName = stringValue(body.contactName, '收货联系人', 80);
         if (body.contactPhone != null) edits.contactPhone = phone(body.contactPhone, '收货电话');
-        if (body.pickupScreenshot) edits.pickupScreenshot = await this.photo(tx, o, userId, 'screenshot', body.pickupScreenshot);
+        if (body.pickupScreenshot) {
+          const newShot = await this.photo(tx, o, userId, 'screenshot', body.pickupScreenshot);
+          edits.pickupScreenshot = newShot;
+          const prevShots = Array.isArray(snap.pickupScreenshots) && snap.pickupScreenshots.length
+            ? snap.pickupScreenshots
+            : o.pickupScreenshot
+              ? [o.pickupScreenshot]
+              : [];
+          const nextShots = [...new Set([...prevShots, newShot])].slice(-10);
+          nextSnap = { ...(nextSnap ?? snap), pickupScreenshots: nextShots };
+        }
+        if (nextSnap) edits.snapshot = nextSnap as unknown as Prisma.InputJsonValue;
         requireThat(Object.keys(edits).length, '请填写补正信息');
         await tx.parcelOrder.update({ where: { id }, data: edits });
       } else if (action === 'pickup' || action === 'deliver') {

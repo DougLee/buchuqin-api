@@ -142,6 +142,7 @@ export class ParcelAdminService {
       pickupFields?: Array<{ key: string; label: string; value: string }>;
       packages?: Array<{ code: string; size: string; fee: number }>;
       pickupPhotos?: Array<{ kind: string; photoId: string; packageIndex?: number; label?: string }>;
+      pickupScreenshots?: string[];
     };
     const pickupFields = Array.isArray(snap.pickupFields) && snap.pickupFields.length
       ? snap.pickupFields
@@ -150,12 +151,18 @@ export class ParcelAdminService {
         : [];
     const packages = Array.isArray(snap.packages) && snap.packages.length ? snap.packages : [{ code: o.pickupCode, size: o.size, fee: o.fee }];
     const pickupPhotos = Array.isArray(snap.pickupPhotos) && snap.pickupPhotos.length ? snap.pickupPhotos : [];
+    const pickupScreenshots = Array.isArray(snap.pickupScreenshots) && snap.pickupScreenshots.length
+      ? snap.pickupScreenshots
+      : o.pickupScreenshot
+        ? [o.pickupScreenshot]
+        : [];
     return {
       ...o,
       pickupFields,
       packages,
       packageCount: packages.length,
       pickupPhotos,
+      pickupScreenshots,
       events: o.events.map((e) => ({ ...e, actorName: names.get(e.actorId) || e.actorId })),
       buyerName: names.get(o.buyerId) || o.buyerId,
       runnerName: o.runnerId ? names.get(o.runnerId) || o.runnerId : null,

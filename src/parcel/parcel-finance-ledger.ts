@@ -2,6 +2,7 @@ import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { ParcelOrder, Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { ParcelCouponService, fields } from './parcel-finance-coupons';
+import { maskContactName } from './parcel-rules';
 
 type Tx = Prisma.TransactionClient;
 type Net = { runner: number; station: number; campus: number; platform: number };
@@ -263,6 +264,7 @@ export abstract class ParcelLedger extends ParcelCouponService {
         return {
           id: 'est:' + o.id,
           orderId: o.id,
+          shortNo: o.id.slice(-6).toUpperCase(),
           amount: o.reward,
           status: 'estimated',
           billPeriod: null,
@@ -272,6 +274,7 @@ export abstract class ParcelLedger extends ParcelCouponService {
           mode: o.mode,
           size: o.size,
           packageCount: Array.isArray(snap.packages) && snap.packages.length ? snap.packages.length : 1,
+          contactMask: maskContactName(o.contactName),
         };
       }),
       ...postings.map((row) => {
@@ -279,6 +282,7 @@ export abstract class ParcelLedger extends ParcelCouponService {
         return {
           id: row.id,
           orderId: row.orderId,
+          shortNo: row.orderId.slice(-6).toUpperCase(),
           amount: row.amount,
           status: bill?.status === 'paid' ? 'paid' : row.billId ? 'billed' : 'pending',
           billPeriod: bill?.period ?? null,
@@ -288,6 +292,7 @@ export abstract class ParcelLedger extends ParcelCouponService {
           mode: '' as string,
           size: '' as string,
           packageCount: 1,
+          contactMask: '' as string,
         };
       }),
     ];
@@ -296,7 +301,7 @@ export abstract class ParcelLedger extends ParcelCouponService {
     if (missingOrderIds.length) {
       const orderRows = await this.db.parcelOrder.findMany({
         where: { id: { in: missingOrderIds } },
-        select: { id: true, stationName: true, buildingName: true, mode: true, size: true, snapshot: true },
+        select: { id: true, stationName: true, buildingName: true, mode: true, size: true, contactName: true, snapshot: true },
       });
       const orderMap = new Map(orderRows.map((o) => [o.id, o]));
       for (const item of slice) {
@@ -309,6 +314,7 @@ export abstract class ParcelLedger extends ParcelCouponService {
         item.mode = o.mode;
         item.size = o.size;
         item.packageCount = Array.isArray(snap.packages) && snap.packages.length ? snap.packages.length : 1;
+        item.contactMask = maskContactName(o.contactName);
       }
     }
     return {

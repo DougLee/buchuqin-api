@@ -100,7 +100,15 @@ export type OrderSnapshot = {
   pickupFields?: Array<{ key: string; label: string; value: string }>;
   packages?: ParcelPackageItem[];
   pickupPhotos?: PickupPhotoItem[];
+  pickupScreenshots?: string[];
   excludedRunnerIds?: string[];
+}
+
+export function maskContactName(name?: string | null): string {
+  const s = (name || '').trim();
+  if (!s) return '';
+  if (/^[\u4e00-\u9fa5]/.test(s)) return `${s[0]}同学`;
+  return `${s[0]}*`;
 };
 
 export const ACCEPT_WINDOW_MS = 60 * 60 * 1000;

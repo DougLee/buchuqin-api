@@ -8,6 +8,7 @@ describe('跑腿取件截图 OCR 字段提取', () => {
     ]);
     expect(res).toEqual({
       pickupCode: '14-3-2085',
+      pickupCodes: ['14-3-2085'],
       phoneTail: '3728',
       phone: '',
     });
@@ -22,6 +23,7 @@ describe('跑腿取件截图 OCR 字段提取', () => {
     ]);
     expect(res).toEqual({
       pickupCode: '882941',
+      pickupCodes: ['882941'],
       phoneTail: '3728',
       phone: '',
     });
@@ -35,8 +37,21 @@ describe('跑腿取件截图 OCR 字段提取', () => {
     ]);
     expect(res).toEqual({
       pickupCode: 'A12-3-408',
+      pickupCodes: ['A12-3-408'],
       phoneTail: '8999',
       phone: '13800138999',
     });
+  });
+
+  it('单张菜鸟多包裹截图一次提取全部去重取件码', () => {
+    const res = extractPickupFields([
+      '菜鸟南门驿站 待取件(3)',
+      '14-2-109 韵达快递',
+      '14-5-612 中通快递',
+      'A03-1-88 圆通快递',
+      '14-2-109',
+    ]);
+    expect(res.pickupCode).toBe('14-2-109');
+    expect(res.pickupCodes).toEqual(['14-2-109', '14-5-612', 'A03-1-88']);
   });
 });
