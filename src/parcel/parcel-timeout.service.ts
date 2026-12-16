@@ -75,6 +75,13 @@ export class ParcelTimeoutService {
       });
       if (!due.length) continue;
 
+      const buildingRows = await this.db.building.findMany({
+        where: { campusId: cfg.campusId },
+        select: { id: true, gender: true },
+      });
+      const buildingGenderMap = new Map(buildingRows.map((b) => [b.id, b.gender || 'mixed']));
+      const anyRunnerHasGender = runners.some((r) => r.gender === 'male' || r.gender === 'female');
+
       for (const { id } of due) {
         try {
           const outcome = await this.db.$transaction(async (tx) => {
@@ -101,10 +108,18 @@ export class ParcelTimeoutService {
               ...(Array.isArray(snap.excludedRunnerIds) ? snap.excludedRunnerIds : []),
               ...priorEvents.filter((e) => e.kind === 'release' && e.actorId && e.actorId !== 'system').map((e) => e.actorId),
             ]);
+            const bGender = buildingGenderMap.get(o.buildingId) || 'mixed';
             const candidates = runners.filter((r) => {
               if (!r.userId || r.userId === o.buyerId || excluded.has(r.userId)) return false;
+              // 专职人员若分配了楼栋，则仅可接这些楼栋的送到寝室订单
               if (o.mode === 'room' && r.buildingIds?.length && !r.buildingIds.includes(o.buildingId)) {
                 return false;
+              }
+              // 按楼栋性别匹配专职人员性别（男栋→男专职，女栋→女专职，混合栋不限）
+              if (bGender === 'male' || bGender === 'female') {
+                if (o.mode === 'room' || anyRunnerHasGender) {
+                  if (r.gender !== bGender) return false;
+                }
               }
               return true;
             });

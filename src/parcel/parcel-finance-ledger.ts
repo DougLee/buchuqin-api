@@ -64,7 +64,7 @@ export abstract class ParcelLedger extends ParcelCouponService {
     const snap = fields(order.snapshot);
     const split = fields(snap.split);
     const targets: Net = {
-      runner: order.runnerId ? Number(split.runner ?? order.reward) : 0,
+      runner: order.runnerId ? Number(split.runner ?? Math.max(0, order.reward - (order.tip ?? 0))) + (order.tip ?? 0) : 0,
       station: Number(split.station ?? 0),
       campus: Number(split.campus ?? 0),
       platform: Number(split.platform ?? 0),

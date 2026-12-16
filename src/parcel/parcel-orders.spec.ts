@@ -428,6 +428,136 @@ describe('校园跑腿核心全链路与权限校验', () => {
     await admin.action(campusId, id, 'ops', { action: 'terminate', reason: '清理' });
   });
 
+  it('加急配送费每单固定计收、券仅抵扣基础费、100%归跑腿员且大厅置顶，大厅三态tab正常脱敏', async () => {
+    await admin.save(campusId, 'settings', { ...settings, urgentFee: 200 }, 'ops');
+    const c = await finance.claim(buyer, campusId, couponTemplate); // 600分全额券
+    const items = [
+      { size: 'small' as const, code: 'U-001' },
+      { size: 'small' as const, code: 'U-002' },
+    ];
+    // 基础费 400 + 加急 200；券只能抵扣基础费 400，仍需实付 200 加急费
+    const q = await orders.quote(campusId, buyer, {
+      stationId: 's1',
+      buildingId,
+      mode: 'downstairs',
+      items,
+      urgent: true,
+      couponId: c.id,
+    });
+    expect(q.fee).toBe(400);
+    expect(q.urgent).toBe(true);
+    expect(q.urgentFee).toBe(200);
+    expect(q.discount).toBe(400);
+    expect(q.payable).toBe(200);
+
+    const created = await orders.create(campusId, buyer, {
+      ...base('downstairs'),
+      quotedFee: 400,
+      quotedUrgentFee: 200,
+      items,
+      urgent: true,
+      couponId: c.id,
+    });
+    const urgentId = String(created.id);
+    // 实付 200 > 0，创建后为待支付（非免支付）
+    expect(created.status).toBe('pending_payment');
+    expect(created.tip).toBe(200);
+    // 基础跑腿分成 400*70% = 280，加上 100% 加急费 200 = 480
+    expect(created.reward).toBe(480);
+
+    // 模拟支付成功进入大厅，同时建一笔普通免支付单对比排序
+    await db.parcelOrder.update({
+      where: { id: urgentId },
+      data: { status: 'waiting', effectiveAt: new Date(), acceptBy: new Date(Date.now() + 3600000) },
+    });
+    const normal = await free('downstairs');
+    const normalId = String(normal.id);
+
+    const waitingHall = await orders.hall(campusId, runner, { tab: 'waiting' });
+    expect(waitingHall.list.findIndex((o) => o.id === urgentId)).toBeLessThan(
+      waitingHall.list.findIndex((o) => o.id === normalId),
+    );
+
+    // 接单、取件、交付、完结 → 跑腿员入账应含 100% 加急费（480分）
+    await orders.mutate(campusId, runner, urgentId, 'accept', {});
+    const hallAll = await orders.hall(campusId, outsider, { tab: 'all' });
+    const waitingIdx = hallAll.list.findIndex((o) => o.id === normalId);
+    const takenIdx = hallAll.list.findIndex((o) => o.id === urgentId);
+    expect(waitingIdx).toBeGreaterThanOrEqual(0);
+    expect(takenIdx).toBeGreaterThan(waitingIdx);
+    const takenRow = hallAll.list[takenIdx]!;
+    expect(takenRow.taken).toBe(true);
+    expect(takenRow.canAccept).toBe(false);
+    expect(takenRow.actions).toEqual([]);
+    expect(takenRow).not.toHaveProperty('pickupCode');
+    expect(takenRow).not.toHaveProperty('room');
+
+    const acceptedOnly = await orders.hall(campusId, outsider, { tab: 'accepted' });
+    expect(acceptedOnly.list.some((o) => o.id === urgentId)).toBe(true);
+    expect(acceptedOnly.list.every((o) => o.taken === true)).toBe(true);
+
+    const pO = (await photos.upload(runner, urgentId, 'pickup', file)).id;
+    const pW0 = (await photos.upload(runner, urgentId, 'pickup', file)).id;
+    const pW1 = (await photos.upload(runner, urgentId, 'pickup', file)).id;
+    await orders.mutate(campusId, runner, urgentId, 'pickup', {
+      photos: [
+        { kind: 'overview', photoId: pO },
+        { kind: 'waybill', photoId: pW0, packageIndex: 0 },
+        { kind: 'waybill', photoId: pW1, packageIndex: 1 },
+      ],
+    });
+    const pD = (await photos.upload(runner, urgentId, 'delivery', file)).id;
+    await orders.mutate(campusId, runner, urgentId, 'deliver', { photo: pD });
+    await orders.mutate(campusId, buyer, urgentId, 'confirm', {});
+    expect(await db.parcelPosting.count({ where: { orderId: urgentId, role: 'runner', payee: runner, amount: 480 } })).toBe(1);
+
+    await orders.mutate(campusId, buyer, normalId, 'cancel', {});
+    await admin.save(campusId, 'settings', settings, 'ops');
+  });
+
+  it('专职人员按性别和负责楼栋匹配自动派单（男栋派男专职、女栋派女专职、限定楼栋仅派本楼寝室单）', async () => {
+    const maleBld = campusId + '-male-b';
+    const femaleBld = campusId + '-female-b';
+    await db.building.createMany({
+      data: [
+        { id: maleBld, name: '男生1栋', campusId, gender: 'male' },
+        { id: femaleBld, name: '女生2栋', campusId, gender: 'female' },
+      ],
+    });
+    const runnerUser = await db.user.findUniqueOrThrow({ where: { id: runner }, select: { phone: true } });
+    const outsiderUser = await db.user.findUniqueOrThrow({ where: { id: outsider }, select: { phone: true } });
+    await admin.save(
+      campusId,
+      'settings',
+      {
+        ...settings,
+        autoAssignMinutes: 10,
+        dedicatedRunners: [
+          { phone: runnerUser.phone, gender: 'male', enabled: true, buildingIds: [maleBld] },
+          { phone: outsiderUser.phone, gender: 'female', enabled: true, buildingIds: [femaleBld] },
+        ],
+      },
+      'ops',
+    );
+    const c1 = await finance.claim(buyer, campusId, couponTemplate);
+    const maleOrder = await orders.create(campusId, buyer, { ...base('room'), buildingId: maleBld, couponId: c1.id });
+    const c2 = await finance.claim(buyer, campusId, couponTemplate);
+    const femaleOrder = await orders.create(campusId, buyer, { ...base('room'), buildingId: femaleBld, couponId: c2.id });
+    await db.parcelOrder.updateMany({
+      where: { id: { in: [String(maleOrder.id), String(femaleOrder.id)] } },
+      data: { effectiveAt: new Date(Date.now() - 15 * 60000) },
+    });
+    await timeouts.sweep(campusId);
+    const mAfter = await db.parcelOrder.findUniqueOrThrow({ where: { id: String(maleOrder.id) } });
+    const fAfter = await db.parcelOrder.findUniqueOrThrow({ where: { id: String(femaleOrder.id) } });
+    expect(mAfter.runnerId).toBe(runner);
+    expect(fAfter.runnerId).toBe(outsider);
+
+    await admin.action(campusId, String(maleOrder.id), 'ops', { action: 'terminate', reason: '清理' });
+    await admin.action(campusId, String(femaleOrder.id), 'ops', { action: 'terminate', reason: '清理' });
+    await admin.save(campusId, 'settings', settings, 'ops');
+  });
+
   afterAll(async () => {
     const where = { campusId };
     const ids = (await db.parcelOrder.findMany({ where, select: { id: true } })).map((o) => o.id);

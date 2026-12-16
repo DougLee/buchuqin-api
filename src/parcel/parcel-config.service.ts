@@ -36,7 +36,7 @@ export class ParcelConfigService {
       this.db.parcelConfig.findUnique({ where: { campusId } }),
       this.db.building.findMany({
         where: { campusId, status: 'active' },
-        select: { id: true, name: true },
+        select: { id: true, name: true, gender: true },
       }),
     ]);
     const s = normalizeSettings(settingsOf(row));
@@ -97,6 +97,7 @@ export class ParcelConfigService {
           userId: user.id,
           name: user.nickname?.trim() || phoneStr || user.id,
           phone: user.verifiedPhone || user.phone || phoneStr,
+          gender: r.gender === 'male' || r.gender === 'female' ? r.gender : '',
           enabled: r.enabled !== false,
           buildingIds: r.buildingIds ?? [],
         });
@@ -182,7 +183,7 @@ export class ParcelConfigService {
       open: enabled && s.open !== false && stations.length > 0,
       waitingCount,
       maxReward,
-      service: { stations, buildings: choices, prices: enabled ? s.prices : {} },
+      service: { stations, buildings: choices, prices: enabled ? s.prices : {}, urgentFee: enabled ? Math.max(0, Math.round(s.urgentFee ?? 0)) : 0 },
       verified:
         !!user?.phoneVerifiedAt &&
         user.phoneVerificationSource === 'wechat' &&
@@ -200,7 +201,7 @@ export class ParcelConfigService {
     const mode = body.mode as Mode;
     requireThat(modes.includes(mode), '请选择配送方式');
     const rawItems = Array.isArray(body.items) ? body.items : null;
-    const itemSpecs: Array<{ size: Size; code: string }> = [];
+    const itemSpecs: Array<{ size: Size; code: string; screenshotId?: string }> = [];
     if (rawItems && rawItems.length > 0) {
       requireThat(rawItems.length <= MAX_PACKAGES_PER_ORDER, `每单最多支持 ${MAX_PACKAGES_PER_ORDER} 个取件码`);
       for (const raw of rawItems) {
@@ -208,7 +209,8 @@ export class ParcelConfigService {
         const itemSize = entry.size as Size;
         requireThat(sizes.includes(itemSize), '请为每个包裹选择规格');
         const itemCode = typeof entry.code === 'string' ? entry.code.trim().slice(0, 80) : '';
-        itemSpecs.push({ size: itemSize, code: itemCode });
+        const itemShot = typeof entry.screenshotId === 'string' ? entry.screenshotId.trim().slice(0, 120) : '';
+        itemSpecs.push({ size: itemSize, code: itemCode, ...(itemShot ? { screenshotId: itemShot } : {}) });
       }
     } else {
       const size = body.size as Size;
@@ -229,8 +231,12 @@ export class ParcelConfigService {
       code: it.code,
       size: it.size,
       fee: s.prices[it.size][mode],
+      ...(it.screenshotId ? { screenshotId: it.screenshotId } : {}),
     }));
     const fee = packages.reduce((sum, it) => sum + it.fee, 0);
+    const configuredUrgentFee = Math.max(0, Math.round(s.urgentFee ?? 0));
+    const urgent = body.urgent === true && configuredUrgentFee > 0;
+    const urgentFee = urgent ? configuredUrgentFee : 0;
     const sizeRank: Record<Size, number> = { small: 1, medium: 2, large: 3 };
     const primarySize = packages.reduce<Size>((best, it) => (sizeRank[it.size] > sizeRank[best] ? it.size : best), packages[0]!.size);
     const split = computeSplit(fee, resolveSplitRules(p));
@@ -241,6 +247,8 @@ export class ParcelConfigService {
       size: primarySize,
       mode,
       fee,
+      urgent,
+      urgentFee,
       packages,
       snapshot: {
         split,
@@ -254,6 +262,8 @@ export class ParcelConfigService {
         originalMode: mode,
         originalDiscount: 0,
         originalPoint: point,
+        urgent,
+        urgentFee,
         packages,
       },
     };

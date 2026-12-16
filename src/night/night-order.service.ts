@@ -573,6 +573,71 @@ export class NightOrderService implements NightPaymentHandler {
     return { items: rows.map(row => this.orderView(row)), total, ...paging };
   }
 
+  async sharedOrder(viewerCampusId: string, id: string) {
+    const storeInclude = {
+      store: {
+        select: {
+          id: true,
+          campusId: true,
+          building: { select: { name: true } },
+          campus: { select: { id: true, name: true, organizationId: true } },
+        },
+      },
+    } as const;
+    const order =
+      (await this.db.nightOrder.findUnique({ where: { id }, include: storeInclude })) ??
+      (await this.db.nightOrder.findUnique({ where: { orderNo: id }, include: storeInclude }));
+    if (!order) throw new NotFoundException('订单不存在');
+    const viewerCampus = await this.db.campus.findUnique({
+      where: { id: viewerCampusId },
+      select: { id: true, organizationId: true },
+    });
+    const orderOrgId = order.store?.campus?.organizationId;
+    if (orderOrgId && viewerCampus?.organizationId && orderOrgId !== viewerCampus.organizationId) {
+      throw new NotFoundException('订单不存在');
+    }
+    const rawItems = (Array.isArray(order.items) ? order.items : []) as Array<{
+      productId?: string;
+      name?: string;
+      price?: number;
+      quantity?: number;
+      image?: string;
+    }>;
+    const pids = [...new Set(rawItems.map((i) => i.productId).filter((x): x is string => !!x))];
+    const products = pids.length
+      ? await this.db.product.findMany({ where: { id: { in: pids } }, select: { id: true, image: true, subtitle: true } })
+      : [];
+    const prodMap = new Map(products.map((p) => [p.id, p]));
+    const items = rawItems.map((it) => {
+      const p = it.productId ? prodMap.get(it.productId) : undefined;
+      return {
+        productId: it.productId || '',
+        name: it.name || '商品',
+        image: it.image || p?.image || '',
+        subtitle: p?.subtitle || '',
+        price: it.price ?? 0,
+        quantity: it.quantity ?? 1,
+      };
+    });
+    const totalQuantity = items.reduce((s, it) => s + (it.quantity || 1), 0);
+    const bName = order.store?.building?.name || '';
+    return {
+      type: 'night' as const,
+      id: order.id,
+      orderNo: order.orderNo,
+      campusId: order.store?.campusId || '',
+      campusName: order.store?.campus?.name || '',
+      storeId: order.storeId,
+      storeName: bName ? `${bName}夜宵店` : '楼栋夜宵店',
+      status: order.status,
+      statusText: order.statusText,
+      totalQuantity,
+      payableAmount: order.payableAmount,
+      createdAt: order.createdAt.toISOString(),
+      items,
+    };
+  }
+
   async myOrder(userId: string, id: string) {
     await this.expireMyPendingOrders(userId);
     const order = await this.db.nightOrder.findFirst({

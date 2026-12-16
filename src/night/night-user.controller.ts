@@ -82,6 +82,12 @@ export class NightUserController {
     return ok(await this.service.orders(req.user.id, status, page, pageSize));
   }
 
+  @Get('orders/:id/share')
+  @ApiOperation({ summary: '夜宵订单脱敏分享卡片详情' })
+  async sharedOrder(@Req() req: AuthRequest, @Param('id') id: string) {
+    return ok(await this.service.sharedOrder(this.campusId(req), id));
+  }
+
   @Get('orders/:id')
   @ApiOperation({ summary: '夜宵订单详情' })
   async order(@Req() req: AuthRequest, @Param('id') id: string) {

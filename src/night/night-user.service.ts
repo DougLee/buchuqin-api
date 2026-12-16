@@ -222,6 +222,10 @@ export class NightUserService {
     return this.orderSvc.myOrdersPage(userId, status, page, pageSize);
   }
 
+  sharedOrder(viewerCampusId: string, id: string) {
+    return this.orderSvc.sharedOrder(viewerCampusId, id);
+  }
+
   order(userId: string, id: string) {
     return this.orderSvc.myOrder(userId, id);
   }

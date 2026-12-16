@@ -44,6 +44,7 @@ export type DedicatedRunner = {
   userId?: string;
   phone?: string;
   name?: string;
+  gender?: 'male' | 'female' | '';
   enabled?: boolean;
   buildingIds?: string[];
 };
@@ -54,6 +55,7 @@ export type Settings = {
   pickupMinutes?: number;
   buyerInterventionMinutes?: number;
   autoAssignMinutes?: number;
+  urgentFee?: number;
   dedicatedRunners?: DedicatedRunner[];
   limit?: number;
   primaryContact?: string;
@@ -74,6 +76,7 @@ export type ParcelPackageItem = {
   code: string;
   size: Size;
   fee: number;
+  screenshotId?: string;
 };
 
 export type PickupPhotoItem = {
@@ -97,6 +100,8 @@ export type OrderSnapshot = {
   originalMode: Mode;
   originalDiscount: number;
   originalPoint: string;
+  urgent?: boolean;
+  urgentFee?: number;
   pickupFields?: Array<{ key: string; label: string; value: string }>;
   packages?: ParcelPackageItem[];
   pickupPhotos?: PickupPhotoItem[];
@@ -164,12 +169,14 @@ export function normalizeSettings(raw: Settings): Settings {
     pickupMinutes: raw.pickupMinutes ?? 45,
     buyerInterventionMinutes: raw.buyerInterventionMinutes ?? BUYER_INTERVENTION_MINUTES_DEFAULT,
     autoAssignMinutes: raw.autoAssignMinutes ?? 0,
+    urgentFee: typeof raw.urgentFee === 'number' && Number.isFinite(raw.urgentFee) ? Math.max(0, Math.round(raw.urgentFee)) : 0,
     dedicatedRunners: Array.isArray(raw.dedicatedRunners)
       ? raw.dedicatedRunners
           .map((r) => ({
             userId: typeof r?.userId === 'string' ? r.userId.trim() : '',
             phone: typeof r?.phone === 'string' ? r.phone.trim() : '',
             name: typeof r?.name === 'string' ? r.name.trim() : '',
+            gender: (r?.gender === 'male' || r?.gender === 'female' ? r.gender : '') as 'male' | 'female' | '',
             enabled: r?.enabled !== false,
             buildingIds: Array.isArray(r?.buildingIds)
               ? [...new Set(r.buildingIds.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim()))]
@@ -230,6 +237,7 @@ export function validateConfig(s: Settings, p: Platform) {
   integer(ns.pickupMinutes ?? 45, 1, 10080, '取件时限');
   integer(ns.buyerInterventionMinutes ?? BUYER_INTERVENTION_MINUTES_DEFAULT, 5, 1440, '未取件用户可退单时限');
   integer(ns.autoAssignMinutes ?? 0, 0, 1440, '专职自动接单时限');
+  integer(ns.urgentFee ?? 0, 0, 10000, '加急配送费');
   if ((ns.autoAssignMinutes ?? 0) > 0) {
     requireThat((ns.autoAssignMinutes ?? 0) < (ns.acceptMinutes ?? 60), '专职自动接单时限必须小于无人接单自动关闭时限');
   }

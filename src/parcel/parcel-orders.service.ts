@@ -113,8 +113,10 @@ export class ParcelOrdersService {
     const c = await this.finance.couponQuote(this.db, campusId, buyerId, body.couponId as string | undefined, q.fee);
     return {
       fee: q.fee,
+      urgent: q.urgent,
+      urgentFee: q.urgentFee,
       discount: c.discount,
-      payable: Math.max(0, q.fee - c.discount),
+      payable: Math.max(0, q.fee - c.discount) + q.urgentFee,
       packageCount: q.packages.length,
       packages: q.packages.map(({ size, fee }) => ({ size, fee })),
     };
@@ -130,10 +132,14 @@ export class ParcelOrdersService {
       const q = await this.config.quote(tx, campusId, body);
       requireThat(body.authorized === true, '请确认授权跑腿员取件');
       requireThat(q.fee === body.quotedFee, '价格已调整，请重新确认');
+      if (body.quotedUrgentFee !== undefined) {
+        requireThat(q.urgentFee === body.quotedUrgentFee, '加急费用已调整，请重新确认');
+      }
       const couponId = body.couponId ? stringValue(body.couponId, '优惠券') : undefined;
       const c = await this.finance.couponQuote(tx, campusId, buyerId, couponId, q.fee);
       const now = new Date();
-      const free = q.fee === c.discount;
+      const payable = Math.max(0, q.fee - c.discount) + q.urgentFee;
+      const free = payable === 0;
       const defs = normalizeStationFields(q.st);
       const pickupCodeDef = defs.find((f) => f.key === 'pickupCode');
       const hasMultiItems = Array.isArray(body.items) && body.items.length > 0;
@@ -180,7 +186,8 @@ export class ParcelOrdersService {
             .filter(Boolean)
         : [];
       const singleShot = body.pickupScreenshot ? stringValue(body.pickupScreenshot, '取件截图') : '';
-      const screenshotIds = [...new Set([...(rawShots.length ? rawShots : singleShot ? [singleShot] : [])])];
+      const pkgShots = packages.map((p) => (p.screenshotId ? stringValue(p.screenshotId, '取件截图', 120, true) : '')).filter(Boolean);
+      const screenshotIds = [...new Set([...pkgShots, ...(rawShots.length ? rawShots : singleShot ? [singleShot] : [])])];
       requireThat(screenshotIds.length <= 10, '最多上传 10 张取件截图');
       const order = await tx.parcelOrder.create({
         data: {
@@ -205,11 +212,14 @@ export class ParcelOrdersService {
           floor: q.mode === 'room' ? stringValue(typeof body.floor === 'number' ? String(body.floor) : body.floor, '楼层', 20) : '',
           room: q.mode === 'room' ? stringValue(body.room, '寝室号', 40) : '',
           fee: q.fee,
+          tip: q.urgentFee,
           discount: c.discount,
-          reward: q.snapshot.split.runner,
+          reward: q.snapshot.split.runner + q.urgentFee,
           snapshot: {
             ...q.snapshot,
             packages,
+            urgent: q.urgent,
+            urgentFee: q.urgentFee,
             ...(screenshotIds.length ? { pickupScreenshots: screenshotIds } : {}),
             originalDiscount: c.discount,
             pickupFields,
@@ -275,40 +285,89 @@ export class ParcelOrdersService {
 
   async hall(campusId: string, userId: string, query: Record<string, string>) {
     const perm = await this.permission(this.db, userId, campusId);
-    const where: Prisma.ParcelOrderWhereInput = {
+    const now = new Date();
+    const tab = query.tab === 'waiting' || query.tab === 'accepted' ? query.tab : 'all';
+    const filters: Prisma.ParcelOrderWhereInput = {
       campusId,
-      buyerId: { not: userId },
-      status: 'waiting',
-      acceptBy: { gt: new Date() },
       ...(query.stationId ? { stationId: query.stationId } : {}),
       ...(query.buildingId ? { buildingId: query.buildingId } : {}),
       ...(query.mode ? { mode: query.mode } : {}),
     };
+    const waitingWhere: Prisma.ParcelOrderWhereInput = {
+      ...filters,
+      buyerId: { not: userId },
+      status: 'waiting',
+      acceptBy: { gt: now },
+    };
+    const acceptedWhere: Prisma.ParcelOrderWhereInput = {
+      ...filters,
+      status: { in: ['accepted', 'delivering', 'delivered', 'completed'] },
+      createdAt: { gte: new Date(now.getTime() - 24 * 3600000) },
+    };
     const { page, pageSize } = parsePagination(query.page, query.pageSize);
-    const all = await this.db.parcelOrder.findMany({
-      where,
-      select: { ...publicSelect, snapshot: true },
-      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-    });
-    const ranked = all
-      .map(({ snapshot: stored, ...o }) => {
-        const snap = stored as unknown as OrderSnapshot;
-        const pkgs = Array.isArray(snap.packages) && snap.packages.length ? snap.packages : [{ code: '', size: o.size as Size, fee: o.fee }];
-        const canAccept = o.mode === 'downstairs' || perm.allowed.has(o.buildingId);
-        return {
-          ...o,
-          packageCount: pkgs.length,
-          packageSizes: pkgs.map((p) => p.size),
-          canAccept,
-          pickupBy: new Date(Date.now() + (snap.pickupMinutes ?? 45) * 60000),
-          actions: canAccept ? ['accept'] : [],
-        };
-      })
-      .sort((a, b) => Number(b.canAccept) - Number(a.canAccept) || +a.createdAt - +b.createdAt || a.id.localeCompare(b.id));
+    const [waitingRaw, acceptedRaw] = await Promise.all([
+      tab === 'accepted'
+        ? Promise.resolve([])
+        : this.db.parcelOrder.findMany({
+            where: waitingWhere,
+            select: { ...publicSelect, acceptedAt: true, snapshot: true },
+            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+          }),
+      tab === 'waiting'
+        ? Promise.resolve([])
+        : this.db.parcelOrder.findMany({
+            where: acceptedWhere,
+            select: { ...publicSelect, acceptedAt: true, snapshot: true },
+            orderBy: [{ acceptedAt: 'desc' }, { createdAt: 'desc' }],
+            take: 50,
+          }),
+    ]);
+    const [waitingCount, acceptedCount] = await Promise.all([
+      tab === 'accepted' ? this.db.parcelOrder.count({ where: waitingWhere }) : Promise.resolve(waitingRaw.length),
+      tab === 'waiting' ? this.db.parcelOrder.count({ where: acceptedWhere }) : Promise.resolve(acceptedRaw.length),
+    ]);
+    const mapRow = (row: (typeof waitingRaw)[number], taken: boolean) => {
+      const { snapshot: stored, acceptedAt, ...o } = row;
+      const snap = stored as unknown as OrderSnapshot;
+      const pkgs = Array.isArray(snap.packages) && snap.packages.length ? snap.packages : [{ code: '', size: o.size as Size, fee: o.fee }];
+      const canAccept = !taken && (o.mode === 'downstairs' || perm.allowed.has(o.buildingId));
+      const urgent = o.tip > 0 || !!snap.urgent;
+      return {
+        ...o,
+        acceptedAt: taken ? acceptedAt : null,
+        urgent,
+        urgentFee: o.tip,
+        taken,
+        packageCount: pkgs.length,
+        packageSizes: pkgs.map((p) => p.size),
+        canAccept,
+        pickupBy: taken ? o.pickupBy : new Date(now.getTime() + (snap.pickupMinutes ?? 45) * 60000),
+        actions: canAccept ? ['accept'] : [],
+      };
+    };
+    const waitingRanked = waitingRaw
+      .map((r) => mapRow(r, false))
+      .sort(
+        (a, b) =>
+          Number(b.canAccept) - Number(a.canAccept) ||
+          Number(b.urgent) - Number(a.urgent) ||
+          +a.createdAt - +b.createdAt ||
+          a.id.localeCompare(b.id),
+      );
+    const acceptedRanked = acceptedRaw
+      .map((r) => mapRow(r, true))
+      .sort(
+        (a, b) =>
+          +(b.acceptedAt ?? b.createdAt) - +(a.acceptedAt ?? a.createdAt) ||
+          b.id.localeCompare(a.id),
+      );
+    const combined = tab === 'waiting' ? waitingRanked : tab === 'accepted' ? acceptedRanked : [...waitingRanked, ...acceptedRanked];
     const offset = (page - 1) * pageSize;
     return {
-      list: ranked.slice(offset, offset + pageSize),
-      total: ranked.length,
+      list: combined.slice(offset, offset + pageSize),
+      total: combined.length,
+      waitingCount,
+      acceptedCount,
       page,
       pageSize,
       userBuildingId: perm.userBuildingId,
@@ -457,6 +516,8 @@ export class ParcelOrdersService {
     const publicRow = Object.fromEntries(Object.keys(publicSelect).map((k) => [k, o[k as keyof ParcelOrder]]));
     return {
       ...publicRow,
+      urgent: o.tip > 0 || !!snap.urgent,
+      urgentFee: o.tip,
       packageCount: storedPackages.length,
       packageSizes: storedPackages.map((p) => p.size),
       actions,

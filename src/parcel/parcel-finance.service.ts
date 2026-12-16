@@ -47,7 +47,7 @@ export class ParcelFinanceService extends ParcelLedger {
     const now = new Date();
     const order = await this.db.parcelOrder.findUnique({ where: { id } });
     if (!order || order.buyerId !== buyerId) throw new NotFoundException('订单不存在');
-    const amount = order.fee - order.discount;
+    const amount = Math.max(0, order.fee - order.discount) + (order.tip ?? 0);
     if (amount <= 0) return { paid: true };
     if (!(await this.validBase(order, now))) throw new BadRequestException('订单已不可支付');
     const user = await this.db.user.findUnique({ where: { id: buyerId }, select: { openid: true } });

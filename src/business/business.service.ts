@@ -1879,6 +1879,46 @@ export class BusinessService {
     });
     return rows.map((o) => this.orderView(o));
   }
+  async sharedOrder(viewerCampusId: string, id: string) {
+    const order =
+      (await this.db.order.findUnique({ where: { id } })) ??
+      (await this.db.order.findUnique({ where: { orderNo: id } }));
+    if (!order) throw new NotFoundException('订单不存在');
+    const [orderCampus, viewerCampus] = await Promise.all([
+      this.db.campus.findUnique({ where: { id: order.campusId }, select: { id: true, name: true, organizationId: true } }),
+      this.db.campus.findUnique({ where: { id: viewerCampusId }, select: { id: true, organizationId: true } }),
+    ]);
+    if (
+      orderCampus?.organizationId &&
+      viewerCampus?.organizationId &&
+      orderCampus.organizationId !== viewerCampus.organizationId
+    ) {
+      throw new NotFoundException('订单不存在');
+    }
+    const lines = (Array.isArray(order.items) ? order.items : []) as unknown as OrderLine[];
+    return {
+      type: 'day' as const,
+      id: order.id,
+      orderNo: order.orderNo,
+      campusId: order.campusId,
+      campusName: orderCampus?.name || '',
+      storeName: '零食超市',
+      status: order.status,
+      statusText: order.statusText,
+      totalQuantity: order.totalQuantity,
+      payableAmount: order.payableAmount,
+      createdAt: order.createdAt.toISOString(),
+      items: lines.map((l) => ({
+        productId: l.product?.id || '',
+        name: l.product?.name || '商品',
+        image: l.product?.image || '',
+        subtitle: l.product?.subtitle || '',
+        price: l.product?.price ?? 0,
+        quantity: l.quantity ?? 1,
+      })),
+    };
+  }
+
   async order(userId: string, id: string) {
     await this.expirePendingOrders(userId);
     const item = await this.db.order.findFirst({ where: { id, userId } });

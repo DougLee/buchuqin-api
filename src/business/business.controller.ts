@@ -221,6 +221,12 @@ export class BusinessController {
       paginate(await this.service.orders(req.user.id, status), page, pageSize),
     );
   }
+  @Get('orders/:id/share') async sharedOrder(
+    @Req() req: AuthRequest,
+    @Param('id') id: string,
+  ) {
+    return ok(await this.service.sharedOrder(req.user.campusId, id));
+  }
   @Get('orders/:id') async order(
     @Req() req: AuthRequest,
     @Param('id') id: string,
