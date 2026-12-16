@@ -114,7 +114,16 @@ export function maskContactName(name?: string | null): string {
   if (!s) return '';
   if (/^[\u4e00-\u9fa5]/.test(s)) return `${s[0]}同学`;
   return `${s[0]}*`;
-};
+}
+
+/** 真实姓名脱敏：仅保留姓氏，其余字符以 * 隐藏（如 张伟 → 张*，欧阳明 → 欧**）。 */
+export function maskSurnameStar(name?: string | null): string {
+  const s = (name || '').trim();
+  if (!s) return '';
+  const chars = [...s];
+  if (chars.length <= 1) return `${chars[0]}*`;
+  return `${chars[0]}${'*'.repeat(Math.min(3, chars.length - 1))}`;
+}
 
 export const ACCEPT_WINDOW_MS = 60 * 60 * 1000;
 export function acceptWindowMs(snap?: { acceptMinutes?: number } | null) {

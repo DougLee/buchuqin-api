@@ -17,6 +17,7 @@ import {
   activeStatuses,
   buyerInterventionMs,
   maskContactName,
+  maskSurnameStar,
   normalizeStationFields,
   requireThat,
   settingsOf,
@@ -322,9 +323,15 @@ export class ParcelOrdersService {
             take: 50,
           }),
     ]);
-    const [waitingCount, acceptedCount] = await Promise.all([
+    const [waitingCount, acceptedCount, runnerActiveCount, latestActive] = await Promise.all([
       tab === 'accepted' ? this.db.parcelOrder.count({ where: waitingWhere }) : Promise.resolve(waitingRaw.length),
       tab === 'waiting' ? this.db.parcelOrder.count({ where: acceptedWhere }) : Promise.resolve(acceptedRaw.length),
+      this.db.parcelOrder.count({ where: { runnerId: userId, status: { in: activeStatuses } } }),
+      this.db.parcelOrder.findFirst({
+        where: { runnerId: userId, status: { in: activeStatuses } },
+        select: { id: true, stationName: true, buildingName: true, status: true, pickupBy: true, acceptedAt: true },
+        orderBy: [{ acceptedAt: 'desc' }, { createdAt: 'desc' }],
+      }),
     ]);
     const mapRow = (row: (typeof waitingRaw)[number], taken: boolean) => {
       const { snapshot: stored, acceptedAt, ...o } = row;
@@ -368,6 +375,9 @@ export class ParcelOrdersService {
       total: combined.length,
       waitingCount,
       acceptedCount,
+      runnerActiveCount,
+      runnerMaxLimit: perm.settings.limit ?? 5,
+      latestActiveOrder: latestActive,
       page,
       pageSize,
       userBuildingId: perm.userBuildingId,
@@ -379,7 +389,14 @@ export class ParcelOrdersService {
     const runner = query.role === 'runner';
     const live = query.active === 'true';
     const where: Prisma.ParcelOrderWhereInput = runner ? { runnerId: userId } : { buyerId: userId };
-    if (live) where.status = { notIn: ['closed', 'completed'] };
+    const statusFilter = (query.status || '').trim();
+    if (statusFilter === 'in_progress') {
+      where.status = { in: activeStatuses };
+    } else if (statusFilter && ['pending_payment', 'waiting', 'accepted', 'delivering', 'delivered', 'completed', 'closed'].includes(statusFilter)) {
+      where.status = statusFilter;
+    } else if (live) {
+      where.status = { notIn: ['closed', 'completed'] };
+    }
     const { page, pageSize } = parsePagination(query.page, query.pageSize);
     const [rows, total] = await Promise.all([
       this.db.parcelOrder.findMany({
@@ -450,7 +467,7 @@ export class ParcelOrdersService {
 
     const financeVisible = buyer || runner;
     const canReadAddress = buyer || (runner && live);
-    const [refunds, cfg, campus, buyerGzh, runnerUser, runnerPosting] = await Promise.all([
+    const [refunds, cfg, campus, buyerGzh, runnerUser, runnerAddress, runnerPosting] = await Promise.all([
       buyer
         ? this.db.parcelRefundLine.findMany({ where: { orderId: o.id }, select: { amount: true, status: true }, orderBy: { createdAt: 'asc' } })
         : Promise.resolve(undefined),
@@ -466,6 +483,13 @@ export class ParcelOrdersService {
         ? this.db.user.findUnique({
             where: { id: o.runnerId },
             select: { nickname: true, phone: true, verifiedPhone: true },
+          })
+        : Promise.resolve(null),
+      buyer && o.runnerId
+        ? this.db.address.findFirst({
+            where: { userId: o.runnerId, campusId: o.campusId },
+            orderBy: [{ isDefault: 'desc' }, { id: 'desc' }],
+            select: { contactName: true },
           })
         : Promise.resolve(null),
       runner && o.status === 'completed'
@@ -528,10 +552,22 @@ export class ParcelOrdersService {
       serviceKfCorpId: financeVisible ? campus?.serviceKfCorpId || '' : undefined,
       runnerInfo:
         buyer && runnerUser
-          ? {
-              name: runnerUser.nickname?.trim() || '跑腿同学',
-              phone: live ? runnerUser.verifiedPhone || runnerUser.phone || '' : '',
-            }
+          ? (() => {
+              const realName = (runnerAddress?.contactName || '').trim();
+              const nick = (runnerUser.nickname || '').trim();
+              const displayName =
+                realName && realName !== '微信用户'
+                  ? maskSurnameStar(realName)
+                  : nick && nick !== '微信用户'
+                    ? /^[\u4e00-\u9fa5]{2,4}$/.test(nick)
+                      ? maskSurnameStar(nick)
+                      : nick
+                    : '跑腿同学';
+              return {
+                name: displayName,
+                phone: live ? runnerUser.verifiedPhone || runnerUser.phone || '' : '',
+              };
+            })()
           : undefined,
       point: o.point,
       pickupBy: o.pickupBy ?? (o.status === 'waiting' ? new Date(Date.now() + (snap.pickupMinutes ?? 45) * 60000) : null),
@@ -772,9 +808,17 @@ export class ParcelOrdersService {
           const snap = snapshot(o);
           const pkgs = Array.isArray(snap.packages) && snap.packages.length ? snap.packages : [{ code: o.pickupCode, size: o.size as Size, fee: o.fee }];
           const rawPhotos = body.photos as Array<Record<string, unknown>>;
-          requireThat(rawPhotos.length >= pkgs.length + 1, `请拍摄 1 张包裹全景图及全部 ${pkgs.length} 件快递面单照`);
+          const perPackageOverviewMode = rawPhotos.some(
+            (item) => item?.kind === 'overview' && typeof item?.packageIndex === 'number',
+          );
+          if (perPackageOverviewMode) {
+            requireThat(rawPhotos.length >= pkgs.length * 2, `每件包裹均需拍摄面单照和全景照（共 ${pkgs.length * 2} 张）`);
+          } else {
+            requireThat(rawPhotos.length >= pkgs.length + 1, `请拍摄 1 张包裹全景图及全部 ${pkgs.length} 件快递面单照`);
+          }
           const verified: PickupPhotoItem[] = [];
           const seenWaybill = new Set<number>();
+          const seenOverview = new Set<number>();
           let overviewId = '';
           for (const item of rawPhotos) {
             const kind = item?.kind === 'waybill' ? 'waybill' : item?.kind === 'overview' ? 'overview' : '';
@@ -782,7 +826,19 @@ export class ParcelOrdersService {
             const photoId = await this.photo(tx, o, userId, 'pickup', item?.photoId);
             if (kind === 'overview') {
               if (!overviewId) overviewId = photoId;
-              verified.push({ kind: 'overview', photoId, label: '包裹全景图' });
+              if (typeof item?.packageIndex === 'number' && Number.isInteger(item.packageIndex)) {
+                const idx = item.packageIndex;
+                requireThat(idx >= 0 && idx < pkgs.length, '全景图对应包裹编号不正确');
+                seenOverview.add(idx);
+                verified.push({
+                  kind: 'overview',
+                  photoId,
+                  packageIndex: idx,
+                  label: pkgs.length > 1 ? `包裹 ${idx + 1} 全景图` : '包裹全景图',
+                });
+              } else {
+                verified.push({ kind: 'overview', photoId, label: '包裹全景图' });
+              }
             } else {
               const idx = typeof item?.packageIndex === 'number' && Number.isInteger(item.packageIndex) ? item.packageIndex : -1;
               requireThat(idx >= 0 && idx < pkgs.length, '面单对应包裹编号不正确');
@@ -796,8 +852,11 @@ export class ParcelOrdersService {
               });
             }
           }
-          requireThat(!!overviewId, '请拍摄 1 张包裹全景图');
+          requireThat(!!overviewId, '请拍摄包裹全景图');
           requireThat(seenWaybill.size === pkgs.length, `每件包裹的面单均须拍照（还缺 ${pkgs.length - seenWaybill.size} 件）`);
+          if (perPackageOverviewMode) {
+            requireThat(seenOverview.size === pkgs.length, `每件包裹的全景图均须拍照（还缺 ${pkgs.length - seenOverview.size} 件）`);
+          }
           await tx.parcelOrder.update({
             where: { id },
             data: {
