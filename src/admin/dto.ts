@@ -1,3 +1,4 @@
+import { OmitType, PartialType, PickType } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
@@ -123,19 +124,15 @@ export class CreateProductDto extends BarcodeDto {
  * 价格字段单独成 PATCH /admin/products/:id/price，判权走 products.price 按钮模式。
  * 单位分；至少传一个价格字段（controller 校验）。
  */
-export class UpdateProductPriceDto {
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) price?: number;
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) originalPrice?: number;
-  /** 进货价：仅官方库行接受（service 校验 campus）。 */
-  @IsOptional() @Type(() => Number) @IsInt() @Min(0) costPrice?: number;
-  /** 批发价：仅官方库行接受（service 校验 campus）。 */
-  @IsOptional() @Type(() => Number) @IsInt() @Min(0) wholesalePrice?: number;
-  @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(0)
-  localPurchasePrice?: number;
-}
+export class UpdateProductPriceDto extends PartialType(
+  PickType(CreateProductDto, [
+    'price',
+    'originalPrice',
+    'costPrice',
+    'wholesalePrice',
+    'localPurchasePrice',
+  ] as const),
+) {}
 /** 身份证补录专用端点（POST /admin/recruit-applications/:id/idcard）。 */
 export class UpdateRecruitIdcardDto {
   @IsOptional() @IsString() @MaxLength(30) idCardNo?: string;
@@ -157,74 +154,21 @@ export class CreateAdminMenuDto {
   @IsOptional() @Type(() => Number) @IsInt() orderNum?: number;
 }
 /** 修改菜单：所有菜单均可维护结构与表现字段。 */
-export class UpdateAdminMenuDto {
-  @IsOptional() @IsString() @MaxLength(240) viewPath?: string;
-  @IsOptional() @IsBoolean() keepAlive?: boolean;
-  @IsOptional() @IsString() @MinLength(1) @MaxLength(30) name?: string;
-  @IsOptional() @IsString() @MaxLength(40) icon?: string;
-  @IsOptional() @Type(() => Number) @IsInt() orderNum?: number;
-  @IsOptional() @IsBoolean() isShow?: boolean;
-  @IsOptional() @IsIn([0, 1, 2]) type?: number;
-  @IsOptional() @IsArray() @IsString({ each: true }) perms?: string[];
-  @IsOptional() @IsString() @MaxLength(120) path?: string;
-  @IsOptional() @IsString() parentId?: string | null;
-}
+export class UpdateAdminMenuDto extends PartialType(
+  OmitType(CreateAdminMenuDto, ['parentCode'] as const),
+) {}
 /** 商品改价/改库存/换头图（IK9RWX）：image 走 COS 上传后的公网 URL。
  *  资料可编辑（IKAHAT）：名称/副标题/分类/原价/标签/重量并入 PATCH。 */
-export class UpdateProductDto {
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) price?: number;
-  @IsOptional() @Type(() => Number) @IsInt() @Min(0) stock?: number;
+export class UpdateProductDto extends PartialType(
+  OmitType(CreateProductDto, ['barcode', 'image'] as const),
+) {
   /** 上下架（IKC1AB）：hq 官方库放行/回收、校区自管本地上架。 */
   @IsOptional() @IsIn(['on-sale', 'off-sale']) status?: 'on-sale' | 'off-sale';
-  /** 进货价（IKC1AC）：仅官方库行接受（service 校验 campus）。 */
-  @IsOptional() @Type(() => Number) @IsInt() @Min(0) costPrice?: number;
-  /** 批发价格（IKC1AC）：仅官方库行接受（service 校验 campus）。 */
-  @IsOptional() @Type(() => Number) @IsInt() @Min(0) wholesalePrice?: number;
   @IsOptional() @IsIn(['HQ', 'LOCAL']) procurementMode?: 'HQ' | 'LOCAL';
-  @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(0)
-  localPurchasePrice?: number;
-  /** 资料字段（IKAHAT）：全部可选（PATCH 语义），空白 name 由 service 拒绝。 */
-  @IsOptional() @IsString() @MaxLength(80) name?: string;
-  @IsOptional() @IsString() @MaxLength(120) subtitle?: string;
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) originalPrice?: number;
-  @IsOptional() @IsString() tag?: string;
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) weight?: number;
-  @IsOptional() @IsString() categoryId?: string;
   @IsOptional()
   @Matches(/^https?:\/\//, { message: '图片地址必须是 http(s) URL' })
   @MaxLength(500)
   image?: string;
-  /** 详情多图（IK9SNS）：整组提交覆盖，空数组清空回退单图。 */
-  @IsOptional()
-  @IsArray()
-  @Matches(/^https?:\/\//, {
-    each: true,
-    message: '图片地址必须是 http(s) URL',
-  })
-  @MaxLength(500, { each: true })
-  @ArrayMaxSize(9)
-  images?: string[];
-  /** 库位（IKA0VG）：字典区域名 + 编号手填。 */
-  @IsOptional() @IsString() @MaxLength(20) location?: string;
-  @IsOptional() @IsString() @MaxLength(20) locationCode?: string;
-  /** 单位属性（IKFOPU）：PATCH 语义可选；校区同步行由 service 剔除（只读）。 */
-  @IsOptional() @IsString() @MaxLength(6) retailUnit?: string;
-  @IsOptional() @IsString() @MaxLength(6) wholesaleUnit?: string;
-  @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
-  @Max(999)
-  unitsPerCase?: number;
-  /** 商品介绍（IKAHAU）：整段覆盖，空串清空。 */
-  @IsOptional() @IsString() @MaxLength(2000) description?: string;
-  /** 周期限购（IKQZY7）：PATCH 可选；官方库行恒 none（service 校验）。 */
-  @IsOptional()
-  @IsIn(['none', 'once', 'weekly', 'monthly'])
-  purchaseLimit?: 'none' | 'once' | 'weekly' | 'monthly';
 }
 /**
  * 组织商品目录（IKKRMX / ADR-0001 决策 4）：组织层建档/编辑。
@@ -278,32 +222,9 @@ export class CreateBannerDto {
   /** 投放校区（IKAJSL Banner 归总部）：空串 = 全部校区；仅 hq 操作者生效。 */
   @IsOptional() @IsString() campusId?: string;
 }
-export class UpdateBannerDto {
-  @IsOptional() @IsString() @MinLength(1) @MaxLength(30) title?: string;
-  @IsOptional() @IsString() @MaxLength(50) subtitle?: string;
-  @IsOptional() @IsString() @MaxLength(20) badge?: string;
-  /** 详情长图（IKC1AD）：空串语义清空（Banner 回到不可点）。 */
-  @IsOptional() @IsString() @MaxLength(500) detailImage?: string;
-  @IsOptional()
-  @IsString()
-  @Matches(/^(green|orange|dark|#[0-9a-fA-F]{6})$/, {
-    message: '主题色必须是 green/orange/dark 或 #RRGGBB',
-  })
-  color?: string;
-  @IsOptional()
-  @Matches(/^https?:\/\//, { message: '图片地址必须是 http(s) URL' })
-  @MaxLength(500)
-  image?: string;
-  /** 图文详情（IK9SNN）：空串语义清空（Banner 回到不可点）。 */
-  @IsOptional() @IsString() @MaxLength(5000) content?: string;
-  /** 展示位置（IKA57F）：undefined 跳过更新。 */
-  @IsOptional() @IsIn(['home', 'pay-success']) placement?:
-    'home' | 'pay-success';
-  /** 点击跳转（IKE9YC）：undefined 跳过；跳转优先于图文详情。 */
-  @IsOptional() @IsIn(['none', 'page']) linkType?: 'none' | 'page';
-  /** 站内页面路径：空串语义清空。 */
-  @IsOptional() @IsString() @MaxLength(200) linkUrl?: string;
-  @IsOptional() @Type(() => Number) @IsInt() sort?: number;
+export class UpdateBannerDto extends PartialType(
+  OmitType(CreateBannerDto, ['businessType', 'campusId'] as const),
+) {
   @IsOptional() @IsIn(['active', 'hidden']) status?: 'active' | 'hidden';
 }
 /** 促销活动（ADR-0006 / IKAHFF）：type 区分秒杀/临期，price 为促销价（分），
@@ -323,10 +244,9 @@ export class CreatePromotionDto {
   @IsDateString() startsAt!: string;
   @IsDateString() endsAt!: string;
 }
-export class UpdatePromotionDto {
-  @IsOptional() @Type(() => Number) @IsInt() @Min(1) price?: number;
-  @IsOptional() @IsDateString() startsAt?: string;
-  @IsOptional() @IsDateString() endsAt?: string;
+export class UpdatePromotionDto extends PartialType(
+  OmitType(CreatePromotionDto, ['productId', 'type'] as const),
+) {
   /** active/disabled：进行中停用立即生效（C 端读时回落）。 */
   @IsOptional() @IsIn(['active', 'disabled']) status?: 'active' | 'disabled';
 }
@@ -454,22 +374,17 @@ export class CreateCouponDto {
  * 已发放（claimed>0）时面额/门槛锁定（资金口径）；总量不得小于已发数，
  * null=转不限量；expiresAt null=转长期。kind/trigger 不开放编辑。
  */
-export class UpdateCouponDto {
-  @IsOptional()
-  @IsArray()
-  @ArrayMaxSize(200)
-  @IsString({ each: true })
-  nightProductIds?: string[];
+export class UpdateCouponDto extends PartialType(
+  PickType(CreateCouponDto, [
+    'nightProductIds',
+    'remark',
+    'featuredAfterPay',
+    'perUserLimit',
+    'targetedOnly',
+  ] as const),
+) {
   @IsOptional() @IsIn(['active', 'paused']) status?: 'active' | 'paused';
-  /** 支付后推荐（道哥 2026-09-08）：支付成功页领券卡展示。 */
-  @IsOptional() @IsBoolean() featuredAfterPay?: boolean;
-  /** 每人限领张数（IKKEWS）：默认 1 */
-  /** 每人限领张数（IKKEWS）：0=不限制 */
-  @IsOptional() @Type(() => Number) @IsInt() @Min(0) perUserLimit?: number;
-  /** 定向券标记（IKKEWS）：领券中心不可见，仅定向发放 */
-  @IsOptional() @IsBoolean() targetedOnly?: boolean;
   @IsOptional() @IsString() @MinLength(1) @MaxLength(40) name?: string;
-  @IsOptional() @IsString() @MaxLength(60) remark?: string;
   @IsOptional()
   @ValidateIf((_, v) => v !== null)
   @Type(() => Number)
@@ -549,11 +464,7 @@ export class CreateRestockBatchDto {
   @IsDateString() startAt!: string;
   @IsDateString() endAt!: string;
 }
-export class UpdateRestockBatchDto {
-  @IsOptional() @IsString() @MinLength(1) @MaxLength(60) name?: string;
-  @IsOptional() @IsDateString() startAt?: string;
-  @IsOptional() @IsDateString() endAt?: string;
-}
+export class UpdateRestockBatchDto extends PartialType(CreateRestockBatchDto) {}
 /** 订货行：按批发单位（件）计，换算按官方行 unitsPerCase 快照。 */
 export class RestockOrderItemDto {
   @IsString() productId!: string;
@@ -580,12 +491,7 @@ export class CreateBuildingDto {
   @IsBoolean() hasElevator!: boolean;
   @IsIn(['male', 'female', 'mixed']) gender!: 'male' | 'female' | 'mixed';
 }
-export class UpdateBuildingDto {
-  @IsOptional() @IsString() @MaxLength(30) name?: string;
-  @IsOptional() @Type(() => Number) @IsInt() @Min(1) floors?: number;
-  @IsOptional() @IsBoolean() hasElevator?: boolean;
-  @IsOptional() @IsIn(['male', 'female', 'mixed']) gender?: string;
-}
+export class UpdateBuildingDto extends PartialType(CreateBuildingDto) {}
 export class CreateRoomDto {
   @Type(() => Number) @IsInt() @Min(1) floor!: number;
   @IsString() @MaxLength(10) roomNo!: string;
@@ -615,26 +521,14 @@ export class CreateStaffDto {
   /** 服务范围（IKGVOO，2026-09-18 道哥）：可选所属校区，缺省回落账号绑定校区 */
   @IsOptional() @IsString() campusId?: string;
 }
-export class UpdateStaffDto {
+export class UpdateStaffDto extends PartialType(
+  OmitType(CreateStaffDto, ['buildingId'] as const),
+) {
   @IsOptional() @IsBoolean() confirmDuties?: boolean;
   @IsOptional() @IsBoolean() expectedDayDuty?: boolean;
   @IsOptional() @IsString() @MinLength(1) expectedDayBuildingId?: string | null;
   @IsOptional() @IsString() @MinLength(1) expectedNightStoreId?: string | null;
-  @IsOptional() @IsBoolean() dayDuty?: boolean;
-  @IsOptional() @IsString() @MinLength(1) nightStoreId?: string | null;
-  @IsOptional() @IsString() @MaxLength(20) name?: string;
-  @IsOptional()
-  @IsIn(STAFF_ROLES)
-  role?: string;
-  @IsOptional() @IsString() @MaxLength(20) staffNo?: string;
-  /** 联系电话（IKP0AP）：员工编辑透传，格式同 servicePhone（3-20 位数字与-） */
-  @IsOptional()
-  @Matches(/^[0-9-]{3,20}$/, { message: '联系电话格式不正确' })
-  phone?: string;
   @IsOptional() @IsString() buildingId?: string | null;
-  @IsOptional() @IsIn(STAFF_STATUSES) status?: string;
-  /** 改派服务范围（IKGVOO）：改派时已绑楼栋自动清空为「待分配」 */
-  @IsOptional() @IsString() campusId?: string;
 }
 export class StockInDto {
   @IsString() productId!: string;
@@ -702,27 +596,15 @@ export class CreateAccountDto {
   /** 组织级账号固定组织（orgLevel='org' 必填且须已存在；platform/campus 不得指定） */
   @IsOptional() @IsString() organizationId?: string | null;
 }
-export class UpdateAccountDto {
-  @IsOptional() @IsString() @MaxLength(30) nickname?: string;
-  /** 重置密码（超管操作，无需旧密码；重置后该账号全部会话失效）。 */
-  @IsOptional()
-  @IsString()
-  @MinLength(8, { message: '密码至少 8 位' })
-  password?: string;
+export class UpdateAccountDto extends PartialType(
+  OmitType(CreateAccountDto, ['username', 'orgLevel'] as const),
+) {
   /** active | disabled（停用即登录+鉴权双拒） */
   @IsOptional() @IsIn(['active', 'disabled']) status?: 'active' | 'disabled';
-  /** 全量重设授权（整体替换） */
-  @IsOptional()
-  @IsArray()
-  @ValidateNested({ each: true })
-  @Type(() => AccountGrantDto)
-  grants?: AccountGrantDto[];
   /** IKKRMP：改固定层级；显式 null=清除回历史推导 */
   @IsOptional()
   @IsIn(['platform', 'org', 'campus'])
   orgLevel?: 'platform' | 'org' | 'campus' | null;
-  /** IKKRMP：改固定组织；显式 null=清除（合并后状态校验见 RBAC 服务） */
-  @IsOptional() @IsString() organizationId?: string | null;
 }
 /** 商品类别（全局字典）：名称 + 排序 + 类别图 + 可见性开关（IKC9M4），
  *  删除时有关联商品拒绝。 */
@@ -737,16 +619,14 @@ export class CreateCategoryDto {
   /** 在小程序显示（IKC9M4）：false = C 端全链路隐藏该类目及其商品。 */
   @IsOptional() @Type(() => Boolean) hidden?: boolean;
 }
-export class UpdateCategoryDto {
-  @IsOptional() @IsString() @MinLength(1) @MaxLength(20) name?: string;
-  @IsOptional() @Type(() => Number) @IsInt() sort?: number;
+export class UpdateCategoryDto extends PartialType(
+  OmitType(CreateCategoryDto, ['image'] as const),
+) {
   // IKC1AA：允许空串 = 恢复默认图标（用户端回落本地哈希图标）；非空须为图片 URL
   @IsOptional()
   @Matches(/^$|^https?:\/\//, { message: '类别图必须是 http(s) URL' })
   @MaxLength(500)
   image?: string;
-  /** 在小程序显示（IKC9M4）：false = C 端全链路隐藏该类目及其商品。 */
-  @IsOptional() @Type(() => Boolean) hidden?: boolean;
 }
 
 /** 库位字典（IKA0VG）：人工维护库位区域列表，商品表单下拉选择。 */
@@ -755,11 +635,7 @@ export class CreateLocationDto {
   @IsOptional() @IsString() @MaxLength(100) note?: string;
   @IsOptional() @Type(() => Number) @IsInt() sort?: number;
 }
-export class UpdateLocationDto {
-  @IsOptional() @IsString() @MinLength(1) @MaxLength(20) name?: string;
-  @IsOptional() @IsString() @MaxLength(100) note?: string;
-  @IsOptional() @Type(() => Number) @IsInt() sort?: number;
-}
+export class UpdateLocationDto extends PartialType(CreateLocationDto) {}
 /** 手动改订单状态（IKA0UT）：运营兜底工具，原因必填进审计日志。 */
 export class UpdateOrderStatusDto {
   @IsString() status!: string;
@@ -800,34 +676,11 @@ export class CreateCampusDto {
   @Min(0)
   buildingManagerBaseSalary?: number;
 }
-export class UpdateCampusDto {
+export class UpdateCampusDto extends PartialType(CreateCampusDto) {
   /** Enrollment is restricted to super-admins and the owning organization's administrators. */
   @IsOptional() @IsBoolean() nightEnabled?: boolean;
   @IsOptional() @IsBoolean() parcelEnabled?: boolean;
-  /** 仅平台账号可调整；组织账号由控制器锁定在本组织。 */
-  @IsOptional() @IsString() @MinLength(1) organizationId?: string;
-  @IsOptional() @IsString() @MinLength(2) @MaxLength(30) name?: string;
-  @IsOptional() @IsString() @MinLength(2) @MaxLength(15) shortName?: string;
-  @IsOptional() @IsString() @MinLength(2) @MaxLength(30) warehouseName?: string;
-  @IsOptional() @IsString() @MaxLength(100) address?: string;
   @IsOptional() @IsIn(['active', 'inactive']) status?: 'active' | 'inactive';
-  @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(0)
-  deliveryFeeInstant?: number;
-  @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(0)
-  deliveryFeeScheduled?: number;
-  @IsOptional() @Type(() => Number) @IsInt() @Min(0) deliveryThreshold?: number;
-  /** 楼长月度底薪（IKDOIU，分）：0 = 无底薪（纯提成+调整）。 */
-  @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(0)
-  buildingManagerBaseSalary?: number;
   /** 客服电话（IKHMF1 校区自定义）：座机/400/手机号，3-20 位数字与- */
   @IsOptional()
   @Matches(/^[0-9-]{3,20}$/, { message: '客服电话格式不正确' })
@@ -1010,11 +863,14 @@ export class CreateOrganizationDto {
  * wxSecret/mchApiV3Key/privateKey 三个敏感字段**只写不回读**——更新传值
  * =覆盖，显式传 null =清除，不传 =保留；其余非敏感字段空串 =清空。
  */
-export class UpdateOrganizationDto {
-  @IsOptional() @IsBoolean() nightEnabled?: boolean;
-  @IsOptional() @IsBoolean() parcelEnabled?: boolean;
-  @IsOptional() @IsString() @MinLength(2) @MaxLength(50) name?: string;
-  @IsOptional() @IsString() @MinLength(1) @MaxLength(20) shortName?: string;
+export class UpdateOrganizationDto extends PartialType(
+  PickType(CreateOrganizationDto, [
+    'nightEnabled',
+    'parcelEnabled',
+    'name',
+    'shortName',
+  ] as const),
+) {
   /** 换绑 AppID（唯一性强校验同创建；登记即生效） */
   @IsOptional()
   @Matches(/^wx[0-9a-f]{16}$/, { message: 'AppID 须为 wx 开头 18 位' })
@@ -1122,9 +978,7 @@ export class UpsertWheelDto {
 }
 
 /** 楼长招募资料补录（IKEAGE）：身份证等运营线下收集后代录（C 端不采集）。 */
-export class UpdateRecruitApplicationDto {
-  @IsOptional() @IsString() @MaxLength(30) idCardNo?: string;
-  @IsOptional() @IsArray() @IsString({ each: true }) idCardImages?: string[];
+export class UpdateRecruitApplicationDto extends UpdateRecruitIdcardDto {
   /** 运营备注（面试评价等，admin 独立字段；候选人自我介绍在 note 不经此处） */
   @IsOptional() @IsString() @MaxLength(200) staffRemark?: string;
   /** @deprecated 兼容旧调用（实为运营备注误用），保存接口已切换 staffRemark */
@@ -1179,9 +1033,9 @@ export class CreateSlotDto {
   @IsString() @MinLength(2) @MaxLength(20) label!: string;
   @IsOptional() @Type(() => Number) @IsInt() @Min(0) capacity?: number;
 }
-export class UpdateSlotDto {
-  @IsOptional() @IsString() @MinLength(2) @MaxLength(20) label?: string;
-  @IsOptional() @Type(() => Number) @IsInt() @Min(0) capacity?: number;
+export class UpdateSlotDto extends PartialType(
+  OmitType(CreateSlotDto, ['campusId'] as const),
+) {
   @IsOptional() @IsBoolean() available?: boolean;
 }
 /** 小程序公告（IKHM1P）：校区多条 + 生效窗 + 启停。 */
@@ -1192,10 +1046,9 @@ export class CreateNoticeDto {
   @IsString() startsAt!: string;
   @IsString() endsAt!: string;
 }
-export class UpdateNoticeDto {
-  @IsOptional() @IsString() @MinLength(2) @MaxLength(200) content?: string;
-  @IsOptional() @IsString() startsAt?: string;
-  @IsOptional() @IsString() endsAt?: string;
+export class UpdateNoticeDto extends PartialType(
+  OmitType(CreateNoticeDto, ['businessType', 'campusId'] as const),
+) {
   @IsOptional() @IsIn(['active', 'disabled']) status?: 'active' | 'disabled';
 }
 

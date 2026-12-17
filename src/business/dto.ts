@@ -1,3 +1,4 @@
+import { PartialType, PickType } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
   ArrayMinSize,
@@ -53,20 +54,14 @@ export class CreateAddressDto {
   phone!: string;
   @IsOptional() isDefault?: boolean;
 }
-export class UpdateAddressDto {
+export class UpdateAddressDto extends PartialType(
+  PickType(CreateAddressDto, ['floor', 'phone'] as const),
+) {
   @IsOptional()
   @IsString({ message: '楼栋名称格式不正确' })
   buildingName?: string;
-  @IsOptional()
-  @IsInt({ message: '楼层必须是数字' })
-  @Min(1, { message: '楼层至少为 1' })
-  floor?: number;
   @IsOptional() @IsString({ message: '寝室号格式不正确' }) room?: string;
   @IsOptional() @IsString({ message: '联系人格式不正确' }) contactName?: string;
-  @IsOptional()
-  @IsString()
-  @Matches(/^1\d{10}$/, { message: '手机号格式不正确' })
-  phone?: string;
 }
 export class CartQuantityDto {
   @IsInt() @Min(0) quantity!: number;

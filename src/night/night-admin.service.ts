@@ -20,6 +20,7 @@ import { Prisma, type Product } from '@prisma/client';
 import { NightDepositRefundService } from './night-deposit-refund.service';
 import { NightReportingService } from './night-reporting.service';
 import { PrismaService } from '../database/prisma.service';
+import { advisoryLock } from '../common/db-lock';
 import { PaymentsService } from '../payments/payments.service';
 import { NightOrderService } from './night-order.service';
 import {
@@ -309,7 +310,7 @@ export class NightAdminService {
     await this.campusGuard(campusId);
     const barcode = body.barcode?.trim() || null;
     const product = await this.db.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`night-catalog-${campusId}`}))::text`;
+      await advisoryLock(tx, 'night-catalog-', campusId);
       let warehouse = barcode
         ? await tx.product.findFirst({
             where: {

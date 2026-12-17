@@ -1,3 +1,10 @@
+import {
+  PRE_DELIVERY_REFUNDABLE_STATUSES,
+  refundRestoreTarget,
+} from '../common/order-state';
+
+export { PRE_DELIVERY_REFUNDABLE_STATUSES, refundRestoreTarget };
+
 /**
  * 审核后的最终退款金额：
  * - 未发货悔单是整单退款，没有 RefundItem，必须保留申请时锁定的金额；
@@ -37,36 +44,6 @@ export function orderArrived(status: string): boolean {
     (ARRIVED_STATUSES as readonly string[]).includes(status) ||
     status === 'after-sales'
   );
-}
-
-/**
- * 后台整单退款申请/批准的订单状态白名单（IKRSIY #110 追加，道哥
- * 2026-10-31 定稿）：已支付未履约完成的单——未出库（paid/picking）与
- * 已出库未送达——一律可从后台发起整单退款申请，批准通道与创建通道
- * 共用本表，杜绝「创建放行、批准被拦」的口径漂移。
- */
-export const PRE_DELIVERY_REFUNDABLE_STATUSES = [
-  'paid',
-  'picking',
-  'waiting-first-mile',
-  'arrived',
-  'first-mile',
-  'waiting-handover',
-  'last-mile',
-] as const;
-
-/**
- * 退款撤销/拒绝/受理失败回滚订单的目标状态（IKRSIY #110 追加）：
- * 未履约完成的快照状态原样回滚，快照缺失/未知兜底 delivered（兼容存量
- * after-sale 数据）。文案由调用方按 ORDER_STATUS_TEXT 取。
- */
-export function refundRestoreTarget(beforeStatus: string): string {
-  const restorable = new Set<string>([
-    ...PRE_DELIVERY_REFUNDABLE_STATUSES,
-    'delivered',
-    'completed',
-  ]);
-  return restorable.has(beforeStatus) ? beforeStatus : 'delivered';
 }
 
 /**

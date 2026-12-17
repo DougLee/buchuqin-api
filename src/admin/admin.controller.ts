@@ -29,6 +29,7 @@ import type { AuthRequest } from '../auth/jwt-auth.guard';
 import { ok } from '../common/api-response';
 import { HQ_CAMPUS_ID, OFFICIAL_CAMPUS_ID } from '../common/campus';
 import { filterByKeyword, paginate } from '../common/pagination';
+import { beijingDate } from '../common/time';
 import { AdminService } from './admin.service';
 import { AdminAuthGuard } from './rbac/admin-auth.guard';
 import { RbacService, matchUrl } from './rbac/rbac.service';
@@ -1274,9 +1275,7 @@ export class AdminController {
   ) {
     // 总部日报=平台动作（purchase.read 平台码，校区授权拿不到）
     // 缺省=昨日（T+1 口径）
-    const yesterday = new Date(Date.now() + 8 * 3600 * 1000 - 86400 * 1000)
-      .toISOString()
-      .slice(0, 10);
+    const yesterday = beijingDate(new Date(), -1);
     return ok(
       await this.service.hqDailyReport(
         start || yesterday,
@@ -1306,9 +1305,7 @@ export class AdminController {
     if (!hqScope && !req.user.campusId)
       throw new ForbiddenException('账号未绑定校区');
     // 缺省=昨日（T+1 口径）
-    const yesterday = new Date(Date.now() + 8 * 3600 * 1000 - 86400 * 1000)
-      .toISOString()
-      .slice(0, 10);
+    const yesterday = beijingDate(new Date(), -1);
     return ok(
       await this.service.campusDailyReport(
         start || yesterday,
@@ -1334,9 +1331,7 @@ export class AdminController {
   ) {
     const ctx = this.ctx(req);
     if (!ctx.super) throw new ForbiddenException('仅超级管理员可查看行为分析');
-    const today = new Date(Date.now() + 8 * 3600 * 1000)
-      .toISOString()
-      .slice(0, 10);
+    const today = beijingDate();
     return ok(
       await this.service.analyticsSummary(
         start || today,

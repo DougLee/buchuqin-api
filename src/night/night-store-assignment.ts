@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { assertNightEnabled } from '../common/night-access';
+import { advisoryLock } from '../common/db-lock';
 import type { NightInventoryService } from './night-inventory.service';
 
 type Tx = Prisma.TransactionClient;
@@ -49,10 +50,9 @@ export async function lockManagerAssignments(
   tx: Tx,
   mode: 'read' | 'write' = 'write',
 ) {
-  const key = 'staff-manager-assignments';
-  if (mode === 'read')
-    await tx.$queryRaw`SELECT pg_advisory_xact_lock_shared(hashtext(${key}))::text`;
-  else await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${key}))::text`;
+  await advisoryLock(tx, 'staff-manager-assignments', undefined, {
+    shared: mode === 'read',
+  });
 }
 
 export function assertSameDutyBuilding(

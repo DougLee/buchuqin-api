@@ -7,6 +7,7 @@ import {
 import { ParcelOrder, Prisma } from '@prisma/client';
 import { randomInt } from 'node:crypto';
 import { parsePagination } from '../common/pagination';
+import { BEIJING_OFFSET_MS } from '../common/time';
 import { PrismaService } from '../database/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ParcelConfigService, Tx, lockKey } from './parcel-config.service';
@@ -987,9 +988,9 @@ export class ParcelOrdersService {
           '已取件订单不可退回大厅',
         );
         await lockKey(tx, 'runner:' + userId);
-        const cnToday = new Date(now.getTime() + 8 * 3600000);
+        const cnToday = new Date(now.getTime() + BEIJING_OFFSET_MS);
         cnToday.setUTCHours(0, 0, 0, 0);
-        const dayStart = new Date(cnToday.getTime() - 8 * 3600000);
+        const dayStart = new Date(cnToday.getTime() - BEIJING_OFFSET_MS);
         const releasedToday = await tx.parcelEvent.count({
           where: {
             actorId: userId,

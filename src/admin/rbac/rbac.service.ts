@@ -12,6 +12,7 @@ import type { CreateAccountDto, UpdateAccountDto } from '../dto';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../../database/prisma.service';
 import { HQ_CAMPUS_ID } from '../../common/campus';
+import { advisoryLock } from '../../common/db-lock';
 import { nightAccess, hasCampusNightHistory } from '../../common/night-access';
 import {
   parcelAccess,
@@ -868,7 +869,7 @@ export class RbacService {
   }
 
   private async lockSuperGuard(tx: Prisma.TransactionClient) {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SUPER_GUARD_LOCK})`;
+    await advisoryLock(tx, SUPER_GUARD_LOCK);
   }
 
   /* ==================== 账号-角色授权管理（仅超管） ==================== */

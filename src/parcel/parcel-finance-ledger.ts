@@ -2,6 +2,8 @@ import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { ParcelOrder, Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { jsonStr } from '../common/order-types';
+import { formatYuan } from '../common/money';
+import { BEIJING_OFFSET_MS } from '../common/time';
 import { ParcelCouponService, fields } from './parcel-finance-coupons';
 import { maskContactName } from './parcel-rules';
 
@@ -17,12 +19,12 @@ const roles = ['runner', 'station', 'campus', 'platform'] as const;
 const day = 86400000;
 
 export function parcelWeek(date: Date) {
-  const local = new Date(date.getTime() + 8 * 3600000);
+  const local = new Date(date.getTime() + BEIJING_OFFSET_MS);
   local.setUTCHours(0, 0, 0, 0);
   local.setUTCDate(local.getUTCDate() - ((local.getUTCDay() + 6) % 7));
   return {
     period: local.toISOString().slice(0, 10),
-    starts: new Date(local.getTime() - 8 * 3600000),
+    starts: new Date(local.getTime() - BEIJING_OFFSET_MS),
   };
 }
 
@@ -164,9 +166,7 @@ export abstract class ParcelLedger extends ParcelCouponService {
     });
     const remaining = trade.amount - (prev._sum.amount ?? 0);
     if (amount <= 0 || amount > remaining)
-      throw new BadRequestException(
-        `可退余额为 ¥${(remaining / 100).toFixed(2)}`,
-      );
+      throw new BadRequestException(`可退余额为 ¥${formatYuan(remaining)}`);
     await this.requestRefundLine(tx, order, trade.id, amount, reason);
     const shouldVoid = voidUnbilled || amount === remaining;
     if (shouldVoid) {

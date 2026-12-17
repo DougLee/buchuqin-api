@@ -17,6 +17,7 @@ import { readFileSync } from 'node:fs';
 import { PrismaService } from '../database/prisma.service';
 import { BusinessService } from '../business/business.service';
 import { campusWechatConfig, normalizePem } from '../common/wechat-org';
+import { formatBeijingRfc3339 } from '../common/time';
 import type { OrderPayHooks } from '../business/order-pay-hooks';
 
 /** 微信支付 v3 商户 API 主机（下单/证书下载都走这里，不是 api.weixin.qq.com）。 */
@@ -121,13 +122,7 @@ export interface LatePaymentHandler {
 
 /** 微信 v3 time_expire 要求的北京时间格式：yyyy-MM-DDTHH:mm:ss+08:00 */
 function rfc3339Beijing(date: Date): string {
-  const shifted = new Date(date.getTime() + 8 * 3600_000);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(
-    shifted.getUTCDate(),
-  )}T${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(
-    shifted.getUTCSeconds(),
-  )}+08:00`;
+  return formatBeijingRfc3339(date, false);
 }
 
 /**

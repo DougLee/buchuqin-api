@@ -102,8 +102,17 @@ import {
   ORDER_STATUSES,
   ORDER_STATUS_TEXT,
   markTimelineStep,
+  restoreOrderFromRefund,
   type OrderStatus,
 } from '../common/order-state';
+import { advisoryLock } from '../common/db-lock';
+import { formatYuan } from '../common/money';
+import {
+  beijingDate,
+  parseBeijingDateEnd,
+  parseBeijingDateStart,
+  requireBeijingDateRange,
+} from '../common/time';
 import { HQ_CAMPUS_ID, OFFICIAL_CAMPUS_ID } from '../common/campus';
 import { assertMarketingEnabled } from '../common/capability';
 import { campusStaffDelivery } from '../common/organization';
@@ -786,19 +795,13 @@ export class AdminService {
    * 兜底成组）。start/end 为北京时间自然日（YYYY-MM-DD），缺省本月。
    */
   async buildingRank(start?: string, end?: string, campusId?: string) {
-    const today = new Date(Date.now() + 8 * 3600 * 1000)
-      .toISOString()
-      .slice(0, 10);
-    const startDay = start || `${today.slice(0, 7)}-01`;
-    const endDay = end || today;
-    const startAt = new Date(`${startDay}T00:00:00+08:00`);
-    const endAt = new Date(`${endDay}T23:59:59.999+08:00`);
-    if (
-      Number.isNaN(startAt.getTime()) ||
-      Number.isNaN(endAt.getTime()) ||
-      startAt > endAt
-    )
-      throw new BadRequestException('日期范围不合法');
+    const today = beijingDate();
+    const { startAt, endAt } = requireBeijingDateRange(
+      start,
+      end,
+      `${today.slice(0, 7)}-01`,
+      today,
+    );
     const orders = await this.db.order.findMany({
       where: {
         status: { notIn: ['pending-payment', 'cancelled'] },
@@ -2812,19 +2815,13 @@ export class AdminService {
    * start/end 过滤 createdAt（北京时间自然日），缺省本月。
    */
   async stocktakeStats(start?: string, end?: string, campusId?: string) {
-    const today = new Date(Date.now() + 8 * 3600 * 1000)
-      .toISOString()
-      .slice(0, 10);
-    const startDay = start?.trim() || `${today.slice(0, 7)}-01`;
-    const endDay = end?.trim() || today;
-    const startAt = new Date(`${startDay}T00:00:00+08:00`);
-    const endAt = new Date(`${endDay}T23:59:59.999+08:00`);
-    if (
-      Number.isNaN(startAt.getTime()) ||
-      Number.isNaN(endAt.getTime()) ||
-      startAt > endAt
-    )
-      throw new BadRequestException('日期范围不合法');
+    const today = beijingDate();
+    const { startAt, endAt } = requireBeijingDateRange(
+      start,
+      end,
+      `${today.slice(0, 7)}-01`,
+      today,
+    );
     const txns = await this.db.inventoryTxn.findMany({
       where: {
         type: 'adjust',
@@ -3586,19 +3583,13 @@ export class AdminService {
     campusId?: string,
     keyword?: string,
   ) {
-    const today = new Date(Date.now() + 8 * 3600 * 1000)
-      .toISOString()
-      .slice(0, 10);
-    const startDay = start?.trim() || `${today.slice(0, 7)}-01`;
-    const endDay = end?.trim() || today;
-    const startAt = new Date(`${startDay}T00:00:00+08:00`);
-    const endAt = new Date(`${endDay}T23:59:59.999+08:00`);
-    if (
-      Number.isNaN(startAt.getTime()) ||
-      Number.isNaN(endAt.getTime()) ||
-      startAt > endAt
-    )
-      throw new BadRequestException('日期范围不合法');
+    const today = beijingDate();
+    const { startAt, endAt } = requireBeijingDateRange(
+      start,
+      end,
+      `${today.slice(0, 7)}-01`,
+      today,
+    );
     const kw = keyword?.trim();
     const rows = await this.db.purchaseRecord.findMany({
       where: {
@@ -3612,7 +3603,7 @@ export class AdminService {
     // 到期预警口径：expired=到期时刻已过北京时间今日 0 点；expiring=到期日
     // 距今 ≤30 自然日（按 UTC 日界差取整，'YYYY-MM-DD' 串落库即 UTC 零点，
     // 不受北京 8 小时偏移影响——ceil 会把 30 天整算成 31 天）
-    const todayStart = new Date(`${today}T00:00:00+08:00`).getTime();
+    const todayStart = parseBeijingDateStart(today).getTime();
     const todayUtc = new Date(`${today}T00:00:00Z`).getTime();
     const DAY_MS = 86400 * 1000;
     return rows.map((r) => {
@@ -4376,14 +4367,7 @@ export class AdminService {
     costRead = true,
   ) {
     // 业务日界按北京时间切
-    const startAt = new Date(`${start}T00:00:00+08:00`);
-    const endAt = new Date(`${end}T23:59:59.999+08:00`);
-    if (
-      Number.isNaN(startAt.getTime()) ||
-      Number.isNaN(endAt.getTime()) ||
-      startAt > endAt
-    )
-      throw new BadRequestException('日期范围不合法');
+    const { startAt, endAt } = requireBeijingDateRange(start, end, start, end);
     const shipments = await this.db.restockShipment.findMany({
       where: {
         receivedAt: { gte: startAt, lte: endAt },
@@ -4411,9 +4395,7 @@ export class AdminService {
       }
     >();
     for (const s of shipments) {
-      const date = new Date(s.receivedAt!.getTime() + 8 * 3600 * 1000)
-        .toISOString()
-        .slice(0, 10);
+      const date = beijingDate(s.receivedAt!);
       const k = `${date}|${s.campusId}`;
       const cur = agg.get(k) ?? {
         date,
@@ -4492,12 +4474,8 @@ export class AdminService {
     page = 1,
     pageSize = 20,
   ) {
-    const startAt = opts.start
-      ? new Date(`${opts.start}T00:00:00+08:00`)
-      : undefined;
-    const endAt = opts.end
-      ? new Date(`${opts.end}T23:59:59.999+08:00`)
-      : undefined;
+    const startAt = opts.start ? parseBeijingDateStart(opts.start) : undefined;
+    const endAt = opts.end ? parseBeijingDateEnd(opts.end) : undefined;
     const where = {
       ...(opts.staffId ? { staffId: opts.staffId } : {}),
       ...(startAt || endAt
@@ -4552,8 +4530,8 @@ export class AdminService {
    * 业务日界北京时间切（与日报同口径）。
    */
   async analyticsSummary(start: string, end: string, campusId?: string) {
-    const startAt = new Date(`${start}T00:00:00+08:00`);
-    const endAt = new Date(`${end}T23:59:59.999+08:00`);
+    const startAt = parseBeijingDateStart(start);
+    const endAt = parseBeijingDateEnd(end);
     const evFilter = campusId
       ? Prisma.sql`AND "campusId" = ${campusId}`
       : Prisma.empty;
@@ -4649,14 +4627,7 @@ export class AdminService {
     },
   ) {
     // 业务日界按北京时间切
-    const startAt = new Date(`${start}T00:00:00+08:00`);
-    const endAt = new Date(`${end}T23:59:59.999+08:00`);
-    if (
-      Number.isNaN(startAt.getTime()) ||
-      Number.isNaN(endAt.getTime()) ||
-      startAt > endAt
-    )
-      throw new BadRequestException('日期范围不合法');
+    const { startAt, endAt } = requireBeijingDateRange(start, end, start, end);
     // 数据范围：平台视角（hq/admin）可跨校区筛选；校区角色锁本校区
     const campusId = opts.hqScope ? opts.campusId : opts.userCampusId;
     const orders = await this.db.order.findMany({
@@ -4715,9 +4686,7 @@ export class AdminService {
       }
     >();
     for (const o of scoped) {
-      const date = new Date(o.paidAt!.getTime() + 8 * 3600 * 1000)
-        .toISOString()
-        .slice(0, 10);
+      const date = beijingDate(o.paidAt!);
       const k = `${date}|${o.campusId}`;
       const cur = agg.get(k) ?? {
         date,
@@ -5112,8 +5081,8 @@ export class AdminService {
       },
       type: query.type?.trim() || undefined,
       createdAt: {
-        gte: start ? new Date(`${start}T00:00:00+08:00`) : undefined,
-        lte: end ? new Date(`${end}T23:59:59.999+08:00`) : undefined,
+        gte: start ? parseBeijingDateStart(start) : undefined,
+        lte: end ? parseBeijingDateEnd(end) : undefined,
       },
     };
     if (query.operator?.trim()) {
@@ -5161,12 +5130,6 @@ export class AdminService {
     if (keyword) return paginate(items, query.page, query.pageSize, keyword);
     return { items, page, pageSize, total };
   }
-  /** 手机号脱敏：保留前 3 后 4，中间四位打码（后台列表不落明文）。 */
-  private maskPhone(phone: string) {
-    return phone.length === 11
-      ? `${phone.slice(0, 3)}****${phone.slice(7)}`
-      : phone;
-  }
   /**
    * 订单列表（IKAJSP）：status 支持逗号分隔多状态——运营 Tab 是原始状态的
    * 分组（如「配送中」= waiting-first-mile,first-mile,last-mile），单值兼容旧下拉。
@@ -5195,8 +5158,8 @@ export class AdminService {
       ...(start || end
         ? {
             createdAt: {
-              ...(start ? { gte: new Date(`${start}T00:00:00+08:00`) } : {}),
-              ...(end ? { lte: new Date(`${end}T23:59:59.999+08:00`) } : {}),
+              ...(start ? { gte: parseBeijingDateStart(start) } : {}),
+              ...(end ? { lte: parseBeijingDateEnd(end) } : {}),
             },
           }
         : {}),
@@ -7098,11 +7061,7 @@ export class AdminService {
         if (!changed.count)
           throw new BadRequestException('申请状态已变化，请刷新');
         const after = await tx.refund.findUniqueOrThrow({ where: { id } });
-        await this.restoreOrderFromRefund(
-          tx,
-          refund.orderId,
-          refund.beforeStatus,
-        );
+        await restoreOrderFromRefund(tx, refund.orderId, refund.beforeStatus);
         return after;
       });
       await this.audit(
@@ -7223,7 +7182,7 @@ export class AdminService {
         refundableTotal
       )
         throw new BadRequestException(
-          `超出可退上限：本单最多还可退 ¥${((refundableTotal - Number(refundedBefore._sum.amount ?? 0)) / 100).toFixed(2)}`,
+          `超出可退上限：本单最多还可退 ¥${formatYuan(refundableTotal - Number(refundedBefore._sum.amount ?? 0))}`,
         );
       return tx.refund.update({
         where: { id },
@@ -7298,7 +7257,7 @@ export class AdminService {
       // 微信未受理：订单解锁回原状态（客服单可能未转售后态，尽力回滚）
       // pre-delivery 存量申请无快照时兜底 paid（回「仓库正在接单」仍属
       // 未履约区间，比错滚「已送达寝室」安全）
-      await this.restoreOrderFromRefund(
+      await restoreOrderFromRefund(
         this.db,
         refund.orderId,
         refund.source === 'pre-delivery' && !refund.beforeStatus
@@ -7498,9 +7457,7 @@ export class AdminService {
     const record = await this.db.$transaction(async (tx) => {
       // 同一订单的退款终态串行落账：避免回调与 Cron 并发导致重复回库、
       // 重复返券，或两笔部分退款合计全退却仍把订单恢复为已送达。
-      await tx.$queryRaw<Array<{ locked: string }>>`
-        SELECT pg_advisory_xact_lock(hashtext(${order.id}))::text AS locked
-      `;
+      await advisoryLock(tx, order.id);
       const currentRefund = await tx.refund.findUniqueOrThrow({
         where: { id: refund.id },
       });
@@ -7769,11 +7726,7 @@ export class AdminService {
                 : '退款未被微信受理，可重新批准发起',
           },
         });
-        await this.restoreOrderFromRefund(
-          tx,
-          refund.orderId,
-          refund.beforeStatus,
-        );
+        await restoreOrderFromRefund(tx, refund.orderId, refund.beforeStatus);
         // IKY6QE：晚到支付退款被微信关闭/异常——订单保持已关闭，写明待客服处理
         if (refund.source === AdminService.LATE_PAYMENT_SOURCE)
           await tx.order.updateMany({
@@ -7852,7 +7805,7 @@ export class AdminService {
     if (amount < 1) throw new BadRequestException('退款金额必须至少为 0.01 元');
     if (amount > ceiling)
       throw new BadRequestException(
-        `超出可退上限：本单最多可退 ¥${(ceiling / 100).toFixed(2)}`,
+        `超出可退上限：本单最多可退 ¥${formatYuan(ceiling)}`,
       );
     const created = await this.db.refund.create({
       data: {
@@ -7922,7 +7875,7 @@ export class AdminService {
       if (amt != null) {
         if (amt < 0 || amt > cap)
           throw new BadRequestException(
-            `${item.productName} 金额超出该行上限 ¥${(cap / 100).toFixed(2)}`,
+            `${item.productName} 金额超出该行上限 ¥${formatYuan(cap)}`,
           );
         item.amount = Math.round(amt);
       }
@@ -7949,7 +7902,7 @@ export class AdminService {
     const preAlready = Number(preReserved._sum.amount ?? 0);
     if (total + preAlready > preGoodsPaid)
       throw new BadRequestException(
-        `超出可退上限：本单最多还可退 ¥${((preGoodsPaid - preAlready) / 100).toFixed(2)}`,
+        `超出可退上限：本单最多还可退 ¥${formatYuan(preGoodsPaid - preAlready)}`,
       );
     if (!this.payments)
       // 校验全过再验支付通道（便于测试上限逻辑）
@@ -7977,7 +7930,7 @@ export class AdminService {
       const already = Number(reserved._sum.amount ?? 0);
       if (total + already > goodsPaid)
         throw new BadRequestException(
-          `超出可退上限：本单最多还可退 ¥${((goodsPaid - already) / 100).toFixed(2)}`,
+          `超出可退上限：本单最多还可退 ¥${formatYuan(goodsPaid - already)}`,
         );
       return tx.refund.create({
         data: {
@@ -8009,23 +7962,6 @@ export class AdminService {
       scope,
       input.remark?.slice(0, 200) ?? '',
     );
-  }
-
-  /** 退款申请撤销/拒绝后订单回滚（与 C 端撤销共用口径，仅当订单仍在售后态）。 */
-  private async restoreOrderFromRefund(
-    tx: Prisma.TransactionClient,
-    orderId: string,
-    beforeStatus: string,
-  ) {
-    // 回滚目标覆盖全部未履约完成状态（IKRSIY #110 追加）：pre-delivery
-    // 整单申请可来自已出库未送达单，快照状态必须在映射内，否则未送达
-    // 单被驳后会错滚成「已送达寝室」。文案统一取 ORDER_STATUS_TEXT。
-    const target = refundRestoreTarget(beforeStatus);
-    const statusText = ORDER_STATUS_TEXT[target as OrderStatus] ?? '已送达寝室';
-    await tx.order.updateMany({
-      where: { id: orderId, status: 'after-sales' },
-      data: { status: target, statusText },
-    });
   }
   /** 提成规则列表（版本倒序，含失效规则）。 */
   async commissionRules(campusId: string) {
@@ -9501,12 +9437,12 @@ export class AdminService {
     let claimedFrom: Date | undefined;
     let claimedTo: Date | undefined;
     if (opts.start?.trim()) {
-      claimedFrom = new Date(`${opts.start.trim()}T00:00:00+08:00`);
+      claimedFrom = parseBeijingDateStart(opts.start);
       if (Number.isNaN(claimedFrom.getTime()))
         throw new BadRequestException('开始日期不合法');
     }
     if (opts.end?.trim()) {
-      claimedTo = new Date(`${opts.end.trim()}T23:59:59.999+08:00`);
+      claimedTo = parseBeijingDateEnd(opts.end);
       if (Number.isNaN(claimedTo.getTime()))
         throw new BadRequestException('结束日期不合法');
     }

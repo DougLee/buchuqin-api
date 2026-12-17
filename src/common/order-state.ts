@@ -226,3 +226,50 @@ export function markTimelineStep(
   }
   return json(steps);
 }
+
+/**
+ * 后台整单退款申请/批准的订单状态白名单（IKRSIY #110 追加，道哥
+ * 2026-10-31 定稿）：已支付未履约完成的单——未出库（paid/picking）与
+ * 已出库未送达——一律可从后台发起整单退款申请，批准通道与创建通道
+ * 共用本表，杜绝「创建放行、批准被拦」的口径漂移。
+ */
+export const PRE_DELIVERY_REFUNDABLE_STATUSES = [
+  'paid',
+  'picking',
+  'waiting-first-mile',
+  'arrived',
+  'first-mile',
+  'waiting-handover',
+  'last-mile',
+] as const;
+
+const RESTORABLE_REFUND_STATUSES = new Set<string>([
+  ...PRE_DELIVERY_REFUNDABLE_STATUSES,
+  'delivered',
+  'completed',
+]);
+
+/**
+ * 退款撤销/拒绝/受理失败回滚订单的目标状态（IKRSIY #110 追加）：
+ * 未履约完成的快照状态原样回滚，快照缺失/未知兜底 delivered（兼容存量
+ * after-sale 数据）。文案由调用方按 ORDER_STATUS_TEXT 取。
+ */
+export function refundRestoreTarget(beforeStatus: string): string {
+  return RESTORABLE_REFUND_STATUSES.has(beforeStatus)
+    ? beforeStatus
+    : 'delivered';
+}
+
+/** 退款申请撤销/拒绝后订单回滚（C 端撤销与后台审核共用口径，仅当订单仍在售后态）。 */
+export async function restoreOrderFromRefund(
+  tx: Pick<Prisma.TransactionClient, 'order'>,
+  orderId: string,
+  beforeStatus: string,
+): Promise<void> {
+  const target = refundRestoreTarget(beforeStatus);
+  const statusText = ORDER_STATUS_TEXT[target as OrderStatus] ?? '已送达寝室';
+  await tx.order.updateMany({
+    where: { id: orderId, status: 'after-sales' },
+    data: { status: target, statusText },
+  });
+}

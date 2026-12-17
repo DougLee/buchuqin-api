@@ -1,6 +1,7 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { ParcelOrder, Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
+import { parseBeijingDateEnd, parseBeijingDateStart } from '../common/time';
 
 export type FinanceInput = Record<string, unknown>;
 export const fields = (v: unknown): FinanceInput =>
@@ -148,10 +149,10 @@ export class ParcelCouponService {
     }
     const createdAt: Prisma.DateTimeFilter = {};
     if (query.start && /^\d{4}-\d{2}-\d{2}$/.test(query.start)) {
-      createdAt.gte = new Date(`${query.start}T00:00:00+08:00`);
+      createdAt.gte = parseBeijingDateStart(query.start);
     }
     if (query.end && /^\d{4}-\d{2}-\d{2}$/.test(query.end)) {
-      createdAt.lte = new Date(`${query.end}T23:59:59.999+08:00`);
+      createdAt.lte = parseBeijingDateEnd(query.end);
     }
     if (createdAt.gte || createdAt.lte) where.createdAt = createdAt;
 

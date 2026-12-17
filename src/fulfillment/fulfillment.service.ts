@@ -12,6 +12,7 @@ import { PrismaService } from '../database/prisma.service';
 import { AdminService } from '../admin/admin.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { markTimelineStep, ORDER_STATUS_TEXT } from '../common/order-state';
+import { BEIJING_OFFSET_MS, formatBeijingDateTime } from '../common/time';
 import {
   campusOrganizationId,
   campusStaffDelivery,
@@ -1004,7 +1005,7 @@ export class FulfillmentService {
       },
     });
     // 北京时间今天 0 点（容器 UTC，+8 偏移后取当日零点）
-    const cnMidnight = new Date(Date.now() + 8 * 3600_000);
+    const cnMidnight = new Date(Date.now() + BEIJING_OFFSET_MS);
     cnMidnight.setUTCHours(0, 0, 0, 0);
     // IKXLV5：服务号绑定状态——绑定表（本组织服务号）优先，旧列垫片兜底；
     // 骑手端据此展示「关注服务号」引导。org-a 的服务号是 env 配置
@@ -1323,14 +1324,8 @@ export class FulfillmentService {
           : 'building-manager',
       // IKI7LZ：deadline（estimatedArrival 纯时段文案跨天歧义）退出骑手端，
       // 改展示「下单时间（北京时间）」——客观数据零歧义
-      orderedAt: (() => {
-        const t = new Date(
-          (order.paidAt ?? order.createdAt).getTime() + 8 * 3600_000,
-        );
-        const iso = t.toISOString();
-        // 道哥 2026-09-24：带年份（YYYY-MM-DD HH:mm）
-        return `${iso.slice(0, 10)} ${iso.slice(11, 16)}`;
-      })(),
+      // 道哥 2026-09-24：带年份（YYYY-MM-DD HH:mm）
+      orderedAt: formatBeijingDateTime(order.paidAt ?? order.createdAt),
       warehouse: warehouseName ?? '',
       // 骑手联系信息（IKP0AP）：任务卡展示接单配送员姓名+电话（交接场景楼长
       // 可直接联系骑手）；未接单/抢单池为 null。

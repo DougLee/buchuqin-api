@@ -1,3 +1,4 @@
+import { OmitType, PartialType } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
   ArrayMinSize,
@@ -64,27 +65,14 @@ export class NightCatalogCreateDto {
   @IsOptional() @IsString() barcode?: string;
 }
 
-export class NightCatalogUpdateDto {
-  @IsOptional()
-  @IsIn(['none', 'once', 'weekly', 'monthly'])
-  purchaseLimit?: string;
-  @IsOptional() @IsInt() @Min(1) @Max(9999) purchaseLimitQty?: number;
+export class NightCatalogUpdateDto extends PartialType(
+  OmitType(NightCatalogCreateDto, [
+    'campusId',
+    'barcode',
+    'categoryId',
+  ] as const),
+) {
   @IsOptional() @IsString() @MinLength(1) categoryId?: string;
-  @IsOptional() @IsString() @MinLength(1) @MaxLength(20) retailUnit?: string;
-  @IsOptional() @IsString() @MinLength(1) @MaxLength(60) name?: string;
-  @IsOptional() @IsInt() @Min(1) price?: number;
-  @IsOptional() @IsInt() @Min(0) originalPrice?: number;
-  @IsOptional() @IsString() image?: string;
-  @IsOptional()
-  @IsArray()
-  @ArrayMaxSize(10)
-  @IsString({ each: true })
-  @MaxLength(2048, { each: true })
-  images?: string[];
-  @IsOptional() @IsString() @MaxLength(2000) description?: string;
-  @IsOptional() @IsBoolean() featured?: boolean;
-  @IsOptional() @IsInt() @Min(0) @Max(9999) featuredSort?: number;
-  @IsOptional() @IsString() subtitle?: string;
   /** on-sale / off-sale（下架后楼栋行不可再备货） */
   @IsOptional() @IsIn(['on-sale', 'off-sale']) status?: string;
 }
@@ -164,10 +152,7 @@ export class NightDepositDeductDto {
 }
 
 /** IKY6QE 追加：押金补录（线下收款补录/运营赠送额度），与 deduct 对称 */
-export class NightDepositAddDto {
-  @IsInt() @Min(1) amount!: number;
-  @IsString() @MinLength(1) @MaxLength(200) reason!: string;
-}
+export class NightDepositAddDto extends NightDepositDeductDto {}
 
 export class NightDepositRefundDto {
   @IsString() @MinLength(8) @MaxLength(80) requestId!: string;

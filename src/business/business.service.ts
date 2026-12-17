@@ -34,8 +34,12 @@ import {
   buildOrderTimeline,
   DELIVERING_STATUSES,
   markTimelineStep,
+  restoreOrderFromRefund,
   statusPhase,
 } from '../common/order-state';
+import { advisoryLock } from '../common/db-lock';
+import { formatYuan } from '../common/money';
+import { beijingDate, beijingMinutes, hhmmToMinutes } from '../common/time';
 
 /** @deprecated Seed/test compatibility only; production services use Prisma. */
 import {
@@ -66,9 +70,6 @@ export interface WheelPrize {
 }
 
 const WHEEL_SLOTS = 8;
-/** 北京时间自然日（IKD6FB）：每日限抽的唯一键口径。 */
-const beijingDate = (now = new Date()) =>
-  new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(now);
 
 function parsePrizes(raw: string): WheelPrize[] {
   try {
@@ -125,8 +126,6 @@ export interface TimelineStep {
 const json = (value: unknown) =>
   JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
 const number = (value: Prisma.Decimal | number) => Number(value);
-/** 金额展示：分 → 元字符串（仅错误文案/通知文本用，接口一律返回分）。 */
-const yuan = (cents: number) => (cents / 100).toFixed(2);
 
 /** Refund 状态中文文案（IKHZKA；cancelled=用户撤销、failed=微信退款失败可重试）。 */
 export const REFUND_STATUS_TEXT: Record<string, string> = {
@@ -485,19 +484,6 @@ export class BusinessService {
       data: { userId, type, title, content, orderId, businessType: 'day' },
     });
   }
-  /** 北京时间当前时刻 → 当日分钟数（IKGI1C：判定一律用服务端上海时区，
-   *  不依赖部署机本地时区）。 */
-  private beijingMinutes(now = new Date()): number {
-    const hm = new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Asia/Shanghai',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).format(now);
-    const [h, m] = hm.split(':').map(Number);
-    return (h % 24) * 60 + m;
-  }
-
   /** 打烊停单判定（IKGI1C，2026-09-17 道哥定版）：手动开关优先；时间窗按
    *  请求时刻判定（不看送达时刻）。closeStart === closeEnd = 不打烊；
    *  closeStart < closeEnd 命中 = start <= now < end；closeStart > closeEnd
@@ -510,13 +496,9 @@ export class BusinessService {
     if (campus.manualClosed) return { closed: true, reason: 'manual' };
     const { closeStart: start, closeEnd: end } = campus;
     if (!start || !end || start === end) return { closed: false, reason: null };
-    const toMin = (s: string) => {
-      const [h, m] = s.split(':').map(Number);
-      return (h || 0) * 60 + (m || 0);
-    };
-    const now = this.beijingMinutes();
-    const s = toMin(start);
-    const e = toMin(end);
+    const now = beijingMinutes();
+    const s = hhmmToMinutes(start) ?? 0;
+    const e = hhmmToMinutes(end) ?? 0;
     const hit = s < e ? now >= s && now < e : now >= s || now < e;
     return { closed: hit, reason: hit ? 'window' : null };
   }
@@ -868,7 +850,7 @@ export class BusinessService {
   slotExpiredToday(label: string, now = new Date()): boolean {
     const s = this.parseSlotLabel(label);
     if (!s) return false;
-    const nowMin = this.beijingMinutes(now);
+    const nowMin = beijingMinutes(now);
     if (s.end <= s.start)
       return nowMin >= s.start || nowMin < s.end || s.start <= nowMin + 30;
     return s.start <= nowMin + 30;
@@ -879,11 +861,10 @@ export class BusinessService {
   private slotDayPrefix(label: string, now = new Date()): string {
     const s = this.parseSlotLabel(label);
     if (!s) return '';
-    const nowMin = this.beijingMinutes(now);
+    const nowMin = beijingMinutes(now);
     const isTomorrow = s.end <= s.start ? nowMin >= s.end : s.start <= nowMin;
     if (!isTomorrow) return '今天 ';
-    const d = new Date(now.getTime() + 8 * 3600_000 + 24 * 3600_000);
-    return `明天 (${d.toISOString().slice(5, 10).replace('-', '.')}) `;
+    return `明天 (${beijingDate(now, 1).slice(5).replace('-', '.')}) `;
   }
   async home(campusId: string, businessType = 'day') {
     if (!['day', 'night'].includes(businessType))
@@ -1209,7 +1190,7 @@ export class BusinessService {
       .digest('hex');
   }
   private async lockCart(tx: Prisma.TransactionClient, userId: string) {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`day-cart:${userId}`}, 0))`;
+    await advisoryLock(tx, 'day-cart:', userId, { extended: true });
   }
   async cart(userId: string) {
     const cart = await this.cartData(userId);
@@ -1526,7 +1507,7 @@ export class BusinessService {
     if (!cart.items.length) throw new BadRequestException('购物车为空');
     if (cart.productAmount < cart.deliveryThreshold)
       throw new BadRequestException(
-        `商品金额满${yuan(cart.deliveryThreshold)}元起送`,
+        `商品金额满${formatYuan(cart.deliveryThreshold)}元起送`,
       );
     if (!address) throw new BadRequestException('地址不存在或无权使用');
     // IKAJT2：地址必须属当前校区（切换校区后旧默认地址不再可结算）
@@ -2800,7 +2781,7 @@ export class BusinessService {
       if (row.coupon.expiresAt && row.coupon.expiresAt <= now)
         reason = '优惠券已过期';
       else if (cart.productAmount < threshold)
-        reason = `还差${yuan(threshold - cart.productAmount)}元可用`;
+        reason = `还差${formatYuan(threshold - cart.productAmount)}元可用`;
       else if (amount > cart.productAmount + fee)
         reason = '该单无法使用此优惠券';
       return {
@@ -3022,7 +3003,7 @@ export class BusinessService {
         this.refundAmountFor(order) - Number(reserved._sum.amount ?? 0);
       if (amount > available)
         throw new BadRequestException(
-          `超出可退上限：本单最多还可退 ¥${(Math.max(0, available) / 100).toFixed(2)}`,
+          `超出可退上限：本单最多还可退 ¥${formatYuan(Math.max(0, available))}`,
         );
       const created = await tx.refund.create({
         data: {
@@ -3122,11 +3103,7 @@ export class BusinessService {
         if (!changed.count)
           throw new BadRequestException('退款状态已变化，请刷新');
         const record = await tx.refund.findUniqueOrThrow({ where: { id } });
-        await this.restoreOrderFromRefund(
-          tx,
-          record.orderId,
-          record.beforeStatus,
-        );
+        await restoreOrderFromRefund(tx, record.orderId, record.beforeStatus);
         return this.refundView(record);
       });
     }
@@ -3134,27 +3111,6 @@ export class BusinessService {
     const item = await this.db.afterSale.findFirst({ where: { id, userId } });
     if (!item) throw new NotFoundException('售后单不存在');
     throw new BadRequestException('历史售后记录仅供查看，无法修改');
-  }
-
-  /** 退款申请撤销/拒绝后订单回滚：仅当订单仍在售后态时回（并发推进则不动）。 */
-  private async restoreOrderFromRefund(
-    tx: Prisma.TransactionClient,
-    orderId: string,
-    beforeStatus: string,
-  ) {
-    const target = ['paid', 'delivered', 'completed'].includes(beforeStatus)
-      ? beforeStatus
-      : 'delivered';
-    const statusText =
-      target === 'paid'
-        ? '仓库正在接单'
-        : target === 'completed'
-          ? '已确认收货'
-          : '已送达寝室';
-    await tx.order.updateMany({
-      where: { id: orderId, status: 'after-sales' },
-      data: { status: target, statusText },
-    });
   }
   async refunds(userId: string) {
     const items = await this.db.refund.findMany({

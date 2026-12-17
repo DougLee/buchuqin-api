@@ -12,7 +12,14 @@ import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../database/prisma.service';
 import { isFormalManagerRole } from '../auth/staff-roles';
 import { OFFICIAL_CAMPUS_ID } from '../common/campus';
+import { advisoryLock } from '../common/db-lock';
+import { formatYuan } from '../common/money';
 import { parsePagination } from '../common/pagination';
+import {
+  beijingDate,
+  parseBeijingDateEnd,
+  parseBeijingDateStart,
+} from '../common/time';
 import { Optional } from '@nestjs/common';
 import { PrinterService } from '../printer/printer.service';
 
@@ -240,15 +247,14 @@ export class NightInventoryService {
       ['lte', filters.to],
     ] as const) {
       if (!value) continue;
-      const date = new Date(
-        `${value}T${key === 'gte' ? '00:00:00.000' : '23:59:59.999'}+08:00`,
-      );
+      const date =
+        key === 'gte'
+          ? parseBeijingDateStart(value)
+          : parseBeijingDateEnd(value);
       if (
         !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
         !Number.isFinite(date.getTime()) ||
-        new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(
-          date,
-        ) !== value
+        beijingDate(date) !== value
       )
         throw new BadRequestException('日期格式无效');
       result[key] = date;
@@ -439,7 +445,7 @@ export class NightInventoryService {
     return this.db.$transaction(
       async (tx) => {
         // 与手动建档、官方库导入共用校区锁，保证同一仓库商品只创建一条夜宵资料。
-        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`night-catalog-${campusId}`}))::text`;
+        await advisoryLock(tx, 'night-catalog-', campusId);
         const products = await tx.product.findMany({
           where: {
             ...campusWarehouseProducts(campusId),
@@ -614,7 +620,7 @@ export class NightInventoryService {
     const ids = await this.catalogImportIds(campusId, productIds);
     return this.db.$transaction(
       async (tx) => {
-        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`night-catalog-${campusId}`}))::text`;
+        await advisoryLock(tx, 'night-catalog-', campusId);
         const officials = await tx.product.findMany({
           where: {
             id: { in: ids },
@@ -1077,7 +1083,7 @@ export class NightInventoryService {
         const quota = await this.summary(store.id, tx);
         if (totalValue > quota.usableQuota)
           throw new BadRequestException(
-            `押金额度不足：超出押金 ${((totalValue - quota.usableQuota) / 100).toFixed(2)} 元，请先补缴押金`,
+            `押金额度不足：超出押金 ${formatYuan(totalValue - quota.usableQuota)} 元，请先补缴押金`,
           );
         await this.reserveWarehouseStock(tx, store.campusId, items);
         for (const item of items) {

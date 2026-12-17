@@ -2,6 +2,9 @@ import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { PrismaService } from '../database/prisma.service';
 import { campusOrganizationId } from '../common/organization';
+import { formatYuan } from '../common/money';
+import { maskPhone } from '../common/sensitive';
+import { beijingDate, formatBeijingDateTime } from '../common/time';
 
 /**
  * 芯烨云（XPYUN）云打印小票（IKBT6N）。
@@ -289,7 +292,7 @@ export class PrinterService {
     // IKHFDZ 当日分拣序号：无号先取（每校区每自然日从 1，INSERT ON CONFLICT
     // 原子自增防并发重号）；有号复用（补打同单同号）。打印失败号已消耗即留空洞（定版）。
     if (order.dailySeq == null) {
-      const date = shanghaiDateKey(new Date());
+      const date = beijingDate(new Date());
       const rows: { seq: number }[] = await this.db.$queryRaw`
         INSERT INTO "CampusDailySeq" ("id", "campusId", "date", "seq")
         VALUES (${`seq-${order.campusId}-${date}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`}, ${order.campusId}, ${date}, 1)
@@ -417,7 +420,7 @@ export class PrinterService {
       TAG.center(TAG.big('不出寝食社')),
       TAG.center('打印机测试小票'),
       '-'.repeat(LINE_WIDTH),
-      `时间：${fmtTime(new Date())}`,
+      `时间：${formatBeijingDateTime(new Date())}`,
       `终端：${sn}`,
       '-'.repeat(LINE_WIDTH),
       TAG.center('连通正常，可打印订单小票'),
@@ -446,7 +449,7 @@ export class PrinterService {
     if (copyLabel) lines.push(TAG.center(TAG.bold(`— ${copyLabel} —`)));
     lines.push('-'.repeat(LINE_WIDTH));
     lines.push(`订单号：${order.orderNo}`);
-    lines.push(`下单时间：${fmtTime(order.createdAt)}`);
+    lines.push(`下单时间：${formatBeijingDateTime(order.createdAt)}`);
     lines.push(
       `配送方式：${order.deliveryMode === 'instant' ? '即时达' : '预约达'}` +
         (order.estimatedArrival ? ` ${order.estimatedArrival}` : ''),
@@ -528,15 +531,6 @@ function charWidth(ch: string): number {
     ? 2
     : 1;
 }
-/** 上海时区自然日 YYYY-MM-DD（IKHFDZ 发号日界：与票面时区口径一致） */
-function shanghaiDateKey(d: Date): string {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(d);
-}
 /** 品名折行（IKHFDZ 同批；IKRSJ2 起供品名大字半宽折行）：按 textWidth
  *  （中文 2 列/ASCII 1 列）逐字累计切行 */
 function wrapText(s: string, width: number): string[] {
@@ -595,28 +589,4 @@ function itemLine(left: string, right: string): string {
 /** 金额格式化：全角 ￥——半角 ¥(U+00A5) 不在 GBK 字符集，打印时会被云端静默丢弃。
  *  去掉多余尾零（2026-09-05 道哥决策）：￥11.00 → ￥11、￥3.50 → ￥3.5，
  *  数值语义不变，字符串更短——58mm 行宽紧张的根治手段。 */
-const yuan = (fen: number) => `￥${parseFloat((Number(fen) / 100).toFixed(2))}`;
-/** 小票时间固定按东八区渲染：API 容器时区是 UTC（无 TZ），getHours() 等本地
- *  方法在容器里会少 8 小时；业务是中国校园场景，显式锁 Asia/Shanghai 不依赖部署环境。 */
-const SHANGHAI_TIME = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  hourCycle: 'h23',
-});
-function fmtTime(t: Date | string): string {
-  const d = t instanceof Date ? t : new Date(t);
-  const parts = Object.fromEntries(
-    SHANGHAI_TIME.formatToParts(d).map((p) => [p.type, p.value]),
-  );
-  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
-}
-function maskPhone(phone?: string): string {
-  if (!phone) return '';
-  return phone.length === 11
-    ? `${phone.slice(0, 3)}****${phone.slice(7)}`
-    : phone;
-}
+const yuan = (fen: number) => `￥${parseFloat(formatYuan(Number(fen)))}`;

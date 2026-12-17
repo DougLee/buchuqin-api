@@ -21,6 +21,8 @@ import { PaymentsService } from '../payments/payments.service';
 import { NightPaymentHandler } from '../payments/payments.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { marketingEnabled } from '../common/capability';
+import { advisoryLock } from '../common/db-lock';
+import { formatYuan } from '../common/money';
 import {
   beijingDate,
   commissionOf,
@@ -557,7 +559,7 @@ export class NightOrderService implements NightPaymentHandler {
       if (productAmount < nightDeliveryThreshold) {
         const gap = nightDeliveryThreshold - productAmount;
         throw new BadRequestException(
-          `本楼夜宵满 ¥${(nightDeliveryThreshold / 100).toFixed(2)} 起送，还差 ¥${(gap / 100).toFixed(2)}`,
+          `本楼夜宵满 ¥${formatYuan(nightDeliveryThreshold)} 起送，还差 ¥${formatYuan(gap)}`,
         );
       }
       if (userCoupon) {
@@ -1991,7 +1993,7 @@ export class NightOrderService implements NightPaymentHandler {
           ...timeline,
           {
             key: 'refund',
-            title: '退款已到账 ¥' + (request.totalAmount / 100).toFixed(2),
+            title: '退款已到账 ¥' + formatYuan(request.totalAmount),
             time: new Date().toISOString(),
             refundId: request.id,
             productRefund: request.productAmount,
@@ -2065,7 +2067,7 @@ export class NightOrderService implements NightPaymentHandler {
           '订单 ' +
           order.orderNo +
           ' 已退款 ¥' +
-          (request.totalAmount / 100).toFixed(2) +
+          formatYuan(request.totalAmount) +
           '。',
       },
     });
@@ -2577,7 +2579,7 @@ export class NightOrderService implements NightPaymentHandler {
   async markBatchPaid(batch: string, operatorId: string, remark: string) {
     return this.db.$transaction(
       async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'night-settlement:' + batch}))`;
+        await advisoryLock(tx, 'night-settlement:', batch);
         const list = await tx.nightCommissionTxn.findMany({
           where: { settleBatch: batch, status: 'settled' },
           select: {

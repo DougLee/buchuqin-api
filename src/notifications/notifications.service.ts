@@ -9,6 +9,8 @@ import {
 } from '../common/organization';
 import { campusWechatConfig } from '../common/wechat-org';
 import { jsonRecord, jsonStr } from '../common/order-types';
+import { formatYuan } from '../common/money';
+import { formatBeijingDateTime, formatBeijingRfc3339 } from '../common/time';
 
 /** 订单最小形态（渠道推送只需这些字段，避免服务间循环依赖具体类型）。 */
 export interface OrderPushContext {
@@ -231,9 +233,7 @@ export class NotificationsService {
    * （fmtCn 同款思路，避免引时区库）。
    */
   private static rfc3339Cn(date: Date): string {
-    return new Date(date.getTime() + 8 * 3600_000)
-      .toISOString()
-      .replace('Z', '+08:00');
+    return formatBeijingRfc3339(date, true);
   }
 
   /** 企业微信账号按员工 ID 显式绑定，缺少绑定时跳过本渠道。 */
@@ -448,7 +448,7 @@ export class NotificationsService {
                 value: NotificationsService.fmtCn(row?.paidAt ?? new Date()),
               },
               amount2: {
-                value: `${((order.payableAmount ?? 0) / 100).toFixed(2)}元`,
+                value: `${formatYuan(order.payableAmount ?? 0)}元`,
               },
               time13: {
                 value: NotificationsService.fmtCn(row?.createdAt ?? new Date()),
@@ -703,7 +703,7 @@ export class NotificationsService {
       const addr = jsonRecord(order.address);
       const building = jsonStr(addr.buildingName);
       const room = jsonStr(addr.room);
-      const yuan = (order.payableAmount / 100).toFixed(2);
+      const yuan = formatYuan(order.payableAmount);
       const data = {
         thing6: { value: `${building}新单待接 ¥${yuan}`.slice(0, 20) },
         thing5: {
@@ -828,7 +828,7 @@ export class NotificationsService {
       });
       if (!staff || staff.status === 'deleted') return;
       const page = `pages/night/order-detail?id=${encodeURIComponent(payload.orderId)}`;
-      const yuan = (payload.amountFen / 100).toFixed(2);
+      const yuan = formatYuan(payload.amountFen);
       const gzhCfg = await this.gzhConfig(payload.campusId);
       if (gzhCfg) {
         const bound = await this.resolveStaffGzhOpenid(
@@ -933,7 +933,7 @@ export class NotificationsService {
       };
       const gzhData = {
         character_string2: { value: order.orderNo },
-        amount3: { value: `¥${((order.payableAmount ?? 0) / 100).toFixed(2)}` },
+        amount3: { value: `¥${formatYuan(order.payableAmount ?? 0)}` },
         thing4: {
           value: `${buildingName} ${room}`.trim().slice(0, 20) || '校园订单',
         },
@@ -1034,7 +1034,7 @@ export class NotificationsService {
       };
       const gzhData = {
         character_string2: { value: order.orderNo },
-        amount3: { value: `¥${((order.payableAmount ?? 0) / 100).toFixed(2)}` },
+        amount3: { value: `¥${formatYuan(order.payableAmount ?? 0)}` },
         thing4: { value: '收到新的售后申请' },
         time5: { value: NotificationsService.fmtCn(new Date(), true) },
       };
@@ -1086,11 +1086,7 @@ export class NotificationsService {
    * 中国（湖工大），直接 +8 偏移避免引时区库；模板示例格式 "2020-09-24 11:20:56"。
    */
   private static fmtCn(date: Date, withSeconds = false): string {
-    const t = new Date(date.getTime() + 8 * 3600_000);
-    const iso = t.toISOString();
-    return withSeconds
-      ? iso.slice(0, 19).replace('T', ' ')
-      : iso.slice(0, 16).replace('T', ' ');
+    return formatBeijingDateTime(date, withSeconds);
   }
 
   /**
@@ -1508,7 +1504,7 @@ export class NotificationsService {
       const summary = summaryByStage[stage].slice(0, 20);
       const payload = {
         character_string2: { value: order.id.slice(-16) },
-        amount3: { value: `¥${(payable / 100).toFixed(2)}` },
+        amount3: { value: `¥${formatYuan(payable)}` },
         thing4: { value: summary },
         time5: { value: NotificationsService.fmtCn(new Date(), true) },
       };
@@ -1630,7 +1626,7 @@ export class NotificationsService {
       const summary = `专职派单·前往${order.stationName}取件`.slice(0, 20);
       const payload = {
         character_string2: { value: order.id.slice(-16) },
-        amount3: { value: `¥${(Math.max(0, order.reward) / 100).toFixed(2)}` },
+        amount3: { value: `¥${formatYuan(Math.max(0, order.reward))}` },
         thing4: { value: summary },
         time5: { value: NotificationsService.fmtCn(new Date(), true) },
       };
@@ -2140,7 +2136,7 @@ export class NotificationsService {
     const addr = jsonRecord(order.address);
     return {
       character_string2: { value: order.orderNo },
-      amount3: { value: `¥${(order.payableAmount / 100).toFixed(2)}` },
+      amount3: { value: `¥${formatYuan(order.payableAmount)}` },
       thing4: { value: jsonStr(addr.contactName, '客户').slice(0, 20) },
       time5: { value: NotificationsService.fmtCn(new Date(), true) },
     };

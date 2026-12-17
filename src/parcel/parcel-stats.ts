@@ -1,13 +1,14 @@
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
+import { DAY_MS, parseBeijingDateStart } from '../common/time';
 import { modes, sizes, requireThat } from './parcel-rules';
 
 function dateBoundary(value: string | undefined, end = false) {
   if (!value) return undefined;
   requireThat(/^\d{4}-\d{2}-\d{2}$/.test(value), '日期格式错误');
-  const date = new Date(value + 'T00:00:00+08:00');
+  const date = parseBeijingDateStart(value);
   requireThat(Number.isFinite(+date), '日期无效');
-  return end ? new Date(+date + 86400000) : date;
+  return end ? new Date(+date + DAY_MS) : date;
 }
 export async function parcelStats(
   db: PrismaService,

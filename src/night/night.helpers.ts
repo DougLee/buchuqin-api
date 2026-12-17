@@ -5,6 +5,14 @@
  */
 import type { PrismaService } from '../database/prisma.service';
 import { Prisma } from '@prisma/client';
+import {
+  beijingDate,
+  beijingMinutes,
+  hhmmToMinutes,
+  parseBeijingDateStart,
+} from '../common/time';
+
+export { beijingDate, beijingMinutes, hhmmToMinutes };
 
 type Db = PrismaService | Prisma.TransactionClient;
 
@@ -19,36 +27,6 @@ export async function staffNightStoreNames(
     select: { building: { select: { name: true } } },
   });
   return rows.map((row) => row.building.name);
-}
-
-/** HH:mm → 当日分钟数；非法格式返回 null。 */
-export function hhmmToMinutes(s?: string | null): number | null {
-  if (!s) return null;
-  const m = /^(\d{1,2}):(\d{2})$/.exec(s.trim());
-  if (!m) return null;
-  const h = Number(m[1]);
-  const mm = Number(m[2]);
-  if (h > 23 || mm > 59) return null;
-  return h * 60 + mm;
-}
-
-/** 北京时间当前时刻 → 当日分钟数（跨零点场次与打烊窗共用口径）。 */
-export function beijingMinutes(now = new Date()): number {
-  const hm = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Shanghai',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(now);
-  const [h, m] = hm.split(':').map(Number);
-  return (h % 24) * 60 + m;
-}
-
-/** 北京时间 YYYY-MM-DD（营业日归属基础）。 */
-export function beijingDate(now = new Date()): string {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-  }).format(now);
 }
 
 /**
@@ -79,15 +57,8 @@ export function nightBusinessDate(
   start?: string | null,
   end?: string | null,
 ): string {
-  const d = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-  }).format(now);
   const boundary = nightDayBoundary(start, end);
-  if (beijingMinutes(now) >= boundary) return d;
-  const prev = new Date(now.getTime() - 24 * 3600 * 1000);
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-  }).format(prev);
+  return beijingDate(now, beijingMinutes(now) >= boundary ? 0 : -1);
 }
 
 /** Business day rolls over at the configured overnight closing time. */
@@ -107,8 +78,7 @@ export function nightDayStart(
   end?: string | null,
 ) {
   return new Date(
-    new Date(`${day}T00:00:00+08:00`).getTime() +
-      nightDayBoundary(start, end) * 60000,
+    parseBeijingDateStart(day).getTime() + nightDayBoundary(start, end) * 60000,
   );
 }
 

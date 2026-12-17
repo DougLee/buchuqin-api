@@ -2,6 +2,7 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
 import { parcelAccess } from '../common/parcel-access';
+import { advisoryLock } from '../common/db-lock';
 import {
   DEFAULT_SPLIT,
   MAX_PACKAGES_PER_ORDER,
@@ -24,7 +25,7 @@ import {
 
 export type Tx = Prisma.TransactionClient;
 export async function lockKey(tx: Tx, key: string) {
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${'parcel:' + key},0))`;
+  await advisoryLock(tx, 'parcel:', key, { extended: true });
 }
 
 @Injectable()
