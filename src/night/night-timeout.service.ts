@@ -30,8 +30,7 @@ export class NightTimeoutService {
       const escalated = await this.orders.escalateOverdueAfterSales(
         NightTimeoutService.BATCH_LIMIT,
       );
-      if (escalated)
-        this.logger.log(`夜宵售后超时升级 ${escalated} 单`);
+      if (escalated) this.logger.log(`夜宵售后超时升级 ${escalated} 单`);
     } catch (error) {
       this.logger.warn(
         `夜宵售后超时扫描失败: ${error instanceof Error ? error.message : String(error)}`,
@@ -41,11 +40,31 @@ export class NightTimeoutService {
 
   @Cron(CronExpression.EVERY_MINUTE)
   async sweep() {
-    try { await this.opening?.closeExpired(); } catch (error) { this.logger.warn(`临时营业到期核对失败：${error instanceof Error ? error.message : "unknown"}`); }
-    try { await this.orders.reconcilePendingRefunds(NightTimeoutService.BATCH_LIMIT); }
-    catch (error) { this.logger.warn(`夜宵退款核对待重试: ${error instanceof Error ? error.message : 'unknown'}`); }
-    try { await this.orders.reconcilePendingDepositRefunds(NightTimeoutService.BATCH_LIMIT); }
-    catch (error) { this.logger.warn(`夜宵退押核对待重试: ${error instanceof Error ? error.message : 'unknown'}`); }
+    try {
+      await this.opening?.closeExpired();
+    } catch (error) {
+      this.logger.warn(
+        `临时营业到期核对失败：${error instanceof Error ? error.message : 'unknown'}`,
+      );
+    }
+    try {
+      await this.orders.reconcilePendingRefunds(
+        NightTimeoutService.BATCH_LIMIT,
+      );
+    } catch (error) {
+      this.logger.warn(
+        `夜宵退款核对待重试: ${error instanceof Error ? error.message : 'unknown'}`,
+      );
+    }
+    try {
+      await this.orders.reconcilePendingDepositRefunds(
+        NightTimeoutService.BATCH_LIMIT,
+      );
+    } catch (error) {
+      this.logger.warn(
+        `夜宵退押核对待重试: ${error instanceof Error ? error.message : 'unknown'}`,
+      );
+    }
     try {
       const stale = await this.db.nightOrder.findMany({
         where: { status: 'pending-payment', timeoutAt: { lt: new Date() } },

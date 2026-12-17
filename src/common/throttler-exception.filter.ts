@@ -1,5 +1,11 @@
-import { ArgumentsHost, Catch, ExceptionFilter, HttpStatus } from '@nestjs/common';
+import {
+  ArgumentsHost,
+  Catch,
+  ExceptionFilter,
+  HttpStatus,
+} from '@nestjs/common';
 import { ThrottlerException } from '@nestjs/throttler';
+import type { Response } from 'express';
 
 /**
  * 429 友好化（IKFQM9）：ThrottlerException 的默认 message 是英文
@@ -10,8 +16,8 @@ import { ThrottlerException } from '@nestjs/throttler';
  */
 @Catch(ThrottlerException)
 export class ThrottlerExceptionFilter implements ExceptionFilter {
-  catch(exception: ThrottlerException, host: ArgumentsHost): void {
-    const res = host.switchToHttp().getResponse();
+  catch(_exception: ThrottlerException, host: ArgumentsHost): void {
+    const res = host.switchToHttp().getResponse<Response>();
     res.status(HttpStatus.TOO_MANY_REQUESTS).json({
       statusCode: HttpStatus.TOO_MANY_REQUESTS,
       message: '操作太频繁，请稍等一分钟后再试',

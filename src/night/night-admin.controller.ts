@@ -97,17 +97,34 @@ export class NightAdminController {
         throw new ForbiddenException('未授权在该校区操作');
       resolved = c;
     }
-    await this.service.assertAccess(resolved, req.method ?? 'GET', req.path ?? '');
+    await this.service.assertAccess(
+      resolved,
+      req.method ?? 'GET',
+      req.path ?? '',
+    );
     return resolved;
   }
 
   @Get('opening-requests')
-  async openingRequests(@Req() req: AuthRequest, @Query('status') status?: string) { return ok(await this.opening!.listCampus(await this.campusScope(req), status)); }
+  async openingRequests(
+    @Req() req: AuthRequest,
+    @Query('status') status?: string,
+  ) {
+    return ok(
+      await this.opening!.listCampus(await this.campusScope(req), status),
+    );
+  }
 
   @Post('opening-requests/:id/review')
-  async reviewOpening(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: NightReviewDto) {
+  async reviewOpening(
+    @Req() req: AuthRequest,
+    @Param('id') id: string,
+    @Body() body: NightReviewDto,
+  ) {
     await this.guardStoreCampus(req, await this.opening!.storeOf(id));
-    return ok(await this.opening!.review(req.user.id, id, body.approved, body.reason));
+    return ok(
+      await this.opening!.review(req.user.id, id, body.approved, body.reason),
+    );
   }
 
   /* ---------- 店铺管理 ---------- */
@@ -143,7 +160,8 @@ export class NightAdminController {
     @Body() body: NightStoreUpdateDto,
   ) {
     const campusId = await this.guardStoreCampus(req, id);
-    if (body.managerStaffId !== undefined) this.assertAssignmentCampus(req, campusId);
+    if (body.managerStaffId !== undefined)
+      this.assertAssignmentCampus(req, campusId);
     return ok(await this.service.updateStore(req.user.id, id, body), '已更新');
   }
 
@@ -273,9 +291,15 @@ export class NightAdminController {
   ) {
     const campusId = await this.campusScope(req, campus);
     if (source === 'campus') {
-      return ok(await this.inventory.campusCatalogCandidates(campusId, {
-        keyword, categoryId, page, pageSize, barcode,
-      }));
+      return ok(
+        await this.inventory.campusCatalogCandidates(campusId, {
+          keyword,
+          categoryId,
+          page,
+          pageSize,
+          barcode,
+        }),
+      );
     }
     if (source !== undefined && source !== 'official')
       throw new BadRequestException('无效的夜宵商品来源');
@@ -286,11 +310,20 @@ export class NightAdminController {
       undefined,
       this.rbac.allowCapability(this.ctx(req), 'cost.read'),
     );
-    const categories = [...new Map(rows.map(row => [
-      row.categoryId, { id: row.categoryId, name: row.category.name },
-    ])).values()];
+    const categories = [
+      ...new Map(
+        rows.map((row) => [
+          row.categoryId,
+          { id: row.categoryId, name: row.category.name },
+        ]),
+      ).values(),
+    ];
     return ok({
-      ...paginate(categoryId ? rows.filter(row => row.categoryId === categoryId) : rows, page, pageSize),
+      ...paginate(
+        categoryId ? rows.filter((row) => row.categoryId === categoryId) : rows,
+        page,
+        pageSize,
+      ),
       categories,
     });
   }
@@ -302,24 +335,44 @@ export class NightAdminController {
   ) {
     const campusId = await this.campusScope(req, body.campusId);
     const { source, productIds } = body;
-    const result = source === 'campus'
-      ? await this.inventory.importCampusCatalog(req.user.id, campusId, productIds)
-      : await this.inventory.importCatalog(req.user.id, campusId, productIds);
+    const result =
+      source === 'campus'
+        ? await this.inventory.importCampusCatalog(
+            req.user.id,
+            campusId,
+            productIds,
+          )
+        : await this.inventory.importCatalog(req.user.id, campusId, productIds);
     return ok(result);
   }
 
   @Post('catalog/sync-on-sale')
   @ApiOperation({ summary: '将本校区在售商品补充到夜宵商品库' })
-  async syncOnSaleCatalog(@Req() req: AuthRequest, @Body() body: NightCatalogSyncDto) {
+  async syncOnSaleCatalog(
+    @Req() req: AuthRequest,
+    @Body() body: NightCatalogSyncDto,
+  ) {
     const campusId = await this.campusScope(req, body.campusId);
-    return ok(await this.inventory.syncOnSaleCampusCatalog(req.user.id, campusId));
+    return ok(
+      await this.inventory.syncOnSaleCampusCatalog(req.user.id, campusId),
+    );
   }
 
   @Post('catalog/batch-status')
   @ApiOperation({ summary: '批量设置本校区夜宵商品上下架状态' })
-  async batchCatalogStatus(@Req() req: AuthRequest, @Body() body: NightCatalogBatchStatusDto) {
+  async batchCatalogStatus(
+    @Req() req: AuthRequest,
+    @Body() body: NightCatalogBatchStatusDto,
+  ) {
     const campusId = await this.campusScope(req, body.campusId);
-    return ok(await this.service.batchCatalogStatus(req.user.id, campusId, body.productIds, body.status));
+    return ok(
+      await this.service.batchCatalogStatus(
+        req.user.id,
+        campusId,
+        body.productIds,
+        body.status,
+      ),
+    );
   }
 
   @Get('stock-orders')
@@ -414,7 +467,15 @@ export class NightAdminController {
   ) {
     const storeId = await this.inventory.reportStore(id);
     await this.guardStoreCampus(req, storeId);
-    if (body.approved && (body.compensationAmount ?? 0) > 0 && !this.rbac.allow(this.ctx(req), 'POST', `/admin/night/stores/${storeId}/deposit/deduct`))
+    if (
+      body.approved &&
+      (body.compensationAmount ?? 0) > 0 &&
+      !this.rbac.allow(
+        this.ctx(req),
+        'POST',
+        `/admin/night/stores/${storeId}/deposit/deduct`,
+      )
+    )
       throw new ForbiddenException('无押金判责扣除权限');
     return ok(
       await this.inventory.reviewReport(
@@ -422,7 +483,10 @@ export class NightAdminController {
         id,
         body.approved,
         body.reason,
-        { responsibility: body.responsibility, compensationAmount: body.compensationAmount },
+        {
+          responsibility: body.responsibility,
+          compensationAmount: body.compensationAmount,
+        },
       ),
     );
   }
@@ -523,19 +587,29 @@ export class NightAdminController {
   ) {
     const campusId = await this.campusScope(req, campus);
     if (storeId) await this.guardStoreCampus(req, storeId);
-    return ok(await this.service.adminOrdersPage(campusId, {
-      storeId,
-      status,
-      date,
-      keyword,
-      afterSaleStatus,
-    }, page, pageSize));
+    return ok(
+      await this.service.adminOrdersPage(
+        campusId,
+        {
+          storeId,
+          status,
+          date,
+          keyword,
+          afterSaleStatus,
+        },
+        page,
+        pageSize,
+      ),
+    );
   }
 
   @Get('orders/:id')
   @ApiOperation({ summary: '夜宵订单详情（含佣金流水）' })
   async orderDetail(@Req() req: AuthRequest, @Param('id') id: string) {
-    const detail = await this.service.adminOrderDetail(id, await this.rbac.allowCapability(this.ctx(req), 'cost.read'));
+    const detail = await this.service.adminOrderDetail(
+      id,
+      this.rbac.allowCapability(this.ctx(req), 'cost.read'),
+    );
     await this.guardStoreCampus(req, detail.store!.id);
     return ok(detail);
   }
@@ -565,7 +639,11 @@ export class NightAdminController {
 
   @Post('orders/:id/after-sale/reject')
   @ApiOperation({ summary: '驳回售后申请并留痕，已完成订单恢复待结算资格' })
-  async rejectAfterSale(@Req() req: AuthRequest, @Param('id') id: string, @Body() body: NightReasonDto) {
+  async rejectAfterSale(
+    @Req() req: AuthRequest,
+    @Param('id') id: string,
+    @Body() body: NightReasonDto,
+  ) {
     const detail = await this.service.adminOrderDetail(id);
     await this.guardStoreCampus(req, detail.store!.id);
     return ok(await this.service.rejectAfterSale(req.user.id, id, body.reason));
@@ -609,7 +687,8 @@ export class NightAdminController {
     const campusId = body.campusId
       ? await this.campusScope(req, body.campusId)
       : await this.campusScope(req);
-    for (const storeId of body.storeIds ?? []) await this.guardStoreCampus(req, storeId);
+    for (const storeId of body.storeIds ?? [])
+      await this.guardStoreCampus(req, storeId);
     return ok(
       await this.service.settleBatch(campusId, body.storeIds),
       '出账完成',
@@ -623,7 +702,8 @@ export class NightAdminController {
     @Param('batch') batch: string,
     @Body() body: NightSettlementPayDto,
   ) {
-    for (const campusId of await this.service.settlementCampusIds(batch)) await this.campusScope(req, campusId);
+    for (const campusId of await this.service.settlementCampusIds(batch))
+      await this.campusScope(req, campusId);
     return ok(
       await this.service.markBatchPaid(req.user.id, batch, body?.remark ?? ''),
       '已标记打款',
@@ -645,7 +725,9 @@ export class NightAdminController {
   }
 
   @Post('stores/:id/deposit/add')
-  @ApiOperation({ summary: '押金补录（线下收款补录/运营赠送，写 deposit 流水）' })
+  @ApiOperation({
+    summary: '押金补录（线下收款补录/运营赠送，写 deposit 流水）',
+  })
   async addDeposit(
     @Req() req: AuthRequest,
     @Param('id') storeId: string,
@@ -680,19 +762,36 @@ export class NightAdminController {
   }
 
   @Get('stores/:id/deposit-refunds')
-  async depositRefunds(@Req() req: AuthRequest, @Param('id') storeId: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
+  async depositRefunds(
+    @Req() req: AuthRequest,
+    @Param('id') storeId: string,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+  ) {
     await this.guardStoreCampus(req, storeId);
     return ok(await this.service.depositRefunds(storeId, page, pageSize));
   }
 
   @Get('stores/:id/deposit-txns')
-  async depositTransactions(@Req() req: AuthRequest, @Param('id') storeId: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string, @Query('kind') kind?: string) {
+  async depositTransactions(
+    @Req() req: AuthRequest,
+    @Param('id') storeId: string,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+    @Query('kind') kind?: string,
+  ) {
     await this.guardStoreCampus(req, storeId);
-    return ok(await this.service.depositTransactions(storeId, page, pageSize, kind));
+    return ok(
+      await this.service.depositTransactions(storeId, page, pageSize, kind),
+    );
   }
 
   @Post('stores/:id/deposit/refunds/:requestId/sync')
-  async syncDepositRefund(@Req() req: AuthRequest, @Param('id') storeId: string, @Param('requestId') requestId: string) {
+  async syncDepositRefund(
+    @Req() req: AuthRequest,
+    @Param('id') storeId: string,
+    @Param('requestId') requestId: string,
+  ) {
     await this.guardStoreCampus(req, storeId);
     return ok(await this.service.syncDepositRefund(storeId, requestId));
   }

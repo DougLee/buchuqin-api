@@ -84,7 +84,8 @@ export class PaymentsController {
       req.rawBody?.toString('utf8') ?? '',
       body,
     );
-    if (await this.service.dispatchParcelRefund(event.refundNo)) return { code: 'SUCCESS', message: 'OK' };
+    if (await this.service.dispatchParcelRefund(event.refundNo))
+      return { code: 'SUCCESS', message: 'OK' };
     await this.admin.reconcileWechatRefundStatus(
       event.refundNo,
       event.status,
@@ -102,7 +103,7 @@ export class PaymentsController {
   @ApiOperation({
     summary: '订阅消息模板 ID（支付成功/送达，供支付前请求授权）',
   })
-  async templates() {
+  templates() {
     return ok({ templates: this.service.subscribeTemplates() });
   }
 

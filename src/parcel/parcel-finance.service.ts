@@ -1,11 +1,21 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { ParcelOrder, ParcelTrade } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../database/prisma.service';
 import { PaymentsService } from '../payments/payments.service';
 import { ParcelLedger } from './parcel-finance-ledger';
-import { acceptWindowMs, type OrderSnapshot, platformOf, settingsOf } from './parcel-rules';
+import {
+  acceptWindowMs,
+  type OrderSnapshot,
+  platformOf,
+  settingsOf,
+} from './parcel-rules';
 
 type WechatTrade = {
   out_trade_no?: string;
@@ -21,7 +31,10 @@ const minute = 60000;
 export class ParcelFinanceService extends ParcelLedger {
   private readonly log = new Logger(ParcelFinanceService.name);
 
-  constructor(db: PrismaService, private readonly payments: PaymentsService) {
+  constructor(
+    db: PrismaService,
+    private readonly payments: PaymentsService,
+  ) {
     super(db);
     payments.registerParcelHandler({
       paid: (trade) => this.onPaid(trade),
@@ -33,24 +46,37 @@ export class ParcelFinanceService extends ParcelLedger {
     if (order.status !== 'pending_payment' || order.payBy <= now) return false;
     const [config, dbBuilding] = await Promise.all([
       this.db.parcelConfig.findUnique({ where: { campusId: order.campusId } }),
-      this.db.building.findUnique({ where: { id: order.buildingId }, select: { campusId: true, status: true } }),
+      this.db.building.findUnique({
+        where: { id: order.buildingId },
+        select: { campusId: true, status: true },
+      }),
     ]);
     const s = settingsOf(config);
     const p = platformOf(config);
     if (!p.enabled || s.open === false) return false;
-    if (!(s.stations ?? []).some((x) => x.id === order.stationId && x.enabled)) return false;
-    if (dbBuilding && (dbBuilding.campusId !== order.campusId || dbBuilding.status !== 'active')) return false;
+    if (!(s.stations ?? []).some((x) => x.id === order.stationId && x.enabled))
+      return false;
+    if (
+      dbBuilding &&
+      (dbBuilding.campusId !== order.campusId || dbBuilding.status !== 'active')
+    )
+      return false;
     return true;
   }
 
   async pay(buyerId: string, id: string) {
     const now = new Date();
     const order = await this.db.parcelOrder.findUnique({ where: { id } });
-    if (!order || order.buyerId !== buyerId) throw new NotFoundException('订单不存在');
+    if (!order || order.buyerId !== buyerId)
+      throw new NotFoundException('订单不存在');
     const amount = Math.max(0, order.fee - order.discount) + (order.tip ?? 0);
     if (amount <= 0) return { paid: true };
-    if (!(await this.validBase(order, now))) throw new BadRequestException('订单已不可支付');
-    const user = await this.db.user.findUnique({ where: { id: buyerId }, select: { openid: true } });
+    if (!(await this.validBase(order, now)))
+      throw new BadRequestException('订单已不可支付');
+    const user = await this.db.user.findUnique({
+      where: { id: buyerId },
+      select: { openid: true },
+    });
     if (!user?.openid) throw new BadRequestException('请重新登录微信后再支付');
     const merchant = await this.payments.parcelMerchant(order.campusId);
 
@@ -78,20 +104,29 @@ export class ParcelFinanceService extends ParcelLedger {
       });
     });
 
-    const payment = await this.payments.parcelPrepay(order.campusId, trade, user.openid);
+    const payment = await this.payments.parcelPrepay(
+      order.campusId,
+      trade,
+      user.openid,
+    );
     return { payment };
   }
 
   async onPaid(event: WechatTrade) {
     if (!event.out_trade_no) return;
     await this.db.$transaction(async (tx) => {
-      const trade = await tx.parcelTrade.findUnique({ where: { id: event.out_trade_no } });
+      const trade = await tx.parcelTrade.findUnique({
+        where: { id: event.out_trade_no },
+      });
       if (!trade || trade.status === 'paid' || trade.status === 'late') return;
-      if (event.amount?.total != null && event.amount.total !== trade.amount) return;
+      if (event.amount?.total != null && event.amount.total !== trade.amount)
+        return;
       if (event.mchid && event.mchid !== trade.merchantId) return;
       if (event.appid && event.appid !== trade.appId) return;
       await this.lockOrder(tx, trade.orderId);
-      const order = await tx.parcelOrder.findUniqueOrThrow({ where: { id: trade.orderId } });
+      const order = await tx.parcelOrder.findUniqueOrThrow({
+        where: { id: trade.orderId },
+      });
       const now = new Date();
       const effective = order.status === 'pending_payment';
       await tx.parcelTrade.update({
@@ -108,17 +143,36 @@ export class ParcelFinanceService extends ParcelLedger {
           data: {
             status: 'waiting',
             effectiveAt: now,
-            acceptBy: new Date(now.getTime() + acceptWindowMs(order.snapshot as unknown as OrderSnapshot)),
+            acceptBy: new Date(
+              now.getTime() +
+                acceptWindowMs(order.snapshot as unknown as OrderSnapshot),
+            ),
           },
         });
         await this.activateCoupon(tx, order);
         await tx.parcelEvent.create({
-          data: { orderId: order.id, actorId: order.buyerId, kind: 'paid', note: '服务费支付成功' },
+          data: {
+            orderId: order.id,
+            actorId: order.buyerId,
+            kind: 'paid',
+            note: '服务费支付成功',
+          },
         });
       } else {
-        await this.requestRefundLine(tx, order, trade.id, trade.amount, '关单后晚到支付自动退回');
+        await this.requestRefundLine(
+          tx,
+          order,
+          trade.id,
+          trade.amount,
+          '关单后晚到支付自动退回',
+        );
         await tx.parcelEvent.create({
-          data: { orderId: order.id, actorId: 'system', kind: 'late_payment', note: '关单后到账已自动退款' },
+          data: {
+            orderId: order.id,
+            actorId: 'system',
+            kind: 'late_payment',
+            note: '关单后到账已自动退款',
+          },
         });
       }
     });
@@ -132,7 +186,13 @@ export class ParcelFinanceService extends ParcelLedger {
         transaction_id: state.transaction_id,
         amount: { total: trade.amount },
       });
-    } else if (state.trade_state && ['CLOSED', 'NOTPAY', 'NOTFOUND', 'REVOKED', 'PAYERROR'].includes(state.trade_state) && trade.expiresAt <= new Date()) {
+    } else if (
+      state.trade_state &&
+      ['CLOSED', 'NOTPAY', 'NOTFOUND', 'REVOKED', 'PAYERROR'].includes(
+        state.trade_state,
+      ) &&
+      trade.expiresAt <= new Date()
+    ) {
       await this.db.parcelTrade.updateMany({
         where: { id: trade.id, status: 'pending' },
         data: { status: 'expired', nextCheckAt: null },
@@ -171,20 +231,42 @@ export class ParcelFinanceService extends ParcelLedger {
     const refundNo = line.merchantRefundNo ?? line.id;
     const won = await this.db.parcelRefundLine.updateMany({
       where: { id, status: line.status, attempts: line.attempts },
-      data: { status: 'processing', nextCheckAt: new Date(+now + minute), attempts: { increment: 1 } },
+      data: {
+        status: 'processing',
+        nextCheckAt: new Date(+now + minute),
+        attempts: { increment: 1 },
+      },
     });
     if (!won.count) return;
-    const trade = await this.db.parcelTrade.findUniqueOrThrow({ where: { id: line.tradeId } });
+    const trade = await this.db.parcelTrade.findUniqueOrThrow({
+      where: { id: line.tradeId },
+    });
     let result: { status: string; refundId?: string };
     try {
       result =
         line.status === 'requested' && !notify
-          ? await this.payments.applyWechatRefund(trade.id, trade.amount, line.amount, refundNo, line.reason, trade.campusId, trade.merchantId)
-          : await this.payments.queryWechatRefund(refundNo, trade.campusId, { preserveUnknown: true, expectedMerchantId: trade.merchantId });
+          ? await this.payments.applyWechatRefund(
+              trade.id,
+              trade.amount,
+              line.amount,
+              refundNo,
+              line.reason,
+              trade.campusId,
+              trade.merchantId,
+            )
+          : await this.payments.queryWechatRefund(refundNo, trade.campusId, {
+              preserveUnknown: true,
+              expectedMerchantId: trade.merchantId,
+            });
     } catch {
       await this.db.parcelRefundLine.update({
         where: { id },
-        data: { status: 'unknown', nextCheckAt: new Date(Date.now() + Math.min(30, line.attempts + 1) * minute) },
+        data: {
+          status: 'unknown',
+          nextCheckAt: new Date(
+            Date.now() + Math.min(30, line.attempts + 1) * minute,
+          ),
+        },
       });
       return;
     }
@@ -196,7 +278,10 @@ export class ParcelFinanceService extends ParcelLedger {
         status: succeeded ? 'succeeded' : failed ? 'failed' : 'processing',
         gatewayId: result.refundId ?? line.gatewayId,
         gatewayStatus: result.status,
-        nextCheckAt: succeeded || failed ? new Date(Date.now() + 365 * 86400000) : new Date(Date.now() + 2 * minute),
+        nextCheckAt:
+          succeeded || failed
+            ? new Date(Date.now() + 365 * 86400000)
+            : new Date(Date.now() + 2 * minute),
       },
     });
   }
@@ -208,7 +293,9 @@ export class ParcelFinanceService extends ParcelLedger {
     });
     for (const line of lines) {
       await this.reconcileRefund(line.id).catch((e) =>
-        this.log.warn('即时发起退款失败 ' + line.id + ': ' + (e as Error).message),
+        this.log.warn(
+          '即时发起退款失败 ' + line.id + ': ' + (e as Error).message,
+        ),
       );
     }
   }
@@ -221,15 +308,24 @@ export class ParcelFinanceService extends ParcelLedger {
       take: 30,
     });
     for (const t of dueTrades) {
-      await this.checkTrade(t).catch((e) => this.log.warn('对账交易失败 ' + t.id + ': ' + (e as Error).message));
+      await this.checkTrade(t).catch((e) =>
+        this.log.warn('对账交易失败 ' + t.id + ': ' + (e as Error).message),
+      );
     }
     const dueRefunds = await this.db.parcelRefundLine.findMany({
-      where: { status: { in: ['requested', 'processing', 'unknown'] }, nextCheckAt: { lte: now } },
+      where: {
+        status: { in: ['requested', 'processing', 'unknown'] },
+        nextCheckAt: { lte: now },
+      },
       take: 30,
     });
     for (const r of dueRefunds) {
-      await this.reconcileRefund(r.id).catch((e) => this.log.warn('对账退款失败 ' + r.id + ': ' + (e as Error).message));
+      await this.reconcileRefund(r.id).catch((e) =>
+        this.log.warn('对账退款失败 ' + r.id + ': ' + (e as Error).message),
+      );
     }
-    await this.matureAndBill().catch((e) => this.log.warn('周账单生成失败: ' + (e as Error).message));
+    await this.matureAndBill().catch((e) =>
+      this.log.warn('周账单生成失败: ' + (e as Error).message),
+    );
   }
 }

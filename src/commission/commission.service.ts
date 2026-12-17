@@ -7,8 +7,6 @@ import { PrismaService } from '../database/prisma.service';
 export const COMMISSION_PER_ORDER = 300;
 
 type JsonMap = Record<string, any>;
-/** PrismaService 与事务客户端共用形态（都带各 model delegate）。 */
-type DbClient = Pick<PrismaService, 'commissionRule' | 'commission' | 'staff'>;
 
 /** 提成规则的匹配维度（来自订单地址/商品重量/配送模式）。 */
 export interface CommissionDims {
@@ -23,12 +21,12 @@ export interface CommissionDims {
 export function dimsOfOrder(order: JsonMap): CommissionDims {
   const address = (order.address ?? {}) as JsonMap;
   const items = (order.items ?? []) as JsonMap[];
-  const weight = items.reduce(
-    (sum: number, x: JsonMap) =>
-      sum +
-      Number(x.product?.weight ?? x.weight ?? 0) * Number(x.quantity ?? 1),
-    0,
-  );
+  const weight = items.reduce((sum: number, x: JsonMap) => {
+    const product = x.product as JsonMap | undefined;
+    return (
+      sum + Number(product?.weight ?? x.weight ?? 0) * Number(x.quantity ?? 1)
+    );
+  }, 0);
   return {
     buildingId: address.buildingId ? String(address.buildingId) : null,
     buildingName: address.buildingName ? String(address.buildingName) : null,
@@ -103,41 +101,6 @@ export function bestMatch<T extends RuleLike>(
 export class CommissionService {
   constructor(private readonly db: PrismaService) {}
 
-  /** 当前校园生效规则（版本倒序，bestMatch 内部再做维度择优）。 */
-  async loadRules(
-    client: DbClient,
-    campusId: string,
-  ): Promise<
-    Array<{
-      id: string;
-      buildingId: string | null;
-      floor: number | null;
-      weightFrom: Prisma.Decimal | null;
-      weightTo: Prisma.Decimal | null;
-      mode: string | null;
-      price: number; // 金额单位:分
-      version: number;
-    }>
-  > {
-    return client.commissionRule.findMany({
-      where: { campusId, status: 'active', effectiveAt: { lte: new Date() } },
-      orderBy: { version: 'desc' },
-    });
-  }
-
-  /** 订单的提成单价（快照口径：命中规则价 / 兜底常量）。 */
-  async priceFor(order: JsonMap) {
-    const rules = await this.loadRules(this.db, String(order.campusId));
-    const dims = dimsOfOrder(order);
-    const rule = bestMatch(rules, dims);
-    return {
-      amount: rule ? rule.price : COMMISSION_PER_ORDER,
-      ruleId: rule?.id ?? null,
-      ruleVersion: rule?.version ?? null,
-      fallback: !rule,
-    };
-  }
-
   /**
    * delivered 钩子（在履约事务内调用）：为一/二级配送人生成快照提成。
    * 归属：骑手 = order.riderId；楼长 = 订单楼栋绑定的在职楼长。
@@ -181,11 +144,21 @@ export class CommissionService {
     // IKRSIX #112：rate 模式下楼长系（building-manager/intern-building-manager）
     // 都可记提成（见习楼长独立扛楼的校区同样吃比例）；per-order 模式维持
     // 现状只认正式楼长。
-    const managerWhere = dayManagerForBuilding(String(order.campusId), dims.buildingId, dims.buildingName, rateMode);
-    const customerPickup = (order.package as JsonMap | null)?.lastMileMode === 'customer-pickup';
-    const manager = managerWhere && !customerPickup
-      ? await tx.staff.findFirst({ where: managerWhere, orderBy: [{ role: 'asc' }, { id: 'asc' }] })
-      : null;
+    const managerWhere = dayManagerForBuilding(
+      String(order.campusId),
+      dims.buildingId,
+      dims.buildingName,
+      rateMode,
+    );
+    const customerPickup =
+      (order.package as JsonMap | null)?.lastMileMode === 'customer-pickup';
+    const manager =
+      managerWhere && !customerPickup
+        ? await tx.staff.findFirst({
+            where: managerWhere,
+            orderBy: [{ role: 'asc' }, { id: 'asc' }],
+          })
+        : null;
     const targets = [
       ...new Set([order.riderId, manager?.id].filter(Boolean)),
     ] as string[];

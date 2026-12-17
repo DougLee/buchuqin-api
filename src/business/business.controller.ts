@@ -458,6 +458,7 @@ export class BusinessController {
     @Req() req: AuthRequest,
     @Body() _dto: DrawWheelDto,
   ) {
+    void _dto;
     return ok(await this.service.drawWheel(req.user.id, req.user.campusId));
   }
 

@@ -39,7 +39,7 @@ export function presignCosUrl(urlOrKey: string, expiresSeconds = 300): string {
       Sign: true,
       Method: 'GET',
       Expires: expiresSeconds,
-    } as never) as unknown as string;
+    } as never);
   } catch {
     return urlOrKey;
   }

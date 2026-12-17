@@ -24,7 +24,9 @@ import { ParcelOcrService } from './parcel-ocr.service';
 import { type Input, ParcelOrdersService } from './parcel-orders.service';
 import { ParcelPhotosService } from './parcel-photos.service';
 
-const imageUpload = FileInterceptor('file', { limits: { fileSize: 8 * 1024 * 1024, files: 1 } });
+const imageUpload = FileInterceptor('file', {
+  limits: { fileSize: 8 * 1024 * 1024, files: 1 },
+});
 
 @Controller('parcel')
 @UseGuards(JwtAuthGuard, UserRoleGuard)
@@ -47,8 +49,17 @@ export class ParcelController {
     const force = b?.force === true;
     return (
       this.notifications
-        ? this.notifications.syncUserGzhForCampus(r.user.id, r.user.campusId, code, force)
-        : Promise.resolve({ gzhBound: false, gzhQrcodeUrl: '', hasUnionId: false })
+        ? this.notifications.syncUserGzhForCampus(
+            r.user.id,
+            r.user.campusId,
+            code,
+            force,
+          )
+        : Promise.resolve({
+            gzhBound: false,
+            gzhQrcodeUrl: '',
+            hasUnionId: false,
+          })
     ).then(ok);
   }
   @Post('quote') quote(@Req() r: AuthRequest, @Body() b: Input) {
@@ -57,7 +68,10 @@ export class ParcelController {
   @Post('orders') create(@Req() r: AuthRequest, @Body() b: Input) {
     return this.orders.create(r.user.campusId, r.user.id, b).then(ok);
   }
-  @Get('orders') list(@Req() r: AuthRequest, @Query() q: Record<string, string>) {
+  @Get('orders') list(
+    @Req() r: AuthRequest,
+    @Query() q: Record<string, string>,
+  ) {
     return this.orders.list(r.user.id, r.user.campusId, q).then(ok);
   }
   @Get('hall') hall(@Req() r: AuthRequest, @Query() q: Record<string, string>) {
@@ -68,16 +82,27 @@ export class ParcelController {
   }
   @Post('runner/agree') agree(@Req() r: AuthRequest) {
     return this.orders.db.parcelRunner
-      .upsert({ where: { userId: r.user.id }, create: { userId: r.user.id, agreedAt: new Date() }, update: { agreedAt: new Date() } })
+      .upsert({
+        where: { userId: r.user.id },
+        create: { userId: r.user.id, agreedAt: new Date() },
+        update: { agreedAt: new Date() },
+      })
       .then(ok);
   }
   @Get('coupons') coupons(@Req() r: AuthRequest) {
     return this.finance.publicCoupons(r.user.id, r.user.campusId).then(ok);
   }
-  @Post('coupons/:id/claim') claim(@Req() r: AuthRequest, @Param('id') id: string) {
+  @Post('coupons/:id/claim') claim(
+    @Req() r: AuthRequest,
+    @Param('id') id: string,
+  ) {
     return this.finance.claim(r.user.id, r.user.campusId, id).then(ok);
   }
-  @Get('earnings') earnings(@Req() r: AuthRequest, @Query('page') page?: string, @Query('view') view?: string) {
+  @Get('earnings') earnings(
+    @Req() r: AuthRequest,
+    @Query('page') page?: string,
+    @Query('view') view?: string,
+  ) {
     return this.finance.earnings(r.user.id, Number(page), view).then(ok);
   }
   @Post('photos')
@@ -92,18 +117,34 @@ export class ParcelController {
   }
   @Post('orders/:id/photos')
   @UseInterceptors(imageUpload)
-  photo(@Req() r: AuthRequest, @Param('id') id: string, @Body('stage') stage: string, @UploadedFile() f: Express.Multer.File) {
+  photo(
+    @Req() r: AuthRequest,
+    @Param('id') id: string,
+    @Body('stage') stage: string,
+    @UploadedFile() f: Express.Multer.File,
+  ) {
     return this.photos.upload(r.user.id, id, stage, f).then(ok);
   }
   @Get('orders/:id/photos/:photo')
   @Header('Cache-Control', 'private, no-store')
-  image(@Req() r: AuthRequest, @Param('id') id: string, @Param('photo') photo: string) {
+  image(
+    @Req() r: AuthRequest,
+    @Param('id') id: string,
+    @Param('photo') photo: string,
+  ) {
     return this.photos.read(photo, { actorId: r.user.id, orderId: id });
   }
   @Post('orders/:id/pay') pay(@Req() r: AuthRequest, @Param('id') id: string) {
     return this.finance.pay(r.user.id, id).then(ok);
   }
-  @Post('orders/:id/:action') action(@Req() r: AuthRequest, @Param('id') id: string, @Param('action') action: string, @Body() b: Input) {
-    return this.orders.mutate(r.user.campusId, r.user.id, id, action, b || {}).then(ok);
+  @Post('orders/:id/:action') action(
+    @Req() r: AuthRequest,
+    @Param('id') id: string,
+    @Param('action') action: string,
+    @Body() b: Input,
+  ) {
+    return this.orders
+      .mutate(r.user.campusId, r.user.id, id, action, b || {})
+      .then(ok);
   }
 }

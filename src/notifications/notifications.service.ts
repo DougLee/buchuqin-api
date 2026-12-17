@@ -8,6 +8,7 @@ import {
   campusStaffDelivery,
 } from '../common/organization';
 import { campusWechatConfig } from '../common/wechat-org';
+import { jsonRecord, jsonStr } from '../common/order-types';
 
 /** 订单最小形态（渠道推送只需这些字段，避免服务间循环依赖具体类型）。 */
 export interface OrderPushContext {
@@ -75,7 +76,7 @@ export class NotificationsService {
     if (!event) return; // 非通知节点（如 cancelled/exception 由其他入口处理）
     await this.sendSubscribeMessage(order, event);
     if (order.status === 'delivered' && order.businessType !== 'parcel')
-      await this.sendSms(order, '已送达');
+      this.sendSms(order, '已送达');
   }
 
   /** 退款结果推送：订阅消息 + 短信兜底（PRD §15.1）。 */
@@ -94,7 +95,7 @@ export class NotificationsService {
       payableAmount: amountFen,
     };
     await this.sendSubscribeMessage(order, 'refund');
-    await this.sendSms(order, order.statusText);
+    this.sendSms(order, order.statusText);
   }
 
   /* ---------- IKPNZJ 微信小程序发货信息自动上报（资金解冻前置） ---------- */
@@ -243,7 +244,8 @@ export class NotificationsService {
     const mapping = process.env.WECOM_STAFF_USERIDS;
     if (!corpId || !secret || !agentId || !mapping) return;
     try {
-      const receiver: unknown = JSON.parse(mapping)?.[staffId];
+      const parsedMap = jsonRecord(JSON.parse(mapping));
+      const receiver: unknown = parsedMap[staffId];
       if (
         typeof receiver !== 'string' ||
         !receiver.trim() ||
@@ -427,11 +429,12 @@ export class NotificationsService {
           .filter(Boolean)
           .join('、') || '校园好物',
       );
+      const floorStr = jsonStr(addr.floor);
       const addressText = clip(
         [
-          addr.buildingName as string | undefined,
-          addr.floor != null ? `${addr.floor}楼` : '',
-          addr.room as string | undefined,
+          jsonStr(addr.buildingName),
+          floorStr ? `${floorStr}楼` : '',
+          jsonStr(addr.room),
         ]
           .filter(Boolean)
           .join(' ') || '校园内地址',
@@ -697,9 +700,9 @@ export class NotificationsService {
         select: { id: true, openid: true, gzhOpenid: true },
       });
       if (!riders.length) return;
-      const addr = (order.address ?? {}) as Record<string, unknown>;
-      const building = String(addr.buildingName ?? '');
-      const room = String(addr.room ?? '');
+      const addr = jsonRecord(order.address);
+      const building = jsonStr(addr.buildingName);
+      const room = jsonStr(addr.room);
       const yuan = (order.payableAmount / 100).toFixed(2);
       const data = {
         thing6: { value: `${building}新单待接 ¥${yuan}`.slice(0, 20) },
@@ -906,10 +909,10 @@ export class NotificationsService {
       if (!deliveryConfig) return;
       // IKXOTD：组织服务号配置（gzh 四项不齐 → null → 全员订阅消息，现状不变）
       const gzhCfg = await this.gzhConfig(order.campusId);
-      const addr = (order.address ?? {}) as Record<string, unknown>;
-      const buildingId = String(addr.buildingId ?? '');
-      const buildingName = String(addr.buildingName ?? '');
-      const room = String(addr.room ?? '');
+      const addr = jsonRecord(order.address);
+      const buildingId = jsonStr(addr.buildingId);
+      const buildingName = jsonStr(addr.buildingName);
+      const room = jsonStr(addr.room);
       const where = dayManagerForBuilding(
         order.campusId,
         buildingId,
@@ -1021,11 +1024,11 @@ export class NotificationsService {
       });
       if (!manager) return;
       const page = 'pages/night/aftersales';
-      const addr = (order.address ?? {}) as Record<string, unknown>;
+      const addr = jsonRecord(order.address);
       const data = {
         thing6: { value: '收到新的售后申请' },
         thing5: { value: '用户申请售后，请及时处理' },
-        thing9: { value: String(addr.buildingName ?? '').slice(0, 20) },
+        thing9: { value: jsonStr(addr.buildingName).slice(0, 20) },
         name7: { value: deliveryConfig.brandName.slice(0, 20) },
         time8: { value: NotificationsService.fmtCn(new Date()) },
       };
@@ -1134,7 +1137,7 @@ export class NotificationsService {
    * 短信兜底（预留接入点）：已送达/退款结果。服务商未定（阿里云/腾讯云短信），
    * SMS_ENABLED=true 时仅提示待接入；凭证就绪后在此实现真实发送。
    */
-  private async sendSms(order: OrderPushContext, scene: string): Promise<void> {
+  private sendSms(order: OrderPushContext, scene: string): void {
     if (process.env.SMS_ENABLED !== 'true') {
       this.logger.debug(`短信渠道未启用，跳过 → ${order.orderNo} ${scene}`);
       return;
@@ -2134,11 +2137,11 @@ export class NotificationsService {
     payableAmount: number;
     address: unknown;
   }): Record<string, { value: string }> {
-    const addr = (order.address ?? {}) as Record<string, unknown>;
+    const addr = jsonRecord(order.address);
     return {
       character_string2: { value: order.orderNo },
       amount3: { value: `¥${(order.payableAmount / 100).toFixed(2)}` },
-      thing4: { value: String(addr.contactName ?? '客户').slice(0, 20) },
+      thing4: { value: jsonStr(addr.contactName, '客户').slice(0, 20) },
       time5: { value: NotificationsService.fmtCn(new Date(), true) },
     };
   }

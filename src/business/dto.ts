@@ -43,7 +43,8 @@ export class CreateOrderDto {
 }
 export class CreateAddressDto {
   @IsString({ message: '请填写楼栋名称' }) buildingName!: string;
-  @IsInt({ message: '楼层必须是数字' }) @Min(1, { message: '楼层至少为 1' })
+  @IsInt({ message: '楼层必须是数字' })
+  @Min(1, { message: '楼层至少为 1' })
   floor!: number;
   @IsString({ message: '请填写寝室号' }) room!: string;
   @IsString({ message: '请填写联系人' }) contactName!: string;
@@ -53,7 +54,8 @@ export class CreateAddressDto {
   @IsOptional() isDefault?: boolean;
 }
 export class UpdateAddressDto {
-  @IsOptional() @IsString({ message: '楼栋名称格式不正确' })
+  @IsOptional()
+  @IsString({ message: '楼栋名称格式不正确' })
   buildingName?: string;
   @IsOptional()
   @IsInt({ message: '楼层必须是数字' })
@@ -77,9 +79,6 @@ export class AddCartItemDto extends CartQuantityDto {
 export class CancelReasonDto {
   @IsOptional() @IsString() reasonCode?: string;
   @IsOptional() @IsString() @MaxLength(120) reason?: string;
-}
-export class SwitchCampusDto {
-  @IsString() campusId!: string;
 }
 export class CreateAfterSalesDto {
   @IsIn(['quality', 'missing', 'damaged', 'wrong', 'other']) type!:

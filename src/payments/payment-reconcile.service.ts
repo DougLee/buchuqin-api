@@ -31,7 +31,12 @@ export class PaymentReconcileService {
     private readonly payments: PaymentsService,
   ) {}
 
-  private select = { id: true, userId: true, orderNo: true, campusId: true } as const;
+  private select = {
+    id: true,
+    userId: true,
+    orderNo: true,
+    campusId: true,
+  } as const;
 
   /** 待支付单对账：返回本轮落账单数 */
   @Cron('0 */2 * * * *')
@@ -52,7 +57,8 @@ export class PaymentReconcileService {
     let landed = 0;
     for (const order of orders) {
       try {
-        if ((await this.payments.reconcilePaidOrder(order)) === 'paid') landed++;
+        if ((await this.payments.reconcilePaidOrder(order)) === 'paid')
+          landed++;
       } catch (error) {
         this.logger.warn(
           `待支付单对账失败（下一轮重试）order=${order.orderNo}: ${
@@ -62,7 +68,9 @@ export class PaymentReconcileService {
       }
     }
     if (landed)
-      this.logger.log(`支付对账：待支付单补落账 ${landed} 单（本轮核对 ${orders.length} 单）`);
+      this.logger.log(
+        `支付对账：待支付单补落账 ${landed} 单（本轮核对 ${orders.length} 单）`,
+      );
     return landed;
   }
 

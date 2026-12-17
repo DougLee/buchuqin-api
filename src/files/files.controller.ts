@@ -66,13 +66,23 @@ const PUBLIC_UPLOAD_PERMISSIONS: Record<string, string[]> = {
   // 该目录，banner 上传一直只能走 app/ 混放）
   'app/banner': ['POST /admin/banners', 'PATCH /admin/banners/:id'],
   'app/banner-detail': ['POST /admin/banners', 'PATCH /admin/banners/:id'],
-  'app/product': ['POST /admin/products', 'PATCH /admin/products/:id', 'POST /admin/night/catalog', 'PATCH /admin/night/catalog/:id'],
+  'app/product': [
+    'POST /admin/products',
+    'PATCH /admin/products/:id',
+    'POST /admin/night/catalog',
+    'PATCH /admin/night/catalog/:id',
+  ],
   'app/category': ['POST /admin/categories', 'PATCH /admin/categories/:id'],
   'app/wechat-group': ['POST /admin/wechat-groups'],
   'app/wheel': ['PUT /admin/wheel'],
 };
-PUBLIC_UPLOAD_PERMISSIONS.uploads = [...new Set(Object.values(PUBLIC_UPLOAD_PERMISSIONS).flat())];
-const FOLDERS = new Set([...Object.keys(PUBLIC_UPLOAD_PERMISSIONS), 'app/idcard']);
+PUBLIC_UPLOAD_PERMISSIONS.uploads = [
+  ...new Set(Object.values(PUBLIC_UPLOAD_PERMISSIONS).flat()),
+];
+const FOLDERS = new Set([
+  ...Object.keys(PUBLIC_UPLOAD_PERMISSIONS),
+  'app/idcard',
+]);
 const PRIVATE_FOLDERS = new Set(['app/idcard']);
 
 const putToCos = (
@@ -92,8 +102,13 @@ const putToCos = (
         ACL: acl,
       },
       (err, data) => {
-        if (err) reject(err);
-        else resolve(data.Location);
+        if (err) {
+          reject(
+            err instanceof Error
+              ? err
+              : new Error(err.message || JSON.stringify(err)),
+          );
+        } else resolve(data.Location);
       },
     );
   });
@@ -140,9 +155,19 @@ export class FilesController {
       );
 
     // Admin session revocation applies to public uploads as well as private documents.
-    const account = await this.db.adminAccount.findUnique({ where: { id: req.user.id } });
+    const account = await this.db.adminAccount.findUnique({
+      where: { id: req.user.id },
+    });
     if (account) this.rbac.assertSession(account, req.user.sv);
-    else if (!['user', 'building-manager', 'intern-building-manager', 'fulltime-rider', 'parttime-rider'].includes(req.user.role))
+    else if (
+      ![
+        'user',
+        'building-manager',
+        'intern-building-manager',
+        'fulltime-rider',
+        'parttime-rider',
+      ].includes(req.user.role)
+    )
       throw new ForbiddenException('该后台账号已不可用');
 
     if (account) {
@@ -150,10 +175,17 @@ export class FilesController {
       const required = PRIVATE_FOLDERS.has(target)
         ? ['POST /admin/recruit-applications/:id/idcard']
         : PUBLIC_UPLOAD_PERMISSIONS[target];
-      if (!required.some(pattern => {
-        const separator = pattern.indexOf(' ');
-        return this.rbac.allow(ctx, pattern.slice(0, separator), pattern.slice(separator + 1));
-      })) throw new ForbiddenException('无该类图片的上传权限');
+      if (
+        !required.some((pattern) => {
+          const separator = pattern.indexOf(' ');
+          return this.rbac.allow(
+            ctx,
+            pattern.slice(0, separator),
+            pattern.slice(separator + 1),
+          );
+        })
+      )
+        throw new ForbiddenException('无该类图片的上传权限');
     } else if (target !== 'uploads') {
       // IKLE75（审查报告 P0）：非账号（小程序端）仅放行默认 uploads/（售后/
       // 交接凭证、头像按月归档——两端全部上传调用均不带 folder）；app/* 管理
@@ -164,8 +196,16 @@ export class FilesController {
     const localPreview = process.env.NIGHT_LOCAL_UPLOADS === '1';
     if (localPreview) {
       const database = new URL(process.env.DATABASE_URL || '');
-      if (process.env.NODE_ENV !== 'test' || !database.pathname.endsWith('_spec') || database.searchParams.get('schema') !== 'night_stock_preview_20261106' || PRIVATE_FOLDERS.has(target))
-        throw new BadRequestException('本机存储适配器仅支持独立夜宵预览的公开图片');
+      if (
+        process.env.NODE_ENV !== 'test' ||
+        !database.pathname.endsWith('_spec') ||
+        database.searchParams.get('schema') !==
+          'night_stock_preview_20261106' ||
+        PRIVATE_FOLDERS.has(target)
+      )
+        throw new BadRequestException(
+          '本机存储适配器仅支持独立夜宵预览的公开图片',
+        );
     }
     if (!localPreview && (!COS_BUCKET || !COS_REGION))
       throw new BadRequestException('文件存储未配置，请检查 COS 环境变量');
@@ -192,7 +232,15 @@ export class FilesController {
       const output = resolve(process.cwd(), localKey);
       await mkdir(dirname(output), { recursive: true });
       await writeFile(output, body, { flag: 'wx' });
-      return ok({ url: `http://localhost:3150/api/v1/${localKey}`, private: false, webp: compressed != null, localSimulation: true }, '本机预览上传成功');
+      return ok(
+        {
+          url: `http://localhost:3150/api/v1/${localKey}`,
+          private: false,
+          webp: compressed != null,
+          localSimulation: true,
+        },
+        '本机预览上传成功',
+      );
     }
 
     try {

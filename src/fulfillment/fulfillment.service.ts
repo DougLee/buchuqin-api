@@ -17,6 +17,14 @@ import {
   campusStaffDelivery,
 } from '../common/organization';
 import { CommissionService } from '../commission/commission.service';
+import {
+  jsonRecord,
+  jsonStr,
+  type OrderAddressSnapshot,
+  type OrderItemSnapshot,
+  type OrderPackageSnapshot,
+  type OrderTimelineStep,
+} from '../common/order-types';
 import type { LeaveRequestDto, TaskActionDto } from './dto';
 
 export type StaffRole =
@@ -25,6 +33,20 @@ export type StaffRole =
   | 'fulltime-rider'
   | 'parttime-rider';
 type JsonMap = Record<string, any>;
+interface TaskOrderRow {
+  id: string;
+  orderNo: string;
+  status: string;
+  riderId: string | null;
+  deliveryMode: string;
+  totalQuantity: number;
+  paidAt: Date | null;
+  createdAt: Date;
+  address: Prisma.JsonValue;
+  items: Prisma.JsonValue;
+  package: Prisma.JsonValue;
+  timeline: Prisma.JsonValue;
+}
 /** 渠道推送上下文（IK8W5M）：事务内赋值、提交后发送。 */
 interface PushContext {
   orderId: string;
@@ -233,11 +255,13 @@ export class FulfillmentService {
     startOfToday.setHours(0, 0, 0, 0);
     // 送达时间优先取送达凭证时间（delivered 动作写入），历史单回退 timeline 末节点。
     const deliveredAt = (order: (typeof orders)[number]) => {
-      const proof = (order.package as JsonMap | null)?.proof as
-        | JsonMap
-        | undefined;
-      const time = proof?.time ?? (order.timeline as JsonMap[]).at(-1)?.time;
-      return time ? new Date(String(time)) : null;
+      const pkg = jsonRecord(order.package);
+      const proof = jsonRecord(pkg.proof);
+      const timeline = Array.isArray(order.timeline)
+        ? (order.timeline as OrderTimelineStep[])
+        : [];
+      const time = jsonStr(proof.time ?? timeline.at(-1)?.time);
+      return time ? new Date(time) : null;
     };
     // delivered（已送达待确认）计入完成口径。
     const completed = mine.filter((x) =>
@@ -428,7 +452,7 @@ export class FulfillmentService {
     );
     const result = orders.map((o) =>
       this.toTask(
-        o as unknown as JsonMap,
+        o,
         staff.role as StaffRole,
         staff.id,
         commissionByOrder,
@@ -500,7 +524,7 @@ export class FulfillmentService {
       rider ? [[rider.id, { name: rider.name, phone: rider.phone }]] : [],
     );
     return this.toTask(
-      order as unknown as JsonMap,
+      order,
       staff.role as StaffRole,
       staff.id,
       commissionByOrder,
@@ -547,7 +571,7 @@ export class FulfillmentService {
     const buildingGenderById = await this.buildingGenderByOrder(orders);
     return orders.map((o) =>
       this.toTask(
-        o as unknown as JsonMap,
+        o,
         staff.role as StaffRole,
         staff.id,
         undefined,
@@ -636,13 +660,16 @@ export class FulfillmentService {
               `当前订单状态为「${order.statusText}」，不能转单`,
             );
           const timeline = [
-            ...((order.timeline as JsonMap[]) ?? []).map((step) =>
+            ...(Array.isArray(order.timeline)
+              ? (order.timeline as OrderTimelineStep[])
+              : []
+            ).map((step) =>
               [
                 'first-mile',
                 'waiting-handover',
                 'ready-to-deliver',
                 'last-mile',
-              ].includes(step.key)
+              ].includes(step.key ?? '')
                 ? { ...step, done: false, time: undefined }
                 : step,
             ),
@@ -661,7 +688,7 @@ export class FulfillmentService {
               status: 'waiting-first-mile',
               riderId: null,
               statusText: ORDER_STATUS_TEXT['waiting-first-mile'],
-              timeline: timeline,
+              timeline: timeline as unknown as Prisma.InputJsonValue,
             },
           });
           if (!released.count)
@@ -871,12 +898,12 @@ export class FulfillmentService {
         payableAmount: pushDone.payableAmount,
       });
       if (pushDone.notifyManager) {
-        const addr = pushDone.address as JsonMap;
+        const addr = jsonRecord(pushDone.address) as OrderAddressSnapshot;
         // 2026-09-09：企微通道接收人角色与订阅消息对齐（含实习楼长）。
         const where = dayManagerForBuilding(
           pushDone.campusId,
-          addr?.buildingId,
-          addr?.buildingName,
+          typeof addr.buildingId === 'string' ? addr.buildingId : undefined,
+          typeof addr.buildingName === 'string' ? addr.buildingName : undefined,
         );
         const manager = where
           ? await this.db.staff.findFirst({
@@ -1177,7 +1204,7 @@ export class FulfillmentService {
   }
 
   private toTask(
-    order: JsonMap,
+    order: TaskOrderRow,
     role: StaffRole,
     viewerId?: string,
     commissionByOrder?: Map<string, number>,
@@ -1193,10 +1220,18 @@ export class FulfillmentService {
     /** IKRMQF：楼栋性别表 buildingId → male/female/mixed，任务卡性别徽标 */
     buildingGenderById?: Map<string, string>,
   ) {
-    const a = order.address as JsonMap,
-      items = order.items as JsonMap[],
+    const a = jsonRecord(order.address) as OrderAddressSnapshot,
+      items = (
+        Array.isArray(order.items) ? order.items : []
+      ) as OrderItemSnapshot[],
       manager = ['building-manager', 'intern-building-manager'].includes(role);
-    const pkg = order.package as JsonMap | null;
+    const pkg = (
+      order.package &&
+      typeof order.package === 'object' &&
+      !Array.isArray(order.package)
+        ? order.package
+        : null
+    ) as (OrderPackageSnapshot & { handoverProof?: unknown }) | null;
     // 12 态状态机的任务视图（IK93GQ）：
     // available 仅保留给无归属的待一级配送单（waiting-first-mile/paid/picking）。
     let status: string, statusText: string;
@@ -1248,6 +1283,7 @@ export class FulfillmentService {
       status = 'available';
       statusText = '待接单';
     }
+    const buildingId = jsonStr(a.buildingId);
     return {
       id: `task-${role}-${order.id}`,
       orderId: order.id,
@@ -1256,23 +1292,25 @@ export class FulfillmentService {
       packageNo: pkg?.id ?? `PKG-${order.orderNo.slice(-8)}`,
       status,
       statusText,
-      building: String(a.buildingName),
+      building: jsonStr(a.buildingName),
       // IKRMQF：楼栋性别（male/female/mixed）——配送端显示男寝/女寝徽标
-      buildingGender: a.buildingId
-        ? (buildingGenderById?.get(String(a.buildingId)) ?? 'mixed')
+      buildingGender: buildingId
+        ? (buildingGenderById?.get(buildingId) ?? 'mixed')
         : 'mixed',
       floor: Number(a.floor),
-      room: String(a.room),
+      room: jsonStr(a.room),
       // 收件人联系渠道（IK9AWW）：配送员「用户不在」时可直接拨打；
       // 展示端做脱敏，拨号需真实号。隐私升级（虚拟中转号）后续评估。
-      recipientName: String(a.contactName ?? ''),
-      recipientPhone: String(a.phone ?? ''),
+      recipientName: jsonStr(a.contactName),
+      recipientPhone: jsonStr(a.phone),
       itemCount: order.totalQuantity,
       weight: Number(
         items
           .reduce(
-            (s: number, x: JsonMap) =>
-              s + Number(x.product?.weight ?? x.weight ?? 0) * x.quantity,
+            (s: number, x: OrderItemSnapshot) =>
+              s +
+              Number(x.product?.weight ?? x.weight ?? 0) *
+                Number(x.quantity ?? 0),
             0,
           )
           .toFixed(2),
@@ -1287,8 +1325,7 @@ export class FulfillmentService {
       // 改展示「下单时间（北京时间）」——客观数据零歧义
       orderedAt: (() => {
         const t = new Date(
-          (order.paidAt ?? order.createdAt ?? new Date()).getTime() +
-            8 * 3600_000,
+          (order.paidAt ?? order.createdAt).getTime() + 8 * 3600_000,
         );
         const iso = t.toISOString();
         // 道哥 2026-09-24：带年份（YYYY-MM-DD HH:mm）
@@ -1297,26 +1334,24 @@ export class FulfillmentService {
       warehouse: warehouseName ?? '',
       // 骑手联系信息（IKP0AP）：任务卡展示接单配送员姓名+电话（交接场景楼长
       // 可直接联系骑手）；未接单/抢单池为 null。
-      rider: order.riderId
-        ? (riderById?.get(String(order.riderId)) ?? null)
-        : null,
+      rider: order.riderId ? (riderById?.get(order.riderId) ?? null) : null,
       // 金额口径（IK8W5L→IKQFG4）：Commission 记录优先，未送达按校区
       // 配送费直取预览（即时达/预约达），与送达落账同源（单位:分）。
       commission:
-        commissionByOrder?.get(String(order.id)) ??
+        commissionByOrder?.get(order.id) ??
         (order.deliveryMode === 'scheduled'
           ? (campusFees?.deliveryFeeScheduled ?? 0)
           : (campusFees?.deliveryFeeInstant ?? 0)),
-      items: items.map((x: JsonMap) => ({
-        name: x.product?.name ?? x.name,
+      items: items.map((x: OrderItemSnapshot) => ({
+        name: x.product?.name ?? jsonStr(x.name),
         quantity: x.quantity,
-        image: x.product?.image ?? x.image,
+        image: x.product?.image ?? jsonStr(x.image),
       })),
       timeline: order.timeline,
       availableActions: this.actions(
         role,
         order.status,
-        order.riderId as string | null,
+        order.riderId,
         viewerId,
         Boolean(pkg?.handoverProof),
         pkg?.lastMileMode,

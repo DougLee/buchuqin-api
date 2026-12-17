@@ -40,7 +40,13 @@ export class ParcelConfigService {
       }),
     ]);
     const s = normalizeSettings(settingsOf(row));
-    const runnerIds = [...new Set((s.dedicatedRunners ?? []).map((r) => r.userId).filter((x): x is string => !!x))];
+    const runnerIds = [
+      ...new Set(
+        (s.dedicatedRunners ?? [])
+          .map((r) => r.userId)
+          .filter((x): x is string => !!x),
+      ),
+    ];
     if (runnerIds.length) {
       const users = await this.db.user.findMany({
         where: { id: { in: runnerIds } },
@@ -65,14 +71,24 @@ export class ParcelConfigService {
     };
   }
 
-  async save(tx: Tx, campusId: string, kind: 'settings' | 'platform', value: unknown) {
+  async save(
+    tx: Tx,
+    campusId: string,
+    kind: 'settings' | 'platform',
+    value: unknown,
+  ) {
     requireThat(
-      value && typeof value === 'object' && !Array.isArray(value) && JSON.stringify(value).length < 300000,
+      value &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        JSON.stringify(value).length < 300000,
       '配置格式错误',
     );
     await lockKey(tx, 'campus:' + campusId);
     const old = await tx.parcelConfig.findUnique({ where: { campusId } });
-    const settings = normalizeSettings(kind === 'settings' ? (value as Settings) : settingsOf(old));
+    const settings = normalizeSettings(
+      kind === 'settings' ? (value as Settings) : settingsOf(old),
+    );
     if (kind === 'settings' && settings.dedicatedRunners?.length) {
       const resolved: NonNullable<Settings['dedicatedRunners']> = [];
       const seenUserIds = new Set<string>();
@@ -82,15 +98,31 @@ export class ParcelConfigService {
         const user = uid
           ? await tx.user.findFirst({
               where: { id: uid, campusId },
-              select: { id: true, nickname: true, phone: true, verifiedPhone: true },
+              select: {
+                id: true,
+                nickname: true,
+                phone: true,
+                verifiedPhone: true,
+              },
             })
           : phoneStr
             ? await tx.user.findFirst({
-                where: { campusId, OR: [{ phone: phoneStr }, { verifiedPhone: phoneStr }] },
-                select: { id: true, nickname: true, phone: true, verifiedPhone: true },
+                where: {
+                  campusId,
+                  OR: [{ phone: phoneStr }, { verifiedPhone: phoneStr }],
+                },
+                select: {
+                  id: true,
+                  nickname: true,
+                  phone: true,
+                  verifiedPhone: true,
+                },
               })
             : null;
-        requireThat(user, `专职跑腿账号「${phoneStr || uid}」在本校区未找到，请确认该人员已登录本校区小程序并绑定手机号`);
+        requireThat(
+          user,
+          `专职跑腿账号「${phoneStr || uid}」在本校区未找到，请确认该人员已登录本校区小程序并绑定手机号`,
+        );
         if (seenUserIds.has(user.id)) continue;
         seenUserIds.add(user.id);
         resolved.push({
@@ -104,7 +136,9 @@ export class ParcelConfigService {
       }
       settings.dedicatedRunners = resolved;
     }
-    const rawP = (kind === 'platform' ? value : platformOf(old)) as Partial<Platform>;
+    const rawP = (
+      kind === 'platform' ? value : platformOf(old)
+    ) as Partial<Platform>;
     const platform: Platform = {
       ...rawP,
       enabled: rawP.enabled ?? false,
@@ -121,7 +155,10 @@ export class ParcelConfigService {
   }
 
   private async isEnabled(tx: Tx, campusId: string, p: Platform) {
-    const campus = await tx.campus.findUnique({ where: { id: campusId }, select: { organizationId: true, parcelEnabled: true } });
+    const campus = await tx.campus.findUnique({
+      where: { id: campusId },
+      select: { organizationId: true, parcelEnabled: true },
+    });
     if (campus?.organizationId) {
       return (await parcelAccess(tx, campusId)).enabled;
     }
@@ -133,10 +170,18 @@ export class ParcelConfigService {
       this.db.parcelConfig.findUnique({ where: { campusId } }),
       this.db.user.findUnique({
         where: { id: userId },
-        select: { verifiedPhone: true, phone: true, phoneVerifiedAt: true, phoneVerificationSource: true },
+        select: {
+          verifiedPhone: true,
+          phone: true,
+          phoneVerifiedAt: true,
+          phoneVerificationSource: true,
+        },
       }),
       this.db.parcelRunner.findUnique({ where: { userId } }),
-      this.db.building.findMany({ where: { campusId, status: 'active' }, select: { id: true, name: true } }),
+      this.db.building.findMany({
+        where: { campusId, status: 'active' },
+        select: { id: true, name: true },
+      }),
     ]);
     const s = settingsOf(row);
     const p = platformOf(row);
@@ -183,7 +228,12 @@ export class ParcelConfigService {
       open: enabled && s.open !== false && stations.length > 0,
       waitingCount,
       maxReward,
-      service: { stations, buildings: choices, prices: enabled ? s.prices : {}, urgentFee: enabled ? Math.max(0, Math.round(s.urgentFee ?? 0)) : 0 },
+      service: {
+        stations,
+        buildings: choices,
+        prices: enabled ? s.prices : {},
+        urgentFee: enabled ? Math.max(0, Math.round(s.urgentFee ?? 0)) : 0,
+      },
       verified:
         !!user?.phoneVerifiedAt &&
         user.phoneVerificationSource === 'wechat' &&
@@ -196,29 +246,61 @@ export class ParcelConfigService {
     const row = await tx.parcelConfig.findUnique({ where: { campusId } });
     const s = settingsOf(row);
     const p = platformOf(row);
-    requireThat(await this.isEnabled(tx, campusId, p), '当前校区未开启跑腿服务');
+    requireThat(
+      await this.isEnabled(tx, campusId, p),
+      '当前校区未开启跑腿服务',
+    );
     requireThat(s.open !== false, '当前暂未营业');
     const mode = body.mode as Mode;
     requireThat(modes.includes(mode), '请选择配送方式');
     const rawItems = Array.isArray(body.items) ? body.items : null;
-    const itemSpecs: Array<{ size: Size; code: string; screenshotId?: string }> = [];
+    const itemSpecs: Array<{
+      size: Size;
+      code: string;
+      screenshotId?: string;
+    }> = [];
     if (rawItems && rawItems.length > 0) {
-      requireThat(rawItems.length <= MAX_PACKAGES_PER_ORDER, `每单最多支持 ${MAX_PACKAGES_PER_ORDER} 个取件码`);
+      requireThat(
+        rawItems.length <= MAX_PACKAGES_PER_ORDER,
+        `每单最多支持 ${MAX_PACKAGES_PER_ORDER} 个取件码`,
+      );
       for (const raw of rawItems) {
-        const entry = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+        const entry =
+          raw && typeof raw === 'object'
+            ? (raw as Record<string, unknown>)
+            : {};
         const itemSize = entry.size as Size;
         requireThat(sizes.includes(itemSize), '请为每个包裹选择规格');
-        const itemCode = typeof entry.code === 'string' ? entry.code.trim().slice(0, 80) : '';
-        const itemShot = typeof entry.screenshotId === 'string' ? entry.screenshotId.trim().slice(0, 120) : '';
-        itemSpecs.push({ size: itemSize, code: itemCode, ...(itemShot ? { screenshotId: itemShot } : {}) });
+        const itemCode =
+          typeof entry.code === 'string' ? entry.code.trim().slice(0, 80) : '';
+        const itemShot =
+          typeof entry.screenshotId === 'string'
+            ? entry.screenshotId.trim().slice(0, 120)
+            : '';
+        itemSpecs.push({
+          size: itemSize,
+          code: itemCode,
+          ...(itemShot ? { screenshotId: itemShot } : {}),
+        });
       }
     } else {
       const size = body.size as Size;
       requireThat(sizes.includes(size), '请选择包裹大小和配送方式');
-      itemSpecs.push({ size, code: typeof body.pickupCode === 'string' ? body.pickupCode.trim().slice(0, 80) : '' });
+      itemSpecs.push({
+        size,
+        code:
+          typeof body.pickupCode === 'string'
+            ? body.pickupCode.trim().slice(0, 80)
+            : '',
+      });
     }
-    const st = (s.stations ?? []).find((x) => x.enabled && x.id === body.stationId);
-    requireThat(st && typeof body.buildingId === 'string' && body.buildingId, '站点或楼栋不可用');
+    const st = (s.stations ?? []).find(
+      (x) => x.enabled && x.id === body.stationId,
+    );
+    requireThat(
+      st && typeof body.buildingId === 'string' && body.buildingId,
+      '站点或楼栋不可用',
+    );
     const live = await tx.building.findFirst({
       where: { id: body.buildingId, campusId, status: 'active' },
       select: { id: true, name: true },
@@ -238,7 +320,10 @@ export class ParcelConfigService {
     const urgent = body.urgent === true && configuredUrgentFee > 0;
     const urgentFee = urgent ? configuredUrgentFee : 0;
     const sizeRank: Record<Size, number> = { small: 1, medium: 2, large: 3 };
-    const primarySize = packages.reduce<Size>((best, it) => (sizeRank[it.size] > sizeRank[best] ? it.size : best), packages[0]!.size);
+    const primarySize = packages.reduce<Size>(
+      (best, it) => (sizeRank[it.size] > sizeRank[best] ? it.size : best),
+      packages[0].size,
+    );
     const split = computeSplit(fee, resolveSplitRules(p));
     return {
       st,

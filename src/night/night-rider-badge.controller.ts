@@ -37,7 +37,13 @@ export class NightRiderBadgeController {
       frozenValue: 0,
       usedQuota: 0,
       usableQuota: 0,
-      store: { id: '', status: 'closed', buildingName: '', commissionRate: 0, nightDeliveryThreshold: 0 },
+      store: {
+        id: '',
+        status: 'closed',
+        buildingName: '',
+        commissionRate: 0,
+        nightDeliveryThreshold: 0,
+      },
       campus: { nightEnabled: false, nightStartAt: null, nightEndAt: null },
       inWindow: false,
       deposit: 0,
@@ -55,17 +61,20 @@ export class NightRiderBadgeController {
   }
 
   @Get('night/dashboard')
-  async dashboard(@Req() r: AuthRequest, @Query('view') view?: string): Promise<ApiResponse<unknown>> {
+  async dashboard(
+    @Req() r: AuthRequest,
+    @Query('view') view?: string,
+  ): Promise<ApiResponse<unknown>> {
     const user = r.user;
     if (!isFormalManagerRole(user.role))
       return ok(NightRiderBadgeController.emptyDashboard());
     if (!(await nightAccess(this.db, user.campusId)).enabled)
       return ok(NightRiderBadgeController.emptyDashboard());
     const store = await this.db.nightStore.findFirst({
-      where: { managerStaffId: user.id, campusId: user.campusId }, select: { id: true },
+      where: { managerStaffId: user.id, campusId: user.campusId },
+      select: { id: true },
     });
-    if (!store)
-      return ok(NightRiderBadgeController.emptyDashboard());
+    if (!store) return ok(NightRiderBadgeController.emptyDashboard());
     if (view === 'stock-quota')
       return ok(await this.service.stockQuota(store.id));
     return ok(await this.service.dashboard(user.id));

@@ -101,8 +101,7 @@ export function unshippedRefundAmount(
   requestedAmount: number | undefined,
   arrived: boolean,
 ): { amount: number; ceiling: number } {
-  const paidNoFee =
-    Math.round(payableAmount) - Math.round(deliveryFee);
+  const paidNoFee = Math.round(payableAmount) - Math.round(deliveryFee);
   return {
     amount: Math.round(requestedAmount ?? paidNoFee),
     ceiling: arrived ? Math.round(payableAmount) : paidNoFee,

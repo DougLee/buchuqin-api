@@ -3,7 +3,6 @@ import {
   ExecutionContext,
   ForbiddenException,
   Injectable,
-  UnauthorizedException,
 } from '@nestjs/common';
 import type { Request } from 'express';
 import { JwtAuthGuard, type AuthRequest } from '../../auth/jwt-auth.guard';
@@ -48,14 +47,13 @@ export class AdminAuthGuard implements CanActivate {
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     // 1) JWT 验签（复用既有 Guard，claims 挂 request.user）
-    await this.jwtGuard.canActivate(context);
+    this.jwtGuard.canActivate(context);
     const request = context.switchToHttp().getRequest<RbacRequest>();
     // 2) 必须是后台账号（C 端/员工 token 一律 403）
     const account = await this.db.adminAccount.findUnique({
       where: { id: request.user.id },
     });
-    if (!account)
-      throw new ForbiddenException('该账号无后台访问权限');
+    if (!account) throw new ForbiddenException('该账号无后台访问权限');
     // 3) 状态 + 会话版本（旧 token 缺 sv 视为 0；bump 后即失效）
     this.rbac.assertSession(account, request.user.sv);
     // Business services must use the same current campus as permission calculation.
@@ -81,24 +79,74 @@ export class AdminAuthGuard implements CanActivate {
   }
 
   /** Shared marketing URLs must not bypass the night-store switches. */
-  private async assertNightMarketing(request: RbacRequest, ctx: RbacContext, path: string) {
-    const match = /^\/admin\/(banners|coupons|promotions|notices)(?:\/([^/]+))?(?:\/.*)?$/.exec(path);
+  private async assertNightMarketing(
+    request: RbacRequest,
+    ctx: RbacContext,
+    path: string,
+  ) {
+    const match =
+      /^\/admin\/(banners|coupons|promotions|notices)(?:\/([^/]+))?(?:\/.*)?$/.exec(
+        path,
+      );
     if (!match) return;
-    const body = request.body ?? {};
-    let night = body.businessType === 'night' || request.query?.businessType === 'night';
-    let campusId = String(body.campusId || request.query?.campus || ctx.campusId || '');
+    const body = (request.body ?? {}) as {
+      businessType?: unknown;
+      campusId?: unknown;
+      productId?: unknown;
+    };
+    let night =
+      body.businessType === 'night' || request.query?.businessType === 'night';
+    const rawCampusId =
+      typeof body.campusId === 'string' && body.campusId
+        ? body.campusId
+        : typeof request.query?.campus === 'string' && request.query.campus
+          ? request.query.campus
+          : ctx.campusId || '';
+    let campusId = rawCampusId;
     const [, kind, id] = match;
     if (id) {
-      const row = kind === 'promotions'
-        ? await this.db.promotion.findUnique({ where: { id }, select: { product: { select: { campusId: true, nightCatalog: true } } } })
-        : kind === 'banners' ? await this.db.banner.findUnique({ where: { id }, select: { campusId: true, businessType: true } })
-        : kind === 'coupons' ? await this.db.coupon.findUnique({ where: { id }, select: { campusId: true, businessType: true } })
-        : await this.db.notice.findUnique({ where: { id }, select: { campusId: true, businessType: true } });
-      if (row && 'product' in row) { night ||= row.product.nightCatalog; campusId = row.product.campusId; }
-      else if (row) { night ||= row.businessType === 'night'; campusId = row.campusId; }
-    } else if (kind === 'promotions' && body.productId) {
-      const product = await this.db.product.findUnique({ where: { id: body.productId }, select: { campusId: true, nightCatalog: true } });
-      if (product) { night ||= product.nightCatalog; campusId = product.campusId; }
+      const row =
+        kind === 'promotions'
+          ? await this.db.promotion.findUnique({
+              where: { id },
+              select: {
+                product: { select: { campusId: true, nightCatalog: true } },
+              },
+            })
+          : kind === 'banners'
+            ? await this.db.banner.findUnique({
+                where: { id },
+                select: { campusId: true, businessType: true },
+              })
+            : kind === 'coupons'
+              ? await this.db.coupon.findUnique({
+                  where: { id },
+                  select: { campusId: true, businessType: true },
+                })
+              : await this.db.notice.findUnique({
+                  where: { id },
+                  select: { campusId: true, businessType: true },
+                });
+      if (row && 'product' in row) {
+        night ||= row.product.nightCatalog;
+        campusId = row.product.campusId;
+      } else if (row) {
+        night ||= row.businessType === 'night';
+        campusId = row.campusId;
+      }
+    } else if (
+      kind === 'promotions' &&
+      typeof body.productId === 'string' &&
+      body.productId
+    ) {
+      const product = await this.db.product.findUnique({
+        where: { id: body.productId },
+        select: { campusId: true, nightCatalog: true },
+      });
+      if (product) {
+        night ||= product.nightCatalog;
+        campusId = product.campusId;
+      }
     }
     if (night) await assertNightEnabled(this.db, campusId);
   }

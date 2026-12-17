@@ -23,7 +23,7 @@ import {
  *  空串在 Transform 归一为 undefined，避免库内存空串撞复合唯一索引。 */
 export class BarcodeDto {
   @IsOptional()
-  @Transform(({ value }) =>
+  @Transform(({ value }: { value: unknown }) =>
     typeof value === 'string' && value.trim() === '' ? undefined : value,
   )
   @IsString()
@@ -114,7 +114,8 @@ export class CreateProductDto extends BarcodeDto {
   /** 商品介绍（IKAHAU）：纯文本多行 ≤2000 字，空 = C 端不渲染区块。 */
   @IsOptional() @IsString() @MaxLength(2000) description?: string;
   /** 周期限购（IKQZY7）：none/once/weekly/monthly，校区行配置 */
-  @IsOptional() @IsIn(['none', 'once', 'weekly', 'monthly'])
+  @IsOptional()
+  @IsIn(['none', 'once', 'weekly', 'monthly'])
   purchaseLimit?: 'none' | 'once' | 'weekly' | 'monthly';
 }
 /**
@@ -221,7 +222,8 @@ export class UpdateProductDto {
   /** 商品介绍（IKAHAU）：整段覆盖，空串清空。 */
   @IsOptional() @IsString() @MaxLength(2000) description?: string;
   /** 周期限购（IKQZY7）：PATCH 可选；官方库行恒 none（service 校验）。 */
-  @IsOptional() @IsIn(['none', 'once', 'weekly', 'monthly'])
+  @IsOptional()
+  @IsIn(['none', 'once', 'weekly', 'monthly'])
   purchaseLimit?: 'none' | 'once' | 'weekly' | 'monthly';
 }
 /**
@@ -432,7 +434,11 @@ export class CreateCouponDto {
   // 专用券（夜宵领券入口/夜宵订单可用，白天链路全拒）。创建后不可改
   // （UpdateCouponDto 不收此字段）。
   @IsOptional() @IsIn(['day', 'night']) businessType?: string;
-  @IsOptional() @IsArray() @ArrayMaxSize(200) @IsString({ each: true }) nightProductIds?: string[];
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(200)
+  @IsString({ each: true })
+  nightProductIds?: string[];
   @IsOptional() @IsIn(['manual', 'lottery', 'signup']) trigger?: string;
   @IsOptional() @IsString() @MaxLength(60) remark?: string;
   /** 支付后推荐（道哥 2026-09-08）：支付成功页领券卡展示 */
@@ -449,7 +455,11 @@ export class CreateCouponDto {
  * null=转不限量；expiresAt null=转长期。kind/trigger 不开放编辑。
  */
 export class UpdateCouponDto {
-  @IsOptional() @IsArray() @ArrayMaxSize(200) @IsString({ each: true }) nightProductIds?: string[];
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(200)
+  @IsString({ each: true })
+  nightProductIds?: string[];
   @IsOptional() @IsIn(['active', 'paused']) status?: 'active' | 'paused';
   /** 支付后推荐（道哥 2026-09-08）：支付成功页领券卡展示。 */
   @IsOptional() @IsBoolean() featuredAfterPay?: boolean;
@@ -516,12 +526,6 @@ export class StocktakeDto {
   @IsIn(['线下销售', '赠送', '货损', '丢损'])
   reason?: string;
 }
-/** 采购申请（IKD6FJ）：校区提交 → hq 审核 → 通过后入库。 */
-export class CreatePurchaseRequestDto {
-  @IsString() productId!: string;
-  @Type(() => Number) @IsInt() @Min(1) quantity!: number;
-  @IsOptional() @IsString() @MaxLength(120) reason?: string;
-}
 /**
  * 手动采购记录（IKRSIX #97）：校区自主零星采购台账，纯登记不动库存——
  * 与订货批次流（RestockOrder/PurchaseOrder）无关。金额一律整数分（IK8W5K）。
@@ -537,10 +541,6 @@ export class CreatePurchaseRecordDto {
   /** 入库日期（ISO 日期串） */
   @IsDateString() purchasedAt!: string;
   @IsOptional() @IsString() @MaxLength(200) remark?: string;
-}
-export class AuditPurchaseRequestDto {
-  @IsIn(['approved', 'rejected']) action!: 'approved' | 'rejected';
-  @IsOptional() @IsString() @MaxLength(120) note?: string;
 }
 /** 订货批次（IKFOQ0）：总部创建，窗口内校区按件订货。
  *  IKFOQ0 第二轮（道哥拍板）：商品范围恒等官方库在售全集，不再勾选。 */
@@ -607,7 +607,8 @@ export class CreateStaffDto {
   /** 联系电话（IKP0AP）：后台联系配送员/楼长端拨号用，格式同 servicePhone。
    *  道哥定稿「新建必填」：API 层可选收（强制必填破坏存量调用），必填校验由
    *  admin 前端承担；空/缺省落空串=未录入，骑手端可自助补录。 */
-  @IsOptional() @Matches(/^[0-9-]{3,20}$/, { message: '联系电话格式不正确' })
+  @IsOptional()
+  @Matches(/^[0-9-]{3,20}$/, { message: '联系电话格式不正确' })
   phone?: string;
   @IsOptional() @IsString() buildingId?: string;
   @IsOptional() @IsIn(STAFF_STATUSES) status?: string;
@@ -627,7 +628,8 @@ export class UpdateStaffDto {
   role?: string;
   @IsOptional() @IsString() @MaxLength(20) staffNo?: string;
   /** 联系电话（IKP0AP）：员工编辑透传，格式同 servicePhone（3-20 位数字与-） */
-  @IsOptional() @Matches(/^[0-9-]{3,20}$/, { message: '联系电话格式不正确' })
+  @IsOptional()
+  @Matches(/^[0-9-]{3,20}$/, { message: '联系电话格式不正确' })
   phone?: string;
   @IsOptional() @IsString() buildingId?: string | null;
   @IsOptional() @IsIn(STAFF_STATUSES) status?: string;
@@ -1229,7 +1231,9 @@ export class AdminCreateRefundDto {
   // 道哥 2026-10-31 方案 A：已出库未送达单走整单退款（不带 productIds），
   // 送达后按商品退款必填——分支校验在 service 内各自把关
   @IsOptional()
-  @IsArray() @ArrayMinSize(1) @IsString({ each: true })
+  @IsArray()
+  @ArrayMinSize(1)
+  @IsString({ each: true })
   productIds?: string[];
   @IsOptional()
   @IsArray()

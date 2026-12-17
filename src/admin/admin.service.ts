@@ -3,10 +3,7 @@ import {
   assertNightEnabled,
   closeNightStores,
 } from '../common/night-access';
-import {
-  parcelAccess,
-  syncParcelPlatformEnabled,
-} from '../common/parcel-access';
+import { syncParcelPlatformEnabled } from '../common/parcel-access';
 import {
   invalidateCampusContext,
   invalidateOrganizationContext,
@@ -28,7 +25,16 @@ import { hash } from 'bcryptjs';
 import ExcelJS from 'exceljs';
 import { PrismaService } from '../database/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
-import { PrinterService } from '../printer/printer.service';
+import {
+  PrinterService,
+  type ReceiptOrderContext,
+} from '../printer/printer.service';
+import {
+  jsonNonEmptyStr,
+  jsonRecord,
+  jsonStr,
+  type OrderPackageSnapshot,
+} from '../common/order-types';
 import { BusinessService } from '../business/business.service';
 import { perRetailUnitCostFen } from '../common/product-units';
 import { paginate, parsePagination } from '../common/pagination';
@@ -77,7 +83,6 @@ import type {
   InventoryTxnQueryDto,
   StockInDto,
   StocktakeDto,
-  UpdateAccountDto,
   UpdateBannerDto,
   UpdateRecruitApplicationDto,
   UpdateBuildingDto,
@@ -198,7 +203,7 @@ export function trimReportCost<T extends object>(report: T): T {
   for (const key of ['totals', 'kpis', 'campusRows', 'caliber', 'rows']) {
     const v = out[key];
     if (Array.isArray(v))
-      out[key] = v.map((r) =>
+      out[key] = (v as unknown[]).map((r) =>
         r && typeof r === 'object' ? omitCostKeys(r, REPORT_COST_FIELDS) : r,
       );
     else if (v && typeof v === 'object')
@@ -244,7 +249,7 @@ export class AdminService {
    * exception 的未结单（不限当日，代表当前待处理）。轻量 groupBy，不复用
    * 单校区 dashboard 的重查询。
    */
-  private async hqDashboard(costRead = true, organizationId?: string) {
+  private async hqDashboard(organizationId?: string) {
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
     // 组织级汇总必须先解析本组织校区集合，随后所有聚合查询都用同一集合
@@ -428,7 +433,7 @@ export class AdminService {
     // IKKRMY：总部汇总含校区毛利/综合毛利，无 cost.read 时裁剪（单校区看板
     // 无成本字段，天然干净）
     if (!campusId) {
-      const report = await this.hqDashboard(true, organizationId);
+      const report = await this.hqDashboard(organizationId);
       return costRead ? report : trimReportCost(report);
     }
     const [
@@ -572,12 +577,13 @@ export class AdminService {
     );
     // 送达时间优先取送达凭证时间（delivered 动作写入），历史单回退 timeline 末节点。
     const deliveredAt = (order: (typeof orders)[number]) => {
-      const proof = (order.package as Record<string, any> | null)?.proof;
-      const steps = (order.timeline as Array<Record<string, unknown>>) ?? [];
-      const time =
-        (proof as Record<string, unknown> | undefined)?.time ??
-        steps.at(-1)?.time;
-      return time ? new Date(String(time)) : null;
+      const pkg = jsonRecord(order.package);
+      const proof = jsonRecord(pkg.proof);
+      const steps = Array.isArray(order.timeline)
+        ? (order.timeline as Array<Record<string, unknown>>)
+        : [];
+      const time = jsonStr(proof.time ?? steps.at(-1)?.time);
+      return time ? new Date(time) : null;
     };
     // 送达口径：delivered（已送达待确认）与 completed 都计入履约完成。
     const completed = effective.filter((x) =>
@@ -629,10 +635,10 @@ export class AdminService {
       }
     >();
     for (const order of effective) {
-      const addr = order.address as Record<string, unknown>;
+      const addr = jsonRecord(order.address);
       const name =
-        buildingNameById.get(String(addr.buildingId ?? '')) ??
-        String(addr.buildingName ?? '未知楼栋');
+        buildingNameById.get(jsonStr(addr.buildingId)) ??
+        jsonStr(addr.buildingName, '未知楼栋');
       const item = buildingMap.get(name) ?? {
         name,
         orders: 0,
@@ -2077,7 +2083,10 @@ export class AdminService {
       };
       if (body.status === 1 && body.product) {
         const item = body.product;
-        const name = String(item.product_name_zh || item.product_name || '');
+        const name = jsonNonEmptyStr(
+          item.product_name_zh,
+          jsonStr(item.product_name),
+        );
         const tags = Array.isArray(item.categories_tags)
           ? item.categories_tags.join(' ')
           : '';
@@ -2099,7 +2108,7 @@ export class AdminService {
             originalPrice: 0,
             stock: 0,
             tag: '新品',
-            image: String(item.image_front_url || ''),
+            image: jsonStr(item.image_front_url),
             weight: 0,
           },
         };
@@ -3277,7 +3286,7 @@ export class AdminService {
     };
   }
 
-  private async restockOrderForCampus(batchId: string, campusId: string) {
+  private async restockOrderForCampus(batchId: string) {
     const batch = await this.db.restockBatch.findUnique({
       where: { id: batchId },
     });
@@ -3303,7 +3312,7 @@ export class AdminService {
     operator: string,
     campusId: string,
   ) {
-    await this.restockOrderForCampus(batchId, campusId);
+    await this.restockOrderForCampus(batchId);
     if (!body.items.length) throw new BadRequestException('请先填写订货商品');
     // 去重 + 行内校验；商品必须是官方库在售行（IKFOQ0 第二轮恒等全集）
     const seen = new Set<string>();
@@ -3850,10 +3859,6 @@ export class AdminService {
     if (!po) throw new NotFoundException('采购单不存在');
     if (po.closedAt) throw new BadRequestException('采购单已关闭，不能再验收');
     const byProduct = new Map(po.items.map((i) => [i.productId, i]));
-    const account = await this.db.adminAccount.findUnique({
-      where: { id: operator },
-      select: { nickname: true },
-    });
     type Line = {
       item: (typeof po.items)[number];
       receive: number;
@@ -5284,7 +5289,8 @@ export class AdminService {
         phone: x.user.phone ?? '',
       },
       userPhone: x.user.phone ?? '',
-      packageNo: (x.package as any)?.id ?? '--',
+      packageNo:
+        jsonStr((x.package as OrderPackageSnapshot | null)?.id) || '--',
     }));
     // IKKRMY：成本快照字段输出层裁剪（无 cost.read 不可见，前端毛利列同源隐藏）
     return costRead ? mapped : mapped.map((row) => trimOrderCost(row));
@@ -5691,7 +5697,7 @@ export class AdminService {
       throw new BadRequestException(
         '打印机未配置，请联系平台管理员配置芯烨云凭证',
       );
-    const order = (await this.order(id, campusId)) as Record<string, any>;
+    const order = await this.order(id, campusId);
     // IKBW0Q：校区绑定打印机优先，未绑定回落 env 试点单机；copies 随绑定带出；
     // IKFFHO：联间发送间隔随绑定带出（补打同样应用间隔）
     const bound = await this.db.printer.findUnique({
@@ -5707,7 +5713,7 @@ export class AdminService {
       where: { id: order.campusId },
       select: { warehouseName: true },
     });
-    const receiptContext = {
+    const receiptContext: ReceiptOrderContext = {
       id: order.id,
       orderNo: order.orderNo,
       campusId: order.campusId,
@@ -5719,8 +5725,10 @@ export class AdminService {
       estimatedArrival: order.estimatedArrival,
       remark: order.remark,
       createdAt: order.createdAt,
-      address: order.address,
-      items: order.items,
+      address: (order.address as ReceiptOrderContext['address']) ?? null,
+      items: Array.isArray(order.items)
+        ? (order.items as ReceiptOrderContext['items'])
+        : [],
       productAmount: Number(order.productAmount),
       deliveryFee: Number(order.deliveryFee),
       discount: Number(order.discount),
@@ -6896,8 +6904,8 @@ export class AdminService {
       const roomNoCell = row.getCell(2).value;
       const roomNo =
         typeof roomNoCell === 'object' && roomNoCell && 'text' in roomNoCell
-          ? String((roomNoCell as { text: string }).text).trim()
-          : String(roomNoCell ?? '').trim();
+          ? jsonStr((roomNoCell as { text?: unknown }).text).trim()
+          : jsonStr(roomNoCell).trim();
       if (!Number.isInteger(floor) || floor < 1 || floor > 100) {
         errors.push(`第 ${rowNumber} 行：楼层必须是 1-100 的整数`);
         return;
@@ -7255,7 +7263,7 @@ export class AdminService {
         campusId,
       );
       return record;
-    } catch (error) {
+    } catch (error: unknown) {
       if (
         error instanceof WechatRefundOutcomeUnknownError ||
         !(error instanceof HttpException)
@@ -7273,7 +7281,10 @@ export class AdminService {
           'refund',
           id,
           { status: refund.status },
-          { status: 'refunding', reason: error.message },
+          {
+            status: 'refunding',
+            reason: error instanceof Error ? error.message : String(error),
+          },
           campusId,
         );
         return record;
@@ -10010,6 +10021,7 @@ export class AdminService {
       if (!value || typeof value !== 'object' || Array.isArray(value))
         return value;
       const { staffRemark, idCardImages, idCardNo, ...rest } = value;
+      void idCardImages;
       return {
         ...rest,
         ...(staffRemark !== undefined
@@ -10130,19 +10142,22 @@ export class AdminService {
     const nameById = new Map(
       campuses.map((c) => [c.id, c.shortName || c.name]),
     );
-    return xs.map(({ rbacRoles, ...x }) => ({
-      ...x,
-      grants: grantsByAccount.get(x.id) ?? [],
-      campusName: x.campusId ? (nameById.get(x.campusId) ?? '') : '平台',
-      campusNames: [
-        ...new Set(
-          (grantsByAccount.get(x.id) ?? [])
-            .filter((g) => g.scope === 'campus' && g.campusId)
-            .map((g) => nameById.get(g.campusId!) ?? '')
-            .filter(Boolean),
-        ),
-      ],
-    }));
+    return xs.map(({ rbacRoles, ...x }) => {
+      void rbacRoles;
+      return {
+        ...x,
+        grants: grantsByAccount.get(x.id) ?? [],
+        campusName: x.campusId ? (nameById.get(x.campusId) ?? '') : '平台',
+        campusNames: [
+          ...new Set(
+            (grantsByAccount.get(x.id) ?? [])
+              .filter((g) => g.scope === 'campus' && g.campusId)
+              .map((g) => nameById.get(g.campusId!) ?? '')
+              .filter(Boolean),
+          ),
+        ],
+      };
+    });
   }
   /** Account profile and permissions share an atomic RBAC transaction.
    * IKKRMQ：账号写端点现状超管独占（守卫拦截非超管），此处仅剩 spec 夹具
@@ -10249,14 +10264,23 @@ export class AdminService {
 
   /** 奖位读视图：coupon 附带券名/余量（前端下拉回显与发完预警）。 */
   async wheel(campusId: string) {
+    type WheelPrize = {
+      type: string;
+      label?: string;
+      weight: number;
+      couponId?: string;
+      bizTitle?: string;
+      bizImage?: string;
+      bizNote?: string;
+    };
     const row = await this.db.lotteryWheel.findUnique({
       where: { campusId },
     });
-    const prizes = row ? (JSON.parse(row.prizes) as any[]) : [];
+    const prizes = row ? (JSON.parse(row.prizes) as WheelPrize[]) : [];
     // IKDCVO：partner 行配异业券后同样带券名/余量（编辑抽屉与奖池行展示）
     const couponIds = prizes
-      .filter((p) => p.couponId)
-      .map((p) => p.couponId as string);
+      .map((p) => p.couponId)
+      .filter((id): id is string => Boolean(id));
     const coupons = couponIds.length
       ? await this.db.coupon.findMany({
           where: { id: { in: couponIds } },
@@ -10289,7 +10313,18 @@ export class AdminService {
 
   /** 保存配置：8 位逐项校验（券归属本校区/类型字段齐备），upsert 单行。 */
   async upsertWheel(
-    body: { active: boolean; prizes: any[] },
+    body: {
+      active: boolean;
+      prizes: Array<{
+        type: string;
+        label?: string;
+        weight: number;
+        couponId?: string;
+        bizTitle?: string;
+        bizImage?: string;
+        bizNote?: string;
+      }>;
+    },
     operator: string,
     campusId: string,
   ) {
@@ -10553,21 +10588,6 @@ export class AdminService {
       true,
     );
     return { id: user.id, phone: user.phone };
-  }
-  private async assertNotLastAdmin(id: string) {
-    await this.assertNotLastRole(id, 'admin');
-  }
-  /** 最后一个指定角色账号保护（IKAJSL 扩展到 hq，避免总部权限锁死）。 */
-  private async assertNotLastRole(id: string, role: 'admin' | 'hq') {
-    const others = await this.db.adminAccount.count({
-      where: { role, id: { not: id } },
-    });
-    if (!others)
-      throw new BadRequestException(
-        role === 'admin'
-          ? '至少需要保留一个超管账号'
-          : '至少需要保留一个总部账号',
-      );
   }
   /** 审计留痕（全局 ~49 处调用）：写入失败只 warn 不抛——业务更新在审计前
    *  已提交，审计故障不应把成功的操作变成 500（IKC1AA「更新报错但实际

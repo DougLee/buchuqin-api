@@ -16,7 +16,9 @@ export type PickupField = {
   required: boolean;
 };
 
-export const DEFAULT_PICKUP_FIELDS: PickupField[] = [{ key: 'pickupCode', label: '取件码', required: true }];
+export const DEFAULT_PICKUP_FIELDS: PickupField[] = [
+  { key: 'pickupCode', label: '取件码', required: true },
+];
 
 export type Station = {
   id: string;
@@ -28,11 +30,16 @@ export type Station = {
   fields?: PickupField[];
 };
 
-export function normalizeStationFields(st?: Pick<Station, 'fields'> | null): PickupField[] {
+export function normalizeStationFields(
+  st?: Pick<Station, 'fields'> | null,
+): PickupField[] {
   const raw = Array.isArray(st?.fields) ? st.fields : [];
   const list = raw
     .map((f, idx) => ({
-      key: typeof f?.key === 'string' && f.key.trim() ? f.key.trim().slice(0, 40) : `f_${idx + 1}`,
+      key:
+        typeof f?.key === 'string' && f.key.trim()
+          ? f.key.trim().slice(0, 40)
+          : `f_${idx + 1}`,
       label: typeof f?.label === 'string' ? f.label.trim().slice(0, 32) : '',
       required: f?.required !== false,
     }))
@@ -60,7 +67,12 @@ export type Settings = {
   limit?: number;
   primaryContact?: string;
   stations: Station[];
-  buildings?: Array<{ id: string; point?: string; freeAccess?: boolean; requirement?: string }>;
+  buildings?: Array<{
+    id: string;
+    point?: string;
+    freeAccess?: boolean;
+    requirement?: string;
+  }>;
   prices: Record<Size, Record<Mode, number>>;
 };
 
@@ -107,7 +119,7 @@ export type OrderSnapshot = {
   pickupPhotos?: PickupPhotoItem[];
   pickupScreenshots?: string[];
   excludedRunnerIds?: string[];
-}
+};
 
 export function maskContactName(name?: string | null): string {
   const s = (name || '').trim();
@@ -128,12 +140,20 @@ export function maskSurnameStar(name?: string | null): string {
 export const ACCEPT_WINDOW_MS = 60 * 60 * 1000;
 export function acceptWindowMs(snap?: { acceptMinutes?: number } | null) {
   const mins = snap?.acceptMinutes;
-  return typeof mins === 'number' && Number.isFinite(mins) && mins >= 1 ? mins * 60000 : ACCEPT_WINDOW_MS;
+  return typeof mins === 'number' && Number.isFinite(mins) && mins >= 1
+    ? mins * 60000
+    : ACCEPT_WINDOW_MS;
 }
 export const BUYER_INTERVENTION_MINUTES_DEFAULT = 30;
-export function buyerInterventionMs(snap?: { buyerInterventionMinutes?: number } | null) {
+export function buyerInterventionMs(
+  snap?: { buyerInterventionMinutes?: number } | null,
+) {
   const mins = snap?.buyerInterventionMinutes;
-  return (typeof mins === 'number' && Number.isFinite(mins) && mins >= 1 ? mins : BUYER_INTERVENTION_MINUTES_DEFAULT) * 60000;
+  return (
+    (typeof mins === 'number' && Number.isFinite(mins) && mins >= 1
+      ? mins
+      : BUYER_INTERVENTION_MINUTES_DEFAULT) * 60000
+  );
 }
 export const AUTO_CONFIRM_MS = 24 * 60 * 60 * 1000;
 export const BUYER_ACCEPTED_CANCEL_MS = 3 * 60 * 1000;
@@ -147,18 +167,40 @@ export const DEFAULT_SPLIT: Record<Party, Rule> = {
   platform: { kind: 'bps', value: 1000 },
 };
 
-export function requireThat(condition: unknown, message: string): asserts condition {
+export function requireThat(
+  condition: unknown,
+  message: string,
+): asserts condition {
   if (!condition) throw new BadRequestException(message);
 }
 
-export function stringValue(value: unknown, label: string, max = 180, optional = false) {
+export function stringValue(
+  value: unknown,
+  label: string,
+  max = 180,
+  optional = false,
+) {
   if (optional && (value == null || value === '')) return '';
-  requireThat(typeof value === 'string' && value.trim() && value.trim().length <= max, label + '不正确');
+  requireThat(
+    typeof value === 'string' && value.trim() && value.trim().length <= max,
+    label + '不正确',
+  );
   return value.trim();
 }
 
-export function integer(value: unknown, min: number, max: number, label: string): number {
-  requireThat(typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max, label + '不正确');
+export function integer(
+  value: unknown,
+  min: number,
+  max: number,
+  label: string,
+): number {
+  requireThat(
+    typeof value === 'number' &&
+      Number.isSafeInteger(value) &&
+      value >= min &&
+      value <= max,
+    label + '不正确',
+  );
   return value;
 }
 
@@ -176,25 +218,41 @@ export function normalizeSettings(raw: Settings): Settings {
     open: raw.open !== false,
     acceptMinutes: raw.acceptMinutes ?? 60,
     pickupMinutes: raw.pickupMinutes ?? 45,
-    buyerInterventionMinutes: raw.buyerInterventionMinutes ?? BUYER_INTERVENTION_MINUTES_DEFAULT,
+    buyerInterventionMinutes:
+      raw.buyerInterventionMinutes ?? BUYER_INTERVENTION_MINUTES_DEFAULT,
     autoAssignMinutes: raw.autoAssignMinutes ?? 0,
-    urgentFee: typeof raw.urgentFee === 'number' && Number.isFinite(raw.urgentFee) ? Math.max(0, Math.round(raw.urgentFee)) : 0,
+    urgentFee:
+      typeof raw.urgentFee === 'number' && Number.isFinite(raw.urgentFee)
+        ? Math.max(0, Math.round(raw.urgentFee))
+        : 0,
     dedicatedRunners: Array.isArray(raw.dedicatedRunners)
       ? raw.dedicatedRunners
           .map((r) => ({
             userId: typeof r?.userId === 'string' ? r.userId.trim() : '',
             phone: typeof r?.phone === 'string' ? r.phone.trim() : '',
             name: typeof r?.name === 'string' ? r.name.trim() : '',
-            gender: (r?.gender === 'male' || r?.gender === 'female' ? r.gender : '') as 'male' | 'female' | '',
+            gender:
+              r?.gender === 'male' || r?.gender === 'female'
+                ? r.gender
+                : ('' as const),
             enabled: r?.enabled !== false,
             buildingIds: Array.isArray(r?.buildingIds)
-              ? [...new Set(r.buildingIds.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim()))]
+              ? [
+                  ...new Set(
+                    r.buildingIds
+                      .filter(
+                        (x): x is string => typeof x === 'string' && !!x.trim(),
+                      )
+                      .map((x) => x.trim()),
+                  ),
+                ]
               : [],
           }))
           .filter((r) => !!r.userId || !!r.phone)
       : [],
     limit: raw.limit ?? 5,
-    primaryContact: typeof raw.primaryContact === 'string' ? raw.primaryContact.trim() : '',
+    primaryContact:
+      typeof raw.primaryContact === 'string' ? raw.primaryContact.trim() : '',
     stations: Array.isArray(raw.stations)
       ? raw.stations.map((st) => ({
           id: st.id,
@@ -222,7 +280,10 @@ export function computeSplit(fee: number, rules?: Record<Party, Rule>): Split {
   let total = 0;
   const result = {} as Split;
   for (const party of parties) {
-    const rule = party === 'station' ? { kind: 'bps' as const, value: 0 } : (rules[party] ?? { kind: 'bps' as const, value: 0 });
+    const rule =
+      party === 'station'
+        ? { kind: 'bps' as const, value: 0 }
+        : (rules[party] ?? { kind: 'bps' as const, value: 0 });
     requireThat(rule.kind === 'bps' || rule.kind === 'fixed', '分成类型无效');
     integer(rule.value, 0, rule.kind === 'bps' ? 10000 : 10000000, '分成值');
     const scaled = rule.kind === 'bps' ? fee * rule.value : rule.value * 10000;
@@ -241,19 +302,31 @@ export function validateConfig(s: Settings, p: Platform) {
   requireThat(typeof p.enabled === 'boolean', '业务开关无效');
   integer(p.campusCouponBps, 0, 10000, '校方优惠承担比例');
   integer(p.platformCouponBps, 0, 10000, '平台优惠承担比例');
-  requireThat(p.campusCouponBps + p.platformCouponBps === 10000, '优惠承担比例合计须为 100%');
+  requireThat(
+    p.campusCouponBps + p.platformCouponBps === 10000,
+    '优惠承担比例合计须为 100%',
+  );
   integer(ns.acceptMinutes ?? 60, 5, 1440, '接单时限');
   integer(ns.pickupMinutes ?? 45, 1, 10080, '取件时限');
-  integer(ns.buyerInterventionMinutes ?? BUYER_INTERVENTION_MINUTES_DEFAULT, 5, 1440, '未取件用户可退单时限');
+  integer(
+    ns.buyerInterventionMinutes ?? BUYER_INTERVENTION_MINUTES_DEFAULT,
+    5,
+    1440,
+    '未取件用户可退单时限',
+  );
   integer(ns.autoAssignMinutes ?? 0, 0, 1440, '专职自动接单时限');
   integer(ns.urgentFee ?? 0, 0, 10000, '加急配送费');
   if ((ns.autoAssignMinutes ?? 0) > 0) {
-    requireThat((ns.autoAssignMinutes ?? 0) < (ns.acceptMinutes ?? 60), '专职自动接单时限必须小于无人接单自动关闭时限');
+    requireThat(
+      (ns.autoAssignMinutes ?? 0) < (ns.acceptMinutes ?? 60),
+      '专职自动接单时限必须小于无人接单自动关闭时限',
+    );
   }
   integer(ns.limit ?? 5, 1, 999, '接单上限');
   requireThat(ns.prices && typeof ns.prices === 'object', '请填写配送服务费');
   for (const size of sizes) {
-    for (const mode of modes) integer(ns.prices[size]?.[mode], 0, 1000000, '服务费');
+    for (const mode of modes)
+      integer(ns.prices[size]?.[mode], 0, 1000000, '服务费');
   }
   const seen = new Set<string>();
   for (const st of ns.stations) {

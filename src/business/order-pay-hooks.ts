@@ -21,8 +21,5 @@ export interface OrderPayHooks {
    * 订单关闭（超时/用户取消）后通知微信关闭对应微信订单，阻止之后的付款。
    * 尽力而为：失败不阻塞业务，由对账与晚到支付自动退款兜底。
    */
-  closeWechatOrder(order: {
-    orderNo: string;
-    campusId: string;
-  }): Promise<void>;
+  closeWechatOrder(order: { orderNo: string; campusId: string }): Promise<void>;
 }

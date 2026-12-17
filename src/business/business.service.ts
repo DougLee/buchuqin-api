@@ -12,7 +12,8 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { purchaseWindowStart } from '../common/purchase-window';
-import type { Banner, Order, Product } from '@prisma/client';
+import type { Banner, Order, Product, Promotion } from '@prisma/client';
+import { jsonRecord, jsonStr } from '../common/order-types';
 import { createHash, randomUUID } from 'node:crypto';
 import { PrismaService } from '../database/prisma.service';
 import { parsePagination } from '../common/pagination';
@@ -259,8 +260,8 @@ export class BusinessService {
     // IKHL6Y 秒杀双渠道：正常渠道（目录/搜索/首页热销/详情/购物车原价行）
     // 不吃秒杀价——排除后仅 clearance 特惠生效；秒杀价只在秒杀专区与秒杀行
     excludeSeckill = false,
-  ) {
-    if (!productIds.length) return new Map<string, any>();
+  ): Promise<Map<string, Promotion>> {
+    if (!productIds.length) return new Map<string, Promotion>();
     const rows = await this.db.promotion.findMany({
       where: {
         productId: { in: productIds },
@@ -271,7 +272,7 @@ export class BusinessService {
       },
       orderBy: [{ endsAt: 'asc' }, { createdAt: 'asc' }],
     });
-    const map = new Map<string, any>();
+    const map = new Map<string, Promotion>();
     for (const r of rows) if (!map.has(r.productId)) map.set(r.productId, r);
     return map;
   }
@@ -282,8 +283,8 @@ export class BusinessService {
   private async activeSeckillMap(
     productIds: string[],
     now = new Date(),
-  ): Promise<Map<string, any>> {
-    if (!productIds.length) return new Map<string, any>();
+  ): Promise<Map<string, Promotion>> {
+    if (!productIds.length) return new Map<string, Promotion>();
     const rows = await this.db.promotion.findMany({
       where: {
         productId: { in: productIds },
@@ -294,7 +295,7 @@ export class BusinessService {
       },
       orderBy: [{ endsAt: 'asc' }, { createdAt: 'asc' }],
     });
-    const map = new Map<string, any>();
+    const map = new Map<string, Promotion>();
     for (const r of rows) if (!map.has(r.productId)) map.set(r.productId, r);
     return map;
   }
@@ -305,9 +306,9 @@ export class BusinessService {
    * 供 C 端角标/倒计时与订单快照审计（含 promotionId，下单锁价）。
    */
   private productView(
-    product: any,
+    product: Product,
     withDescription = false,
-    promotion?: any,
+    promotion?: Promotion,
     imageSize: ProductImageSize | null = withDescription ? 800 : 240,
   ) {
     // IKQZY7：限购元信息（none 不挂字段，响应结构不变）——C 端商品卡/详情
@@ -328,6 +329,13 @@ export class BusinessService {
       supplyMode,
       ...rest
     } = product;
+    void [
+      costPrice,
+      wholesalePrice,
+      localPurchasePrice,
+      procurementMode,
+      supplyMode,
+    ];
     return {
       ...(imageSize === null ? rest : productImageView(rest, imageSize)),
       // 列表不回介绍（IKAHAU）：≤2000 字 × 全量商品会把首页/列表 payload 撑爆；
@@ -360,7 +368,7 @@ export class BusinessService {
       return { ...line, product: rest } as unknown as OrderLine;
     });
   }
-  private orderView(order: any) {
+  private orderView(order: Order) {
     return {
       ...order,
       // 用户端异常单统一话术（履约侧细分原因由后台/履约端展示）。
@@ -378,11 +386,13 @@ export class BusinessService {
       paidAt: order.paidAt?.toISOString(),
       // IKFOPQ：C 端出口剥离双成本快照（进货价/批发成本属内部数据，
       // 绝不进 C 端响应）；admin/履约端不经此视图，快照原样可用
-      items: this.stripCostSnapshot(order.items as OrderLine[]).map((line) => ({
-        ...line,
-        product: productImageView(line.product, 160),
-      })),
-      timeline: order.timeline as TimelineStep[],
+      items: this.stripCostSnapshot(order.items as unknown as OrderLine[]).map(
+        (line) => ({
+          ...line,
+          product: productImageView(line.product, 160),
+        }),
+      ),
+      timeline: order.timeline as unknown as TimelineStep[],
     };
   }
   /**
@@ -616,9 +626,6 @@ export class BusinessService {
       }),
     ]);
     const now = new Date();
-    const holding = new Set(
-      mine.filter((x) => x.status !== 'used').map((x) => x.couponId),
-    );
     return {
       // IKDCVO：公开可领列表只出 manual 券（lottery/signup 券靠发放入账）。
       // IKKEWS：定向券不进公开列表；perUserLimit>1 时按「限领−已持有」允许多领。
@@ -992,7 +999,7 @@ export class BusinessService {
             now,
             true,
           )
-        : Promise.resolve(new Map()),
+        : Promise.resolve(new Map<string, Promotion>()),
     ]);
     if (fallbackBanners.length) banners.push(...fallbackBanners);
     return {
@@ -1045,6 +1052,7 @@ export class BusinessService {
     keyword?: string,
     userId?: string,
   ) {
+    void userId;
     const search = keyword?.trim();
     const products = await this.db.product.findMany({
       where: {
@@ -1083,6 +1091,7 @@ export class BusinessService {
    * 块），不受 home 版块 take 20/混入临期 的限制。
    */
   async listSeckill(campusId: string, userId?: string) {
+    void userId;
     const now = new Date();
     const rows = await this.db.promotion.findMany({
       where: {
@@ -1132,6 +1141,7 @@ export class BusinessService {
     return rows.map((p) => this.productView(p, false, promoMap.get(p.id)));
   }
   async product(id: string, campusId: string, userId?: string) {
+    void userId;
     const item = await this.db.product.findFirst({
       where: { id, campusId, status: 'on-sale', nightCatalog: false },
     });
@@ -1149,6 +1159,7 @@ export class BusinessService {
    * 本校区命中条件与 C 端目录口径一致（on-sale + 非 hidden 分类）。
    */
   async localMatchProduct(id: string, campusId: string, userId?: string) {
+    void userId;
     const src = await this.db.product.findFirst({
       where: { id },
       include: { campus: { select: { name: true } } },
@@ -2434,7 +2445,7 @@ export class BusinessService {
               .filter(
                 (step) =>
                   !['waiting-handover', 'ready-to-deliver'].includes(
-                    String((step as Record<string, unknown>).key ?? ''),
+                    jsonStr((step as Record<string, unknown>).key),
                   ),
               )
               .map((step) => {
@@ -2889,13 +2900,16 @@ export class BusinessService {
     // 来源都没有——无楼长链 timeline 无 last-mile 节点，markTimelineStep
     // 找不到节点不写时间——此前误入「超 24h」拒绝分支，补录单永远申请不了
     // 售后。回退 paidAt：补录单窗口从支付时刻起算 24h（Order 表无 updatedAt）。
-    const proof = (order.package as unknown as Record<string, any> | null)
-      ?.proof;
+    const pkg = jsonRecord(order.package);
+    const proof = jsonRecord(pkg.proof);
     const timeline = order.timeline as unknown as TimelineStep[];
-    const deliveredAt = proof?.time ?? timeline.at(-1)?.time ?? order.paidAt;
+    const deliveredTimeStr = jsonStr(proof.time ?? timeline.at(-1)?.time);
+    const deliveredAt = deliveredTimeStr
+      ? new Date(deliveredTimeStr)
+      : order.paidAt;
     if (
       !deliveredAt ||
-      Date.now() - new Date(deliveredAt).getTime() > 24 * 60 * 60 * 1000
+      Date.now() - deliveredAt.getTime() > 24 * 60 * 60 * 1000
     )
       throw new BadRequestException('已超过送达后 24 小时售后期限');
     // v2 部分退款：按商品行快照解析勾选行（金额=行原价小计，Q3 定稿 B——审核可改）

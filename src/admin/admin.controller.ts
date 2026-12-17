@@ -185,10 +185,7 @@ export class AdminController {
    *   service 校验，缺参 400）；
    * - 校区级账号：403（组织目录非校区能力，URL 判权之外的数据面收口）。
    */
-  private async orgTarget(
-    req: AuthRequest,
-    organizationId?: string,
-  ): Promise<string> {
+  private orgTarget(req: AuthRequest, organizationId?: string): string {
     const ctx = this.ctx(req);
     const q =
       (
@@ -705,8 +702,6 @@ export class AdminController {
     @Query('campus') campus?: string,
   ) {
     // 官方库视角批量放行/回收=平台码；本校区视角批量上下架=products.status
-    const official =
-      this.productCampus(req, view, campus) === OFFICIAL_CAMPUS_ID;
     return ok(
       await this.service.batchUpdateProductStatus(
         body.ids,
@@ -726,8 +721,6 @@ export class AdminController {
     @Query('campus') campus?: string,
   ) {
     // 官方库视角建档=平台码；本校区视角=products.write
-    const officialCreate =
-      this.productCampus(req, view, campus) === OFFICIAL_CAMPUS_ID;
     return ok(
       await this.service.createProduct(
         body,
@@ -964,7 +957,7 @@ export class AdminController {
     return ok(
       paginate(
         await this.service.orgProducts(
-          await this.orgTarget(req, organizationId),
+          this.orgTarget(req, organizationId),
           status && status !== 'all'
             ? status
                 .split(',')
@@ -990,7 +983,7 @@ export class AdminController {
       await this.service.createOrgProduct(
         body,
         req.user.id,
-        await this.orgTarget(req, organizationId),
+        this.orgTarget(req, organizationId),
       ),
       '组织商品已创建',
     );
@@ -1009,7 +1002,7 @@ export class AdminController {
         id,
         body,
         req.user.id,
-        await this.orgTarget(req, organizationId),
+        this.orgTarget(req, organizationId),
       ),
     );
   }
@@ -1026,7 +1019,7 @@ export class AdminController {
         id,
         body.campusId,
         req.user.id,
-        await this.orgTarget(req, organizationId),
+        this.orgTarget(req, organizationId),
       ),
       '已处理组织商品导入',
     );
@@ -2837,9 +2830,7 @@ export class AdminController {
   ) {
     const scopedCampus = await this.campusScope(req, campus);
     if (!(keyword ?? '').trim()) {
-      return ok(
-        await this.service.auditLogsPage(scopedCampus, page, pageSize),
-      );
+      return ok(await this.service.auditLogsPage(scopedCampus, page, pageSize));
     }
     return ok(
       paginate(
@@ -2943,7 +2934,7 @@ export class AdminController {
       '守卫白名单：登录即可读。高风险域（订单动作/成本读写）按稳定业务能力标识下发；' +
       '前端按钮显隐与后端授权使用同一 capability 定义（IKKRMY 消费，本端点只供数据）。',
   })
-  async rbacCapabilities(@Req() req: AuthRequest) {
+  rbacCapabilities(@Req() req: AuthRequest) {
     return ok(this.rbac.listCapabilities(this.ctx(req)));
   }
 
@@ -2951,7 +2942,7 @@ export class AdminController {
   @ApiOperation({
     summary: '权限目录（type=2 按钮行：code/name/perms 模式，只读）',
   })
-  async rbacPermissions(@Req() req: AuthRequest) {
+  async rbacPermissions() {
     return ok(await this.rbac.listPermissions());
   }
   @Get('rbac/menus')
@@ -3004,7 +2995,7 @@ export class AdminController {
   }
   @Get('rbac/roles')
   @ApiOperation({ summary: '角色列表（含勾选菜单节点 code 集与关联账号数）' })
-  async rbacRoles(@Req() req: AuthRequest) {
+  async rbacRoles() {
     const roles = await this.rbac.listRoles();
     return ok(
       roles.map((r) => ({

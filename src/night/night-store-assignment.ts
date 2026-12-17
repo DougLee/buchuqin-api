@@ -10,7 +10,10 @@ import type { NightInventoryService } from './night-inventory.service';
 type Tx = Prisma.TransactionClient;
 
 class UnresolvedDeposit extends BadRequestException {
-  constructor(readonly storeId: string, readonly campusId: string) {
+  constructor(
+    readonly storeId: string,
+    readonly campusId: string,
+  ) {
     super('有尚未确认支付结果的押金单，请待微信支付完成或关闭后重试交接');
   }
 }
@@ -19,14 +22,21 @@ class UnresolvedDeposit extends BadRequestException {
  * A retry rechecks the store, staff and balance, including any newly arrived payment. */
 export async function withDepositReview<T>(
   write: () => Promise<T>,
-  orders?: { reconcileStoreDeposits(storeId: string, campusId: string): Promise<void> },
+  orders?: {
+    reconcileStoreDeposits(storeId: string, campusId: string): Promise<void>;
+  },
 ): Promise<T> {
   const checked = new Set<string>();
   for (;;) {
     try {
       return await write();
     } catch (error) {
-      if (!(error instanceof UnresolvedDeposit) || !orders?.reconcileStoreDeposits || checked.has(error.storeId)) throw error;
+      if (
+        !(error instanceof UnresolvedDeposit) ||
+        !orders?.reconcileStoreDeposits ||
+        checked.has(error.storeId)
+      )
+        throw error;
       checked.add(error.storeId);
       await orders.reconcileStoreDeposits(error.storeId, error.campusId);
     }
@@ -35,17 +45,24 @@ export async function withDepositReview<T>(
 
 // Staff and night-store admin forms edit the same assignments. Lock before reading
 // either binding so concurrent transfers, deletes and role changes see one another.
-export async function lockManagerAssignments(tx: Tx, mode: 'read' | 'write' = 'write') {
+export async function lockManagerAssignments(
+  tx: Tx,
+  mode: 'read' | 'write' = 'write',
+) {
   const key = 'staff-manager-assignments';
-  if (mode === 'read') await tx.$queryRaw`SELECT pg_advisory_xact_lock_shared(hashtext(${key}))::text`;
+  if (mode === 'read')
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock_shared(hashtext(${key}))::text`;
   else await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${key}))::text`;
 }
 
 export function assertSameDutyBuilding(
-  staff: { dayDuty: boolean; buildingId: string | null }, nightBuildingId: string,
+  staff: { dayDuty: boolean; buildingId: string | null },
+  nightBuildingId: string,
 ) {
   if (staff.dayDuty && staff.buildingId !== nightBuildingId)
-    throw new BadRequestException('兼任楼长的白天负责楼栋必须与夜店所在楼栋一致');
+    throw new BadRequestException(
+      '兼任楼长的白天负责楼栋必须与夜店所在楼栋一致',
+    );
 }
 
 export async function setNightStoreManager(
@@ -109,9 +126,27 @@ export async function setNightStoreManager(
         where: {
           storeId,
           OR: [
-            { status: { in: ['pending-payment', 'pending-accept', 'delivering', 'delivered', 'cancelling'] } },
+            {
+              status: {
+                in: [
+                  'pending-payment',
+                  'pending-accept',
+                  'delivering',
+                  'delivered',
+                  'cancelling',
+                ],
+              },
+            },
             { afterSaleStatus: { in: ['requested', 'refund-processing'] } },
-            { refund: { is: { status: { in: ['requested', 'submitting', 'processing', 'unknown'] } } } },
+            {
+              refund: {
+                is: {
+                  status: {
+                    in: ['requested', 'submitting', 'processing', 'unknown'],
+                  },
+                },
+              },
+            },
           ],
         },
       }),
@@ -120,8 +155,7 @@ export async function setNightStoreManager(
         where: { storeId, status: { in: ['pending', 'closed'] } },
       }),
     ]);
-  if (depositPayments)
-    throw new UnresolvedDeposit(storeId, campusId);
+  if (depositPayments) throw new UnresolvedDeposit(storeId, campusId);
   if (
     quota.usedQuota ||
     stock ||

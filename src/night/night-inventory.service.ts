@@ -169,9 +169,10 @@ export class NightInventoryService {
     return rows
       .map((p) => {
         const warehouse = p.warehouseProduct;
-        const warehouseCategoryName = warehouse?.campusId === campusId && !warehouse.nightCatalog
-          ? warehouse.category.name
-          : null;
+        const warehouseCategoryName =
+          warehouse?.campusId === campusId && !warehouse.nightCatalog
+            ? warehouse.category.name
+            : null;
         return {
           id: p.id,
           name: p.name,
@@ -179,8 +180,10 @@ export class NightInventoryService {
           categoryId: p.categoryId,
           categoryName: p.category.name,
           warehouseCategoryName,
-          categoryNeedsReview: warehouseCategoryName !== null &&
-            (p.category.campusId !== campusId || p.category.name !== warehouseCategoryName),
+          categoryNeedsReview:
+            warehouseCategoryName !== null &&
+            (p.category.campusId !== campusId ||
+              p.category.name !== warehouseCategoryName),
           image: p.image,
           images: p.images,
           description: p.description,
@@ -192,13 +195,15 @@ export class NightInventoryService {
           originalPrice: p.originalPrice,
           barcode: p.nightBarcode || p.warehouseProduct?.barcode || p.barcode,
           status: p.status,
-          source: p.nightImportedFromCampus ? 'campus' : p.sourceProductId ? 'official' : 'manual',
+          source: p.nightImportedFromCampus
+            ? 'campus'
+            : p.sourceProductId
+              ? 'official'
+              : 'manual',
           sourceProductId: p.sourceProductId,
           warehouseProductId: p.warehouseProductId,
           // IKY6QE：可售=stock（下单锁定已从 stock 挪入 lockedStock）
-          warehouseAvailable: p.warehouseProduct
-            ? p.warehouseProduct.stock
-            : 0,
+          warehouseAvailable: p.warehouseProduct ? p.warehouseProduct.stock : 0,
           warehouseReserved: p.warehouseProduct?.nightReservedStock ?? 0,
           retailUnit: p.retailUnit,
           updatedAt: p.updatedAt.toISOString(),
@@ -349,7 +354,13 @@ export class NightInventoryService {
 
   async campusCatalogCandidates(
     campusId: string,
-    filters: { keyword?: string; barcode?: string; categoryId?: string; page?: string; pageSize?: string } = {},
+    filters: {
+      keyword?: string;
+      barcode?: string;
+      categoryId?: string;
+      page?: string;
+      pageSize?: string;
+    } = {},
   ) {
     const paging = parsePagination(filters.page, filters.pageSize);
     const offset = (paging.page - 1) * paging.pageSize;
@@ -413,66 +424,89 @@ export class NightInventoryService {
 
   async syncOnSaleCampusCatalog(operator: string, campusId: string) {
     await this.assertCatalogImportCampus(campusId);
-    const { importedCount, skippedCount } = await this.addCampusCatalogProducts(operator, campusId);
+    const { importedCount, skippedCount } = await this.addCampusCatalogProducts(
+      operator,
+      campusId,
+    );
     return { importedCount, skippedCount };
   }
 
-  private async addCampusCatalogProducts(operator: string, campusId: string, ids?: string[]) {
-    return this.db.$transaction(async (tx) => {
-      // 与手动建档、官方库导入共用校区锁，保证同一仓库商品只创建一条夜宵资料。
-      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`night-catalog-${campusId}`}))::text`;
-      const products = await tx.product.findMany({
-        where: { ...campusWarehouseProducts(campusId), ...(ids ? { id: { in: ids } } : { status: 'on-sale' }) },
-        include: {
-          nightVariants: {
-            where: { campusId, nightCatalog: true },
-            select: { id: true },
-            take: 1,
+  private async addCampusCatalogProducts(
+    operator: string,
+    campusId: string,
+    ids?: string[],
+  ) {
+    return this.db.$transaction(
+      async (tx) => {
+        // 与手动建档、官方库导入共用校区锁，保证同一仓库商品只创建一条夜宵资料。
+        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`night-catalog-${campusId}`}))::text`;
+        const products = await tx.product.findMany({
+          where: {
+            ...campusWarehouseProducts(campusId),
+            ...(ids ? { id: { in: ids } } : { status: 'on-sale' }),
           },
-        },
-        orderBy: { id: 'asc' },
-      });
-      if (ids && products.length !== ids.length)
-        throw new BadRequestException('包含不属于本校区的可导入商品，请刷新');
+          include: {
+            nightVariants: {
+              where: { campusId, nightCatalog: true },
+              select: { id: true },
+              take: 1,
+            },
+          },
+          orderBy: { id: 'asc' },
+        });
+        if (ids && products.length !== ids.length)
+          throw new BadRequestException('包含不属于本校区的可导入商品，请刷新');
 
-      const missing = products.filter(warehouse => !warehouse.nightVariants.length);
-      if (!missing.length)
-        return { importedCount: 0, importedProductIds: [], skippedCount: products.length };
+        const missing = products.filter(
+          (warehouse) => !warehouse.nightVariants.length,
+        );
+        if (!missing.length)
+          return {
+            importedCount: 0,
+            importedProductIds: [],
+            skippedCount: products.length,
+          };
 
-      const created = await tx.product.createManyAndReturn({
-        data: missing.map(warehouse => ({
-          ...catalogDetails(warehouse),
-          campusId,
-          categoryId: warehouse.categoryId,
-          retailUnit: warehouse.retailUnit || '件',
-          nightCatalog: true,
-          nightImportedFromCampus: true,
-          warehouseProductId: warehouse.id,
-          nightBarcode: warehouse.barcode,
-          price: warehouse.price,
-          originalPrice: 0,
-          stock: 0,
-          status: 'off-sale',
-          tag: '',
-        })),
-        select: { id: true, warehouseProductId: true },
-      });
-      await tx.auditLog.createMany({
-        data: created.map(product => ({
-          operator,
-          campusId,
-          action: 'night.catalog.import',
-          entityType: 'product',
-          entityId: product.id,
-          after: { source: 'campus', warehouseProductId: product.warehouseProductId, status: 'off-sale' },
-        })),
-      });
-      return {
-        importedCount: created.length,
-        importedProductIds: created.map(product => product.id),
-        skippedCount: products.length - created.length,
-      };
-    }, { timeout: 30000 });
+        const created = await tx.product.createManyAndReturn({
+          data: missing.map((warehouse) => ({
+            ...catalogDetails(warehouse),
+            campusId,
+            categoryId: warehouse.categoryId,
+            retailUnit: warehouse.retailUnit || '件',
+            nightCatalog: true,
+            nightImportedFromCampus: true,
+            warehouseProductId: warehouse.id,
+            nightBarcode: warehouse.barcode,
+            price: warehouse.price,
+            originalPrice: 0,
+            stock: 0,
+            status: 'off-sale',
+            tag: '',
+          })),
+          select: { id: true, warehouseProductId: true },
+        });
+        await tx.auditLog.createMany({
+          data: created.map((product) => ({
+            operator,
+            campusId,
+            action: 'night.catalog.import',
+            entityType: 'product',
+            entityId: product.id,
+            after: {
+              source: 'campus',
+              warehouseProductId: product.warehouseProductId,
+              status: 'off-sale',
+            },
+          })),
+        });
+        return {
+          importedCount: created.length,
+          importedProductIds: created.map((product) => product.id),
+          skippedCount: products.length - created.length,
+        };
+      },
+      { timeout: 30000 },
+    );
   }
 
   /**
@@ -547,14 +581,12 @@ export class NightInventoryService {
     });
     if (!costRead)
       // IKKRMY 同口径：无 cost.read 剔除成本字段（批发价/自采价/采购来源）
-      return rows.map(
-        ({
-          procurementMode: _pm,
-          localPurchasePrice: _lp,
-          wholesalePrice: _wp,
-          ...rest
-        }) => rest,
-      );
+      return rows.map((row) => {
+        const { procurementMode, localPurchasePrice, wholesalePrice, ...rest } =
+          row;
+        void [procurementMode, localPurchasePrice, wholesalePrice];
+        return rest;
+      });
     return rows;
   }
 
@@ -627,7 +659,9 @@ export class NightInventoryService {
           };
           if (!warehouse) {
             const category = await tx.category.upsert({
-              where: { campusId_name: { campusId, name: official.category.name } },
+              where: {
+                campusId_name: { campusId, name: official.category.name },
+              },
               create: { campusId, name: official.category.name },
               update: {},
               select: { id: true },
@@ -730,7 +764,15 @@ export class NightInventoryService {
 
   /** 所有占用均保存历史货值。暂停/下架/调价不会释放或重估。 */
   async summary(storeId: string, tx: Tx = this.db) {
-    const [store, available, orders, requests, reports, refunds, depositRefunds] = await Promise.all([
+    const [
+      store,
+      available,
+      orders,
+      requests,
+      reports,
+      refunds,
+      depositRefunds,
+    ] = await Promise.all([
       tx.nightStore.findUniqueOrThrow({ where: { id: storeId } }),
       tx.nightProduct.aggregate({
         where: { storeId },
@@ -748,8 +790,17 @@ export class NightInventoryService {
         where: { storeId, heldValue: { gt: 0 } },
         select: { kind: true, heldValue: true },
       }),
-      tx.nightRefund.aggregate({ where: { storeId }, _sum: { heldValue: true } }),
-      tx.nightDepositRefund.aggregate({ where: { storeId, status: { in: ['requested', 'submitting', 'processing', 'unknown'] } }, _sum: { amount: true } }),
+      tx.nightRefund.aggregate({
+        where: { storeId },
+        _sum: { heldValue: true },
+      }),
+      tx.nightDepositRefund.aggregate({
+        where: {
+          storeId,
+          status: { in: ['requested', 'submitting', 'processing', 'unknown'] },
+        },
+        _sum: { amount: true },
+      }),
     ]);
     const frozenValue = reports
       .filter((r) => r.kind !== 'receipt-shortage')
@@ -763,7 +814,11 @@ export class NightInventoryService {
       frozenValue;
     const refundReservedValue = refunds._sum.heldValue ?? 0;
     const depositRefundReservedValue = depositRefunds._sum.amount ?? 0;
-    const reservedValue = (requests._sum.heldValue ?? 0) + shortageValue + refundReservedValue + depositRefundReservedValue;
+    const reservedValue =
+      (requests._sum.heldValue ?? 0) +
+      shortageValue +
+      refundReservedValue +
+      depositRefundReservedValue;
     return {
       deposit: store.deposit,
       stockValue,
@@ -777,15 +832,32 @@ export class NightInventoryService {
     };
   }
 
-  async depositTransactions(storeId: string, page?: string, pageSize?: string, kind?: string) {
+  async depositTransactions(
+    storeId: string,
+    page?: string,
+    pageSize?: string,
+    kind?: string,
+  ) {
     this.checkChoice(kind, ['deposit', 'deduct', 'refund']);
     const paging = parsePagination(page, pageSize);
     const where = { storeId, ...(kind ? { type: kind } : {}) };
     const [items, total] = await Promise.all([
-      this.db.nightDepositTxn.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: (paging.page - 1) * paging.pageSize, take: paging.pageSize }),
+      this.db.nightDepositTxn.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: (paging.page - 1) * paging.pageSize,
+        take: paging.pageSize,
+      }),
       this.db.nightDepositTxn.count({ where }),
     ]);
-    return { items: items.map(row => ({ ...row, createdAt: row.createdAt.toISOString() })), total, ...paging };
+    return {
+      items: items.map((row) => ({
+        ...row,
+        createdAt: row.createdAt.toISOString(),
+      })),
+      total,
+      ...paging,
+    };
   }
 
   async stockPool(staffId: string) {
@@ -799,19 +871,42 @@ export class NightInventoryService {
           status: 'on-sale',
         },
         select: {
-          id: true, name: true, nightBarcode: true, barcode: true, image: true,
-          price: true, status: true, retailUnit: true,
-          warehouseProduct: { select: { id: true, campusId: true, nightCatalog: true, stock: true, barcode: true } },
+          id: true,
+          name: true,
+          nightBarcode: true,
+          barcode: true,
+          image: true,
+          price: true,
+          status: true,
+          retailUnit: true,
+          warehouseProduct: {
+            select: {
+              id: true,
+              campusId: true,
+              nightCatalog: true,
+              stock: true,
+              barcode: true,
+            },
+          },
           category: { select: { name: true } },
         },
         orderBy: { name: 'asc' },
       }),
       this.db.nightProduct.findMany({
         where: { storeId: store.id },
-        select: { id: true, catalogProductId: true, stock: true, inventoryValue: true, onShelf: true, saleAllowed: true },
+        select: {
+          id: true,
+          catalogProductId: true,
+          stock: true,
+          inventoryValue: true,
+          onShelf: true,
+          saleAllowed: true,
+        },
       }),
     ]);
-    const byCatalog = new Map(products.map(row => [row.catalogProductId, row]));
+    const byCatalog = new Map(
+      products.map((row) => [row.catalogProductId, row]),
+    );
     return catalog.map((p) => {
       const row = byCatalog.get(p.id);
       const validWarehouse =
@@ -849,7 +944,9 @@ export class NightInventoryService {
     const store = await this.myStore(staffId);
     const rows = await this.db.nightProduct.findMany({
       where: { storeId: store.id },
-      include: { catalogProduct: { include: { category: { select: { name: true } } } } },
+      include: {
+        catalogProduct: { include: { category: { select: { name: true } } } },
+      },
       orderBy: { createdAt: 'asc' },
     });
     const orders = await this.db.nightOrder.findMany({
@@ -1052,15 +1149,39 @@ export class NightInventoryService {
     return orders.map((o) => this.stockView(o));
   }
 
-  async stockOrdersPage(storeId: string, staffId: string, status?: string, page?: string, pageSize?: string) {
-    this.checkChoice(status, ['all', 'requested', 'approved', 'shipped', 'received', 'rejected', 'cancelled', 'completed']);
+  async stockOrdersPage(
+    storeId: string,
+    staffId: string,
+    status?: string,
+    page?: string,
+    pageSize?: string,
+  ) {
+    this.checkChoice(status, [
+      'all',
+      'requested',
+      'approved',
+      'shipped',
+      'received',
+      'rejected',
+      'cancelled',
+      'completed',
+    ]);
     const paging = parsePagination(page, pageSize);
-    const where = { storeId, managerStaffId: staffId, ...(status && status !== 'all' ? { status } : {}) };
+    const where = {
+      storeId,
+      managerStaffId: staffId,
+      ...(status && status !== 'all' ? { status } : {}),
+    };
     const [rows, total] = await Promise.all([
-      this.db.nightStockOrder.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: (paging.page - 1) * paging.pageSize, take: paging.pageSize }),
+      this.db.nightStockOrder.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: (paging.page - 1) * paging.pageSize,
+        take: paging.pageSize,
+      }),
       this.db.nightStockOrder.count({ where }),
     ]);
-    return { items: rows.map(row => this.stockView(row)), total, ...paging };
+    return { items: rows.map((row) => this.stockView(row)), total, ...paging };
   }
 
   async stockOrderStore(id: string) {
@@ -1191,11 +1312,27 @@ export class NightInventoryService {
     });
   }
 
-  async transactionsPage(storeId: string, productId?: string, page?: string, pageSize?: string) {
+  async transactionsPage(
+    storeId: string,
+    productId?: string,
+    page?: string,
+    pageSize?: string,
+  ) {
     const paging = parsePagination(page, pageSize);
-    const where = { storeId, ...(productId ? { nightProductId: productId } : {}) };
+    const where = {
+      storeId,
+      ...(productId ? { nightProductId: productId } : {}),
+    };
     const [items, total] = await Promise.all([
-      this.db.nightStockTxn.findMany({ where, include: { product: { select: { catalogProduct: { select: { name: true } } } } }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: (paging.page - 1) * paging.pageSize, take: paging.pageSize }),
+      this.db.nightStockTxn.findMany({
+        where,
+        include: {
+          product: { select: { catalogProduct: { select: { name: true } } } },
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: (paging.page - 1) * paging.pageSize,
+        take: paging.pageSize,
+      }),
       this.db.nightStockTxn.count({ where }),
     ]);
     return { items, total, ...paging };
@@ -1214,7 +1351,11 @@ export class NightInventoryService {
     return [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
   }
 
-  private async reserveWarehouseStock(tx: Tx, campusId: string, items: StockLine[]) {
+  private async reserveWarehouseStock(
+    tx: Tx,
+    campusId: string,
+    items: StockLine[],
+  ) {
     for (const [id, quantity] of this.warehouseQuantities(items)) {
       const warehouse = { id, campusId, nightCatalog: false };
       const updated = await tx.product.updateMany({
@@ -1226,18 +1367,30 @@ export class NightInventoryService {
       });
       if (updated.count) continue;
 
-      const current = await tx.product.findFirst({ where: warehouse, select: { stock: true } });
-      const name = items.find(line => line.warehouseProductId === id)!.name;
+      const current = await tx.product.findFirst({
+        where: warehouse,
+        select: { stock: true },
+      });
+      const name = items.find((line) => line.warehouseProductId === id)!.name;
       throw new ConflictException(
         `「${name}」仓库可用库存不足，当前可用 ${current?.stock ?? 0} 件，申请 ${quantity} 件`,
       );
     }
   }
 
-  private async releaseWarehouseStock(tx: Tx, campusId: string, items: StockLine[]) {
+  private async releaseWarehouseStock(
+    tx: Tx,
+    campusId: string,
+    items: StockLine[],
+  ) {
     for (const [id, quantity] of this.warehouseQuantities(items)) {
       const updated = await tx.product.updateMany({
-        where: { id, campusId, nightCatalog: false, nightReservedStock: { gte: quantity } },
+        where: {
+          id,
+          campusId,
+          nightCatalog: false,
+          nightReservedStock: { gte: quantity },
+        },
         data: {
           stock: { increment: quantity },
           nightReservedStock: { decrement: quantity },
@@ -1270,10 +1423,18 @@ export class NightInventoryService {
         if (order.status !== 'requested')
           throw new BadRequestException('仅待审核备货单可以审核');
         if (approved && !order.reservedOnRequest) {
-          await this.reserveWarehouseStock(tx, store.campusId, stockLines(order.items));
+          await this.reserveWarehouseStock(
+            tx,
+            store.campusId,
+            stockLines(order.items),
+          );
         }
         if (!approved && order.reservedOnRequest) {
-          await this.releaseWarehouseStock(tx, store.campusId, stockLines(order.items));
+          await this.releaseWarehouseStock(
+            tx,
+            store.campusId,
+            stockLines(order.items),
+          );
         }
         const after = await tx.nightStockOrder.update({
           where: { id },
@@ -1324,7 +1485,11 @@ export class NightInventoryService {
         if (!['requested', 'approved'].includes(order.status))
           throw new BadRequestException('已出库的备货单不能取消');
         if (order.status === 'approved' || order.reservedOnRequest) {
-          await this.releaseWarehouseStock(tx, store.campusId, stockLines(order.items));
+          await this.releaseWarehouseStock(
+            tx,
+            store.campusId,
+            stockLines(order.items),
+          );
         }
         const after = await tx.nightStockOrder.update({
           where: { id },
@@ -1399,7 +1564,10 @@ export class NightInventoryService {
     );
     // IKX25Y 拣货小票：出库成功即推送仓内饰打印（fire-and-forget，失败不阻断出库）
     void this.printPickingSlip(raw.storeId, id, operator).catch((e) =>
-      Logger.warn(`夜宵拣货单打印失败: ${String(e)}`, NightInventoryService.name),
+      Logger.warn(
+        `夜宵拣货单打印失败: ${String(e)}`,
+        NightInventoryService.name,
+      ),
     );
     return view;
   }
@@ -1428,7 +1596,7 @@ export class NightInventoryService {
       select: { sn: true, status: true },
     });
     if (!bound || bound.status !== 'active') return;
-    const lines = stockLines(order.items as Prisma.JsonArray);
+    const lines = stockLines(order.items);
     const totalQty = lines.reduce((sum, l) => sum + l.quantity, 0);
     const rule = '-'.repeat(24);
     const content = [
@@ -1574,11 +1742,21 @@ export class NightInventoryService {
     });
   }
 
-  async reportsPage(storeId: string, staffId: string, page?: string, pageSize?: string) {
+  async reportsPage(
+    storeId: string,
+    staffId: string,
+    page?: string,
+    pageSize?: string,
+  ) {
     const paging = parsePagination(page, pageSize);
     const where = { storeId, managerStaffId: staffId };
     const [items, total] = await Promise.all([
-      this.db.nightInventoryReport.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: (paging.page - 1) * paging.pageSize, take: paging.pageSize }),
+      this.db.nightInventoryReport.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: (paging.page - 1) * paging.pageSize,
+        take: paging.pageSize,
+      }),
       this.db.nightInventoryReport.count({ where }),
     ]);
     return { items, total, ...paging };
@@ -1789,7 +1967,10 @@ export class NightInventoryService {
     id: string,
     approved: boolean,
     reason: string,
-    liability?: { responsibility?: 'platform' | 'manager'; compensationAmount?: number },
+    liability?: {
+      responsibility?: 'platform' | 'manager';
+      compensationAmount?: number;
+    },
   ) {
     if (!reason.trim()) throw new BadRequestException('请填写审核说明');
     const raw = await this.db.nightInventoryReport.findUniqueOrThrow({
@@ -1803,7 +1984,13 @@ export class NightInventoryService {
         });
         const status = approved ? 'approved' : 'rejected';
         if (report.status === status) {
-          if (approved && liability && ((liability.responsibility ?? 'platform') !== report.responsibility || (liability.compensationAmount ?? 0) !== report.compensationAmount))
+          if (
+            approved &&
+            liability &&
+            ((liability.responsibility ?? 'platform') !==
+              report.responsibility ||
+              (liability.compensationAmount ?? 0) !== report.compensationAmount)
+          )
             throw new BadRequestException('已审核单据不能修改责任和扣款金额');
           return report;
         }
@@ -1812,20 +1999,44 @@ export class NightInventoryService {
         const externalLoss = ['receipt-shortage', 'order-loss'].includes(
           report.kind,
         );
-        const lossValue = reportLines(report.items).filter(i => externalLoss || i.delta < 0).reduce((sum, i) => sum + i.value, 0);
-        const responsibility = approved ? liability?.responsibility ?? 'platform' : null;
-        const compensationAmount = approved ? liability?.compensationAmount ?? 0 : 0;
-        if (!Number.isSafeInteger(compensationAmount) || compensationAmount < 0 || compensationAmount > lossValue)
+        const lossValue = reportLines(report.items)
+          .filter((i) => externalLoss || i.delta < 0)
+          .reduce((sum, i) => sum + i.value, 0);
+        const responsibility = approved
+          ? (liability?.responsibility ?? 'platform')
+          : null;
+        const compensationAmount = approved
+          ? (liability?.compensationAmount ?? 0)
+          : 0;
+        if (
+          !Number.isSafeInteger(compensationAmount) ||
+          compensationAmount < 0 ||
+          compensationAmount > lossValue
+        )
           throw new BadRequestException('承担金额须介于0和申报损失货值之间');
         if (responsibility !== 'manager' && compensationAmount !== 0)
           throw new BadRequestException('平台责任不得扣除楼长押金');
         let depositTxnId: string | null = null;
         if (compensationAmount > 0) {
           const quota = await this.summary(store.id, tx);
-          if (compensationAmount > store.deposit - quota.depositRefundReservedValue)
+          if (
+            compensationAmount >
+            store.deposit - quota.depositRefundReservedValue
+          )
             throw new BadRequestException('押金余额不足，请先处理补缴后再审核');
-          await tx.nightStore.update({ where: { id: store.id }, data: { deposit: { decrement: compensationAmount } } });
-          const deduction = await tx.nightDepositTxn.create({ data: { storeId: store.id, type: 'deduct', amount: compensationAmount, operatorId: operator, remark: `盘点/报损判责 ${id}：${reason.trim()}` } });
+          await tx.nightStore.update({
+            where: { id: store.id },
+            data: { deposit: { decrement: compensationAmount } },
+          });
+          const deduction = await tx.nightDepositTxn.create({
+            data: {
+              storeId: store.id,
+              type: 'deduct',
+              amount: compensationAmount,
+              operatorId: operator,
+              remark: `盘点/报损判责 ${id}：${reason.trim()}`,
+            },
+          });
           depositTxnId = deduction.id;
         }
         if (!externalLoss) {
@@ -1834,7 +2045,10 @@ export class NightInventoryService {
               .filter((item) => item.delta > 0)
               .reduce((sum, item) => sum + item.value, 0);
             const quota = await this.summary(report.storeId, tx);
-            if (gains > 0 && gains > quota.deposit - quota.usedQuota + report.heldValue)
+            if (
+              gains > 0 &&
+              gains > quota.deposit - quota.usedQuota + report.heldValue
+            )
               throw new BadRequestException(
                 '盘盈入库超出押金额度，请楼长先补缴押金',
               );

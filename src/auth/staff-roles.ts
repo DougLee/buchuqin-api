@@ -13,10 +13,6 @@ export const STAFF_ROLES = [
 
 export type StaffRole = (typeof STAFF_ROLES)[number];
 
-export function isRiderRole(role?: string | null): boolean {
-  return role === 'fulltime-rider' || role === 'parttime-rider';
-}
-
 export function isAnyManagerRole(role?: string | null): boolean {
   return role === 'building-manager' || role === 'intern-building-manager';
 }

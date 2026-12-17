@@ -7,7 +7,12 @@ import {
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
-import { createSign, createVerify, createDecipheriv, randomUUID } from 'node:crypto';
+import {
+  createSign,
+  createVerify,
+  createDecipheriv,
+  randomUUID,
+} from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { PrismaService } from '../database/prisma.service';
 import { BusinessService } from '../business/business.service';
@@ -164,34 +169,67 @@ export class PaymentsService implements OrderPayHooks {
     refund: (refundNo: string) => Promise<void>;
   };
 
-  registerParcelHandler(handler: NonNullable<PaymentsService['parcelHandler']>) {
+  registerParcelHandler(
+    handler: NonNullable<PaymentsService['parcelHandler']>,
+  ) {
     this.parcelHandler = handler;
   }
 
   async parcelMerchant(campusId: string) {
     const creds = await this.campusCreds(campusId);
-    if (!creds) throw new HttpException('微信支付未配置', HttpStatus.NOT_IMPLEMENTED);
+    if (!creds)
+      throw new HttpException('微信支付未配置', HttpStatus.NOT_IMPLEMENTED);
     return { appId: creds.appId, merchantId: creds.mchId };
   }
 
-  async parcelPrepay(campusId: string, trade: { id: string; amount: number; appId: string; merchantId: string; expiresAt: Date }, openid: string) {
+  async parcelPrepay(
+    campusId: string,
+    trade: {
+      id: string;
+      amount: number;
+      appId: string;
+      merchantId: string;
+      expiresAt: Date;
+    },
+    openid: string,
+  ) {
     const creds = await this.campusCreds(campusId);
-    if (!creds || creds.mchId !== trade.merchantId || creds.appId !== trade.appId)
+    if (
+      !creds ||
+      creds.mchId !== trade.merchantId ||
+      creds.appId !== trade.appId
+    )
       throw new BadRequestException('原支付商户配置已变化');
-    return this.jsapiPrepay(creds, { outTradeNo: trade.id, amount: trade.amount,
-      description: '校园跑腿服务', openid, timeExpire: trade.expiresAt });
+    return this.jsapiPrepay(creds, {
+      outTradeNo: trade.id,
+      amount: trade.amount,
+      description: '校园跑腿服务',
+      openid,
+      timeExpire: trade.expiresAt,
+    });
   }
 
-  async parcelTradeState(campusId: string, trade: { id: string; merchantId: string; appId: string }) {
+  async parcelTradeState(
+    campusId: string,
+    trade: { id: string; merchantId: string; appId: string },
+  ) {
     const creds = await this.campusCreds(campusId);
-    if (!creds || creds.mchId !== trade.merchantId || creds.appId !== trade.appId)
+    if (
+      !creds ||
+      creds.mchId !== trade.merchantId ||
+      creds.appId !== trade.appId
+    )
       throw new BadRequestException('原支付商户配置已变化');
     return this.queryWechatTrade(trade.id, creds, true);
   }
 
   async dispatchParcelRefund(refundNo: string) {
     if (!refundNo.startsWith('PFR')) return false;
-    if (!this.parcelHandler) throw new HttpException('跑腿退款服务尚未就绪', HttpStatus.SERVICE_UNAVAILABLE);
+    if (!this.parcelHandler)
+      throw new HttpException(
+        '跑腿退款服务尚未就绪',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
     await this.parcelHandler.refund(refundNo);
     return true;
   }
@@ -433,7 +471,8 @@ export class PaymentsService implements OrderPayHooks {
    */
   async nightDepositRoute(campusId: string, payerAppId?: string) {
     const creds = await this.campusCreds(campusId);
-    if (!creds) throw new HttpException('微信支付未配置', HttpStatus.NOT_IMPLEMENTED);
+    if (!creds)
+      throw new HttpException('微信支付未配置', HttpStatus.NOT_IMPLEMENTED);
     return { payMerchantId: creds.mchId, payAppId: payerAppId || creds.appId };
   }
 
@@ -454,9 +493,19 @@ export class PaymentsService implements OrderPayHooks {
     const creds = await this.campusCreds(opts.campusId);
     if (!creds)
       throw new HttpException('微信支付未配置', HttpStatus.NOT_IMPLEMENTED);
-    const effective = opts.payerAppId ? { ...creds, appId: opts.payerAppId } : creds;
-    if ((opts.expectedMerchantId && opts.expectedMerchantId !== effective.mchId) || (opts.expectedAppId && opts.expectedAppId !== effective.appId)) throw new BadRequestException('原支付单商户配置已变化，请联系平台处理');
-    return { ...await this.jsapiPrepay(effective, opts), merchantId: effective.mchId };
+    const effective = opts.payerAppId
+      ? { ...creds, appId: opts.payerAppId }
+      : creds;
+    if (
+      (opts.expectedMerchantId &&
+        opts.expectedMerchantId !== effective.mchId) ||
+      (opts.expectedAppId && opts.expectedAppId !== effective.appId)
+    )
+      throw new BadRequestException('原支付单商户配置已变化，请联系平台处理');
+    return {
+      ...(await this.jsapiPrepay(effective, opts)),
+      merchantId: effective.mchId,
+    };
   }
 
   /**
@@ -473,26 +522,68 @@ export class PaymentsService implements OrderPayHooks {
       throw new HttpException('微信支付未配置', HttpStatus.NOT_IMPLEMENTED);
     if (expectedMerchantId && creds.mchId !== expectedMerchantId)
       throw new BadRequestException('原支付单商户配置已变化，请联系平台核对');
-    const trade = await this.queryWechatTrade(outTradeNo, creds, outTradeNo.startsWith('ND'));
-    if (trade.trade_state === 'SUCCESS') await this.assertNightTrade(outTradeNo, trade, campusId);
-    return { tradeState: trade.trade_state, transactionId: trade.transaction_id };
+    const trade = await this.queryWechatTrade(
+      outTradeNo,
+      creds,
+      outTradeNo.startsWith('ND'),
+    );
+    if (trade.trade_state === 'SUCCESS')
+      await this.assertNightTrade(outTradeNo, trade, campusId);
+    return {
+      tradeState: trade.trade_state,
+      transactionId: trade.transaction_id,
+    };
   }
 
   /** Verify the business amount and original merchant before applying a signed
    * callback or a gateway query. A successful trade for another tenant is not payment. */
-  private async assertNightTrade(tradeNo: string, trade: WechatTrade, campusId?: string) {
+  private async assertNightTrade(
+    tradeNo: string,
+    trade: WechatTrade,
+    campusId?: string,
+  ) {
     const target = tradeNo.startsWith('ND')
-      ? await this.db.nightDepositOrder.findUnique({ where: { outTradeNo: tradeNo }, include: { store: { select: { campusId: true } } } }).then(row => row ? { ...row, expected: row.amount } : null)
-      : await this.db.nightOrder.findUnique({ where: { orderNo: tradeNo }, include: { store: { select: { campusId: true } } } }).then(row => row ? { ...row, expected: row.payableAmount } : null);
-    if (!target || (campusId && target.store.campusId !== campusId)) throw new BadRequestException('夜宵支付单归属不匹配');
+      ? await this.db.nightDepositOrder
+          .findUnique({
+            where: { outTradeNo: tradeNo },
+            include: { store: { select: { campusId: true } } },
+          })
+          .then((row) => (row ? { ...row, expected: row.amount } : null))
+      : await this.db.nightOrder
+          .findUnique({
+            where: { orderNo: tradeNo },
+            include: { store: { select: { campusId: true } } },
+          })
+          .then((row) =>
+            row ? { ...row, expected: row.payableAmount } : null,
+          );
+    if (!target || (campusId && target.store.campusId !== campusId))
+      throw new BadRequestException('夜宵支付单归属不匹配');
     const creds = await this.campusCreds(target.store.campusId);
-    if (!creds) throw new HttpException('微信支付未配置', HttpStatus.NOT_IMPLEMENTED);
+    if (!creds)
+      throw new HttpException('微信支付未配置', HttpStatus.NOT_IMPLEMENTED);
     let fallbackAppId = creds.appId;
     if (tradeNo.startsWith('ND') && !target.payAppId) {
-      const org = creds.organizationId ? await this.db.organization.findUnique({ where: { id: creds.organizationId }, select: { deliveryWxAppId: true } }) : null;
-      fallbackAppId = org?.deliveryWxAppId || process.env.WX_APPID_DELIVERY || fallbackAppId;
+      const org = creds.organizationId
+        ? await this.db.organization.findUnique({
+            where: { id: creds.organizationId },
+            select: { deliveryWxAppId: true },
+          })
+        : null;
+      fallbackAppId =
+        org?.deliveryWxAppId || process.env.WX_APPID_DELIVERY || fallbackAppId;
     }
-    if (!Number.isSafeInteger(trade.amount?.total) || trade.amount?.total !== target.expected || trade.amount?.currency !== 'CNY' || trade.mchid !== (target.payMerchantId || creds.mchId) || trade.appid !== (target.payAppId || fallbackAppId) || (trade.out_trade_no && trade.out_trade_no !== tradeNo)) throw new BadRequestException('夜宵支付金额、币种或商户信息不匹配，已阻止落账');
+    if (
+      !Number.isSafeInteger(trade.amount?.total) ||
+      trade.amount?.total !== target.expected ||
+      trade.amount?.currency !== 'CNY' ||
+      trade.mchid !== (target.payMerchantId || creds.mchId) ||
+      trade.appid !== (target.payAppId || fallbackAppId) ||
+      (trade.out_trade_no && trade.out_trade_no !== tradeNo)
+    )
+      throw new BadRequestException(
+        '夜宵支付金额、币种或商户信息不匹配，已阻止落账',
+      );
   }
 
   /**
@@ -521,7 +612,8 @@ export class PaymentsService implements OrderPayHooks {
       : await this.orderCreds(orderNo);
     if (!creds)
       throw new HttpException('微信支付未配置', HttpStatus.NOT_IMPLEMENTED);
-    if (expectedMerchantId && creds.mchId !== expectedMerchantId) throw new WechatRefundOutcomeUnknownError();
+    if (expectedMerchantId && creds.mchId !== expectedMerchantId)
+      throw new WechatRefundOutcomeUnknownError();
     const body = JSON.stringify({
       out_trade_no: orderNo,
       out_refund_no: refundNo,
@@ -585,7 +677,11 @@ export class PaymentsService implements OrderPayHooks {
       : await this.refundCreds(refundNo);
     if (!creds)
       throw new HttpException('微信支付未配置', HttpStatus.NOT_IMPLEMENTED);
-    if (options.expectedMerchantId && creds.mchId !== options.expectedMerchantId) throw new WechatRefundOutcomeUnknownError();
+    if (
+      options.expectedMerchantId &&
+      creds.mchId !== options.expectedMerchantId
+    )
+      throw new WechatRefundOutcomeUnknownError();
     const urlPath = `/v3/refund/domestic/refunds/${refundNo}`;
     let response: Response;
     try {
@@ -616,7 +712,10 @@ export class PaymentsService implements OrderPayHooks {
       status?: string;
       refund_id?: string;
     };
-    return { status: result.status ?? 'PROCESSING', refundId: result.refund_id };
+    return {
+      status: result.status ?? 'PROCESSING',
+      refundId: result.refund_id,
+    };
   }
 
   /** 订阅消息模板 ID（ADR-0004 精简两条；未配置返回空数组，前端静默跳过授权）。 */
@@ -714,7 +813,11 @@ export class PaymentsService implements OrderPayHooks {
     if (event.trade_state !== 'SUCCESS')
       return { code: 'SUCCESS', message: '非成功交易，忽略' };
     if (event.out_trade_no?.startsWith('PFT')) {
-      if (!this.parcelHandler) throw new HttpException('跑腿支付服务尚未就绪', HttpStatus.SERVICE_UNAVAILABLE);
+      if (!this.parcelHandler)
+        throw new HttpException(
+          '跑腿支付服务尚未就绪',
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
       await this.parcelHandler.paid(event);
       return { code: 'SUCCESS', message: 'OK' };
     }
@@ -727,7 +830,10 @@ export class PaymentsService implements OrderPayHooks {
       // （setter 注入避免模块循环依赖）；未注册（单测/极端时序）按忽略处理，
       // 微信会重试回调，服务就绪后幂等落账。
       const tradeNo = event.out_trade_no ?? '';
-      if (this.nightHandler && (tradeNo.startsWith('YX') || tradeNo.startsWith('ND'))) {
+      if (
+        this.nightHandler &&
+        (tradeNo.startsWith('YX') || tradeNo.startsWith('ND'))
+      ) {
         try {
           await this.assertNightTrade(tradeNo, event);
           await this.nightHandler.onPaid(tradeNo, event.transaction_id);
@@ -927,17 +1033,10 @@ export class PaymentsService implements OrderPayHooks {
   }
 
   /** 按 trade 落账（已向微信确认 SUCCESS）：重读订单最新状态后进入 applyPayment 分流。 */
-  private async landTradedOrder(
-    order: { id: string },
-    trade: WechatTrade,
-  ) {
+  private async landTradedOrder(order: { id: string }, trade: WechatTrade) {
     const current = await this.db.order.findUnique({ where: { id: order.id } });
     if (!current) return;
-    await this.applyPayment(
-      current,
-      trade.transaction_id,
-      trade.success_time,
-    );
+    await this.applyPayment(current, trade.transaction_id, trade.success_time);
   }
 
   /**
@@ -1031,7 +1130,7 @@ export class PaymentsService implements OrderPayHooks {
     override?: WxPayCreds,
     verifyMissing = false,
   ): Promise<WechatTrade> {
-    const creds = override ?? await this.orderCreds(orderNo);
+    const creds = override ?? (await this.orderCreds(orderNo));
     if (!creds)
       throw new HttpException('微信支付未配置', HttpStatus.NOT_IMPLEMENTED);
     const urlPath = `/v3/pay/transactions/out-trade-no/${orderNo}?mchid=${creds.mchId}`;

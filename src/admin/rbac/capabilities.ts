@@ -54,7 +54,8 @@ export const CAPABILITIES: readonly CapabilityDef[] = [
     code: 'order.outbound',
     name: '订单出库',
     patterns: ['POST /admin/orders/:id/actions/outbound'],
-    remark: '拣货出库（IKA0UQ：仓储角色对订单只读但可出库，锚点=inventory.outbound）',
+    remark:
+      '拣货出库（IKA0UQ：仓储角色对订单只读但可出库，锚点=inventory.outbound）',
   },
   {
     code: 'order.exception',
@@ -84,7 +85,8 @@ export const CAPABILITIES: readonly CapabilityDef[] = [
       'GET /admin/reports/campus-daily',
       'GET /admin/reports/hq-daily',
     ],
-    remark: '订单毛利/成本口径端点（经营总览校区概览毛利、校区/总部日报）；持任一端点即视为可读成本数据',
+    remark:
+      '订单毛利/成本口径端点（经营总览校区概览毛利、校区/总部日报）；持任一端点即视为可读成本数据',
   },
   {
     code: 'cost.write',
@@ -96,10 +98,6 @@ export const CAPABILITIES: readonly CapabilityDef[] = [
 
 export const CAPABILITY_BY_CODE: ReadonlyMap<string, CapabilityDef> = new Map(
   CAPABILITIES.map((c) => [c.code, c]),
-);
-
-export const CAPABILITY_CODES: ReadonlySet<string> = new Set(
-  CAPABILITIES.map((c) => c.code),
 );
 
 /**

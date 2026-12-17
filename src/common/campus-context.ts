@@ -31,7 +31,9 @@ const DEFAULT_CONTEXT: CampusAccessContext = {
 const CAMPUS_CTX_TTL_MS = 15_000;
 const campusContextCache = new TtlCache<CampusAccessContext>(500);
 
-function allowlist(value: Prisma.JsonValue | null | undefined): string[] | null {
+function allowlist(
+  value: Prisma.JsonValue | null | undefined,
+): string[] | null {
   if (!Array.isArray(value)) return null;
   return value.every((x) => typeof x === 'string') ? value : null;
 }

@@ -94,7 +94,14 @@ export function extractPickupFields(lines: string[]): {
   const codes: string[] = [];
   const pushCode = (candidate: string) => {
     const c = candidate.trim();
-    if (!c || isLikelyDateOrYear(c) || c === phone || codes.includes(c) || codes.length >= 10) return;
+    if (
+      !c ||
+      isLikelyDateOrYear(c) ||
+      c === phone ||
+      codes.includes(c) ||
+      codes.length >= 10
+    )
+      return;
     codes.push(c);
   };
 
@@ -102,13 +109,16 @@ export function extractPickupFields(lines: string[]): {
   for (let i = 0; i < cleaned.length; i++) {
     const line = cleaned[i];
     const inline = line.match(
-      /(?:取件码|取货码|提货码|取件号|货架号|开箱码|取件密码|凭码)[为是：:\s【\[]*([A-Za-z0-9][A-Za-z0-9-]{2,19})/,
+      /(?:取件码|取货码|提货码|取件号|货架号|开箱码|取件密码|凭码)[为是：:\s【[]*([A-Za-z0-9][A-Za-z0-9-]{2,19})/,
     );
     if (inline) {
       pushCode(inline[1]);
       continue;
     }
-    if (/(?:取件码|取货码|提货码|开箱码|取件号)$/.test(line) && cleaned[i + 1]) {
+    if (
+      /(?:取件码|取货码|提货码|开箱码|取件号)$/.test(line) &&
+      cleaned[i + 1]
+    ) {
       const next = cleaned[i + 1].match(/^([A-Za-z0-9][A-Za-z0-9-]{2,19})$/);
       if (next) pushCode(next[1]);
     }
@@ -165,7 +175,12 @@ export class ParcelOcrService {
     try {
       const compressed = await sharp(file.buffer)
         .rotate()
-        .resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true })
+        .resize({
+          width: 1600,
+          height: 1600,
+          fit: 'inside',
+          withoutEnlargement: true,
+        })
         .jpeg({ quality: 82 })
         .toBuffer();
 

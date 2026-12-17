@@ -20,7 +20,10 @@ export const USER_ROLES_KEY = 'userRoles';
  */
 @Injectable()
 export class UserRoleGuard implements CanActivate {
-  constructor(private readonly reflector: Reflector, private readonly db: PrismaService) {}
+  constructor(
+    private readonly reflector: Reflector,
+    private readonly db: PrismaService,
+  ) {}
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const roles = this.reflector.getAllAndOverride<string[] | undefined>(
       USER_ROLES_KEY,
@@ -32,8 +35,21 @@ export class UserRoleGuard implements CanActivate {
       throw new ForbiddenException('当前角色无权访问用户端接口');
     if (request.user.appKind && request.user.appKind !== 'user')
       throw new ForbiddenException('请使用用户端登录身份');
-    const user = await this.db.user.findUnique({ where: { id: request.user.id }, select: { campusId: true, role: true, campus: { select: { organizationId: true } } } });
-    if (!user || user.role !== 'user' || user.campusId !== request.user.campusId || (request.user.organizationId !== undefined && request.user.organizationId !== user.campus.organizationId))
+    const user = await this.db.user.findUnique({
+      where: { id: request.user.id },
+      select: {
+        campusId: true,
+        role: true,
+        campus: { select: { organizationId: true } },
+      },
+    });
+    if (
+      !user ||
+      user.role !== 'user' ||
+      user.campusId !== request.user.campusId ||
+      (request.user.organizationId !== undefined &&
+        request.user.organizationId !== user.campus.organizationId)
+    )
       throw new UnauthorizedException('用户身份或校区已变化，请重新登录');
     return true;
   }

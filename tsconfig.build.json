@@ -1,4 +1,17 @@
 {
   "extends": "./tsconfig.json",
-  "exclude": ["node_modules", "test", "dist", "prisma", "**/*spec.ts"]
+  "compilerOptions": {
+    "rootDir": "."
+  },
+  "exclude": [
+    "node_modules",
+    "test",
+    "dist",
+    "prisma",
+    "scripts",
+    "**/*spec.ts",
+    "src/admin/rbac/spec-fixtures.ts",
+    "src/admin/rbac/route-inventory.ts",
+    "src/test-database-guard.ts"
+  ]
 }

@@ -1,11 +1,17 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { ParcelOrder, Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
+import { jsonStr } from '../common/order-types';
 import { ParcelCouponService, fields } from './parcel-finance-coupons';
 import { maskContactName } from './parcel-rules';
 
 type Tx = Prisma.TransactionClient;
-type Net = { runner: number; station: number; campus: number; platform: number };
+type Net = {
+  runner: number;
+  station: number;
+  campus: number;
+  platform: number;
+};
 const zero = (): Net => ({ runner: 0, station: 0, campus: 0, platform: 0 });
 const roles = ['runner', 'station', 'campus', 'platform'] as const;
 const day = 86400000;
@@ -14,7 +20,10 @@ export function parcelWeek(date: Date) {
   const local = new Date(date.getTime() + 8 * 3600000);
   local.setUTCHours(0, 0, 0, 0);
   local.setUTCDate(local.getUTCDate() - ((local.getUTCDay() + 6) % 7));
-  return { period: local.toISOString().slice(0, 10), starts: new Date(local.getTime() - 8 * 3600000) };
+  return {
+    period: local.toISOString().slice(0, 10),
+    starts: new Date(local.getTime() - 8 * 3600000),
+  };
 }
 
 export abstract class ParcelLedger extends ParcelCouponService {
@@ -36,12 +45,18 @@ export abstract class ParcelLedger extends ParcelCouponService {
       where: { orderId: order.id },
       data: { review: '履约异常：' + reason },
     });
-    await tx.parcelPosting.updateMany({ where: { orderId: order.id, billId: null }, data: { eligibleAt: null } });
+    await tx.parcelPosting.updateMany({
+      where: { orderId: order.id, billId: null },
+      data: { eligibleAt: null },
+    });
   }
 
   async releaseHold(tx: Tx, order: ParcelOrder) {
     await this.state(tx, order);
-    await tx.parcelFinanceState.update({ where: { orderId: order.id }, data: { review: null } });
+    await tx.parcelFinanceState.update({
+      where: { orderId: order.id },
+      data: { review: null },
+    });
     await tx.parcelPosting.updateMany({
       where: { orderId: order.id, billId: null, eligibleAt: null },
       data: { eligibleAt: new Date(Date.now() + day) },
@@ -52,7 +67,7 @@ export abstract class ParcelLedger extends ParcelCouponService {
     const snap = fields(order.snapshot);
     return {
       runner: order.runnerId ?? '',
-      station: String(snap.stationPayee ?? order.stationName),
+      station: jsonStr(snap.stationPayee, order.stationName),
       campus: order.campusId,
       platform: 'platform',
     };
@@ -64,21 +79,30 @@ export abstract class ParcelLedger extends ParcelCouponService {
     const snap = fields(order.snapshot);
     const split = fields(snap.split);
     const targets: Net = {
-      runner: order.runnerId ? Number(split.runner ?? Math.max(0, order.reward - (order.tip ?? 0))) + (order.tip ?? 0) : 0,
+      runner: order.runnerId
+        ? Number(split.runner ?? Math.max(0, order.reward - (order.tip ?? 0))) +
+          (order.tip ?? 0)
+        : 0,
       station: Number(split.station ?? 0),
       campus: Number(split.campus ?? 0),
       platform: Number(split.platform ?? 0),
     };
-    const campusCost = Math.round((order.discount * Number(snap.campusCouponBps ?? 7000)) / 10000);
+    const campusCost = Math.round(
+      (order.discount * Number(snap.campusCouponBps ?? 7000)) / 10000,
+    );
     const platformCost = order.discount - campusCost;
     await tx.parcelFinanceState.update({
       where: { orderId: order.id },
       data: { targets, campusCost, platformCost },
     });
-    const existing = await tx.parcelPosting.count({ where: { orderId: order.id } });
+    const existing = await tx.parcelPosting.count({
+      where: { orderId: order.id },
+    });
     if (existing) return;
     const payees = this.payees(order);
-    const eligibleAt = new Date((order.completedAt ?? new Date()).getTime() + day);
+    const eligibleAt = new Date(
+      (order.completedAt ?? new Date()).getTime() + day,
+    );
     for (const role of roles) {
       if (!payees[role] || targets[role] === 0) continue;
       await tx.parcelPosting.create({
@@ -95,7 +119,13 @@ export abstract class ParcelLedger extends ParcelCouponService {
     }
   }
 
-  protected async requestRefundLine(tx: Tx, order: ParcelOrder, tradeId: string, amount: number, reason: string) {
+  protected async requestRefundLine(
+    tx: Tx,
+    order: ParcelOrder,
+    tradeId: string,
+    amount: number,
+    reason: string,
+  ) {
     if (amount <= 0) return;
     const prev = await tx.parcelRefundLine.aggregate({
       where: { tradeId },
@@ -115,7 +145,13 @@ export abstract class ParcelLedger extends ParcelCouponService {
     });
   }
 
-  async refundOrder(tx: Tx, order: ParcelOrder, amount: number, reason: string, voidUnbilled = false) {
+  async refundOrder(
+    tx: Tx,
+    order: ParcelOrder,
+    amount: number,
+    reason: string,
+    voidUnbilled = false,
+  ) {
     await this.state(tx, order);
     const trade = await tx.parcelTrade.findFirst({
       where: { orderId: order.id, status: { in: ['paid', 'late'] } },
@@ -128,11 +164,15 @@ export abstract class ParcelLedger extends ParcelCouponService {
     });
     const remaining = trade.amount - (prev._sum.amount ?? 0);
     if (amount <= 0 || amount > remaining)
-      throw new BadRequestException(`可退余额为 ¥${(remaining / 100).toFixed(2)}`);
+      throw new BadRequestException(
+        `可退余额为 ¥${(remaining / 100).toFixed(2)}`,
+      );
     await this.requestRefundLine(tx, order, trade.id, amount, reason);
     const shouldVoid = voidUnbilled || amount === remaining;
     if (shouldVoid) {
-      await tx.parcelPosting.deleteMany({ where: { orderId: order.id, billId: null } });
+      await tx.parcelPosting.deleteMany({
+        where: { orderId: order.id, billId: null },
+      });
     }
     await tx.parcelFinanceState.update({
       where: { orderId: order.id },
@@ -145,10 +185,15 @@ export abstract class ParcelLedger extends ParcelCouponService {
 
   protected async restoreVoucher(tx: Tx, order: ParcelOrder) {
     if (!order.couponId) return;
-    const v = await tx.parcelVoucher.findUnique({ where: { id: order.couponId } });
+    const v = await tx.parcelVoucher.findUnique({
+      where: { id: order.couponId },
+    });
     if (!v || v.orderId !== order.id || v.status === 'available') return;
     if (v.endsAt > new Date()) {
-      await tx.parcelVoucher.update({ where: { id: v.id }, data: { status: 'available', orderId: null } });
+      await tx.parcelVoucher.update({
+        where: { id: v.id },
+        data: { status: 'available', orderId: null },
+      });
     }
   }
 
@@ -160,7 +205,10 @@ export abstract class ParcelLedger extends ParcelCouponService {
     });
     let totalRefund = 0;
     for (const t of paidTrades) {
-      const prev = await tx.parcelRefundLine.aggregate({ where: { tradeId: t.id }, _sum: { amount: true } });
+      const prev = await tx.parcelRefundLine.aggregate({
+        where: { tradeId: t.id },
+        _sum: { amount: true },
+      });
       const remain = t.amount - (prev._sum.amount ?? 0);
       if (remain > 0) {
         await this.requestRefundLine(tx, order, t.id, remain, reason);
@@ -173,26 +221,59 @@ export abstract class ParcelLedger extends ParcelCouponService {
         data: { requestedRefund: { increment: totalRefund }, targets: zero() },
       });
     }
-    await tx.parcelPosting.deleteMany({ where: { orderId: order.id, billId: null } });
+    await tx.parcelPosting.deleteMany({
+      where: { orderId: order.id, billId: null },
+    });
   }
 
   async earnings(userId: string, page = 1, view = 'orders') {
     const p = Math.max(1, Math.trunc(Number(page) || 1));
     const pageSize = 20;
-    const [settledAgg, unpaidBillAgg, unbilledAgg, estimatedAgg, completedCount, activeCount] = await Promise.all([
-      this.db.parcelBill.aggregate({ where: { role: 'runner', payee: userId, status: 'paid' }, _sum: { payable: true } }),
-      this.db.parcelBill.aggregate({ where: { role: 'runner', payee: userId, status: { notIn: ['paid', 'no_payment'] } }, _sum: { payable: true } }),
-      this.db.parcelPosting.aggregate({ where: { role: 'runner', payee: userId, billId: null }, _sum: { amount: true } }),
+    const [
+      settledAgg,
+      unpaidBillAgg,
+      unbilledAgg,
+      estimatedAgg,
+      completedCount,
+      activeCount,
+    ] = await Promise.all([
+      this.db.parcelBill.aggregate({
+        where: { role: 'runner', payee: userId, status: 'paid' },
+        _sum: { payable: true },
+      }),
+      this.db.parcelBill.aggregate({
+        where: {
+          role: 'runner',
+          payee: userId,
+          status: { notIn: ['paid', 'no_payment'] },
+        },
+        _sum: { payable: true },
+      }),
+      this.db.parcelPosting.aggregate({
+        where: { role: 'runner', payee: userId, billId: null },
+        _sum: { amount: true },
+      }),
       this.db.parcelOrder.aggregate({
-        where: { runnerId: userId, status: { in: ['accepted', 'delivering', 'delivered'] } },
+        where: {
+          runnerId: userId,
+          status: { in: ['accepted', 'delivering', 'delivered'] },
+        },
         _sum: { reward: true },
       }),
-      this.db.parcelOrder.count({ where: { runnerId: userId, status: 'completed' } }),
-      this.db.parcelOrder.count({ where: { runnerId: userId, status: { in: ['accepted', 'delivering', 'delivered'] } } }),
+      this.db.parcelOrder.count({
+        where: { runnerId: userId, status: 'completed' },
+      }),
+      this.db.parcelOrder.count({
+        where: {
+          runnerId: userId,
+          status: { in: ['accepted', 'delivering', 'delivered'] },
+        },
+      }),
     ]);
     const summary = {
       settled: settledAgg._sum.payable ?? 0,
-      pending: (unbilledAgg._sum.amount ?? 0) + (unpaidBillAgg._sum.payable ?? 0),
+      pending:
+        (unbilledAgg._sum.amount ?? 0) + (unpaidBillAgg._sum.payable ?? 0),
       estimated: estimatedAgg._sum.reward ?? 0,
       totalOrders: completedCount + activeCount,
       completedOrders: completedCount,
@@ -243,11 +324,16 @@ export abstract class ParcelLedger extends ParcelCouponService {
         orderBy: { createdAt: 'desc' },
       }),
       this.db.parcelOrder.findMany({
-        where: { runnerId: userId, status: { in: ['accepted', 'delivering', 'delivered'] } },
+        where: {
+          runnerId: userId,
+          status: { in: ['accepted', 'delivering', 'delivered'] },
+        },
         orderBy: { acceptedAt: 'desc' },
       }),
     ]);
-    const billIds = [...new Set(postings.map((r) => r.billId).filter((x): x is string => !!x))];
+    const billIds = [
+      ...new Set(postings.map((r) => r.billId).filter((x): x is string => !!x)),
+    ];
     const billMap = billIds.length
       ? new Map(
           (
@@ -260,7 +346,9 @@ export abstract class ParcelLedger extends ParcelCouponService {
       : new Map<string, { id: string; period: string; status: string }>();
     const all = [
       ...activeOrders.map((o) => {
-        const snap = (o.snapshot && typeof o.snapshot === 'object' ? o.snapshot : {}) as { packages?: unknown[] };
+        const snap = (
+          o.snapshot && typeof o.snapshot === 'object' ? o.snapshot : {}
+        ) as { packages?: unknown[] };
         return {
           id: 'est:' + o.id,
           orderId: o.id,
@@ -273,7 +361,10 @@ export abstract class ParcelLedger extends ParcelCouponService {
           buildingName: o.buildingName,
           mode: o.mode,
           size: o.size,
-          packageCount: Array.isArray(snap.packages) && snap.packages.length ? snap.packages.length : 1,
+          packageCount:
+            Array.isArray(snap.packages) && snap.packages.length
+              ? snap.packages.length
+              : 1,
           contactMask: maskContactName(o.contactName),
         };
       }),
@@ -284,36 +375,58 @@ export abstract class ParcelLedger extends ParcelCouponService {
           orderId: row.orderId,
           shortNo: row.orderId.slice(-6).toUpperCase(),
           amount: row.amount,
-          status: bill?.status === 'paid' ? 'paid' : row.billId ? 'billed' : 'pending',
+          status:
+            bill?.status === 'paid'
+              ? 'paid'
+              : row.billId
+                ? 'billed'
+                : 'pending',
           billPeriod: bill?.period ?? null,
           createdAt: row.createdAt,
-          stationName: '' as string,
-          buildingName: '' as string,
-          mode: '' as string,
-          size: '' as string,
+          stationName: '',
+          buildingName: '',
+          mode: '',
+          size: '',
           packageCount: 1,
-          contactMask: '' as string,
+          contactMask: '',
         };
       }),
     ];
     const slice = all.slice((p - 1) * pageSize, p * pageSize);
-    const missingOrderIds = [...new Set(slice.filter((item) => !item.stationName).map((item) => item.orderId))];
+    const missingOrderIds = [
+      ...new Set(
+        slice.filter((item) => !item.stationName).map((item) => item.orderId),
+      ),
+    ];
     if (missingOrderIds.length) {
       const orderRows = await this.db.parcelOrder.findMany({
         where: { id: { in: missingOrderIds } },
-        select: { id: true, stationName: true, buildingName: true, mode: true, size: true, contactName: true, snapshot: true },
+        select: {
+          id: true,
+          stationName: true,
+          buildingName: true,
+          mode: true,
+          size: true,
+          contactName: true,
+          snapshot: true,
+        },
       });
       const orderMap = new Map(orderRows.map((o) => [o.id, o]));
       for (const item of slice) {
         if (item.stationName) continue;
         const o = orderMap.get(item.orderId);
         if (!o) continue;
-        const snap = (o.snapshot && typeof o.snapshot === 'object' ? o.snapshot : {}) as { packages?: unknown[] };
+        const snap = (
+          o.snapshot && typeof o.snapshot === 'object' ? o.snapshot : {}
+        ) as { packages?: unknown[] };
         item.stationName = o.stationName;
         item.buildingName = o.buildingName;
         item.mode = o.mode;
         item.size = o.size;
-        item.packageCount = Array.isArray(snap.packages) && snap.packages.length ? snap.packages.length : 1;
+        item.packageCount =
+          Array.isArray(snap.packages) && snap.packages.length
+            ? snap.packages.length
+            : 1;
         item.contactMask = maskContactName(o.contactName);
       }
     }
@@ -338,7 +451,9 @@ export abstract class ParcelLedger extends ParcelCouponService {
       }),
       this.db.parcelBill.count({ where: { campusId } }),
     ]);
-    const runnerIds = [...new Set(rows.filter((r) => r.role === 'runner').map((r) => r.payee))];
+    const runnerIds = [
+      ...new Set(rows.filter((r) => r.role === 'runner').map((r) => r.payee)),
+    ];
     const users = runnerIds.length
       ? new Map(
           (
@@ -346,13 +461,23 @@ export abstract class ParcelLedger extends ParcelCouponService {
               where: { id: { in: runnerIds } },
               select: { id: true, nickname: true, phone: true },
             })
-          ).map((u) => [u.id, u.nickname && u.phone ? `${u.nickname}（${u.phone}）` : u.nickname || u.phone || u.id]),
+          ).map((u) => [
+            u.id,
+            u.nickname && u.phone
+              ? `${u.nickname}（${u.phone}）`
+              : u.nickname || u.phone || u.id,
+          ]),
         )
       : new Map<string, string>();
     return {
       list: rows.map((r) => ({
         ...r,
-        payeeName: r.role === 'runner' ? users.get(r.payee) || r.payee : r.role === 'campus' ? '校区运营' : r.payee,
+        payeeName:
+          r.role === 'runner'
+            ? users.get(r.payee) || r.payee
+            : r.role === 'campus'
+              ? '校区运营'
+              : r.payee,
       })),
       total,
       page: p,
@@ -360,11 +485,18 @@ export abstract class ParcelLedger extends ParcelCouponService {
     };
   }
 
-  async recordPayment(campusId: string, billId: string, actor: string, reference: string) {
+  async recordPayment(
+    campusId: string,
+    billId: string,
+    actor: string,
+    reference: string,
+  ) {
     if (!reference.trim()) throw new BadRequestException('请填写付款凭证');
     return this.db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "ParcelBill" WHERE id = ${billId} FOR UPDATE`;
-      const bill = await tx.parcelBill.findFirst({ where: { id: billId, campusId } });
+      const bill = await tx.parcelBill.findFirst({
+        where: { id: billId, campusId },
+      });
       if (!bill) throw new NotFoundException('账单不存在');
       if (bill.status === 'paid') return bill;
       if (bill.payable <= 0) throw new BadRequestException('该账单无需打款');
@@ -397,7 +529,11 @@ export abstract class ParcelLedger extends ParcelCouponService {
     const now = new Date();
     const { period } = parcelWeek(now);
     const due = await this.db.parcelPosting.findMany({
-      where: { billId: null, eligibleAt: { lte: now }, role: { not: 'platform' } },
+      where: {
+        billId: null,
+        eligibleAt: { lte: now },
+        role: { not: 'platform' },
+      },
       take: 200,
     });
     const groups = new Map<string, typeof due>();
@@ -406,7 +542,7 @@ export abstract class ParcelLedger extends ParcelCouponService {
       (groups.get(key) ?? groups.set(key, []).get(key)!).push(row);
     }
     for (const rows of groups.values()) {
-      const sample = rows[0]!;
+      const sample = rows[0];
       const amount = rows.reduce((s, r) => s + r.amount, 0);
       if (amount <= 0) continue;
       await this.db.$transaction(async (tx) => {
@@ -430,7 +566,10 @@ export abstract class ParcelLedger extends ParcelCouponService {
             payable: amount,
             status: 'payable',
           },
-          update: { amount: { increment: amount }, payable: { increment: amount } },
+          update: {
+            amount: { increment: amount },
+            payable: { increment: amount },
+          },
         });
         await tx.parcelPosting.updateMany({
           where: { id: { in: rows.map((r) => r.id) }, billId: null },

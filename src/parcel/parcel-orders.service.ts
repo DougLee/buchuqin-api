@@ -1,4 +1,9 @@
-import { ForbiddenException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import {
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import { ParcelOrder, Prisma } from '@prisma/client';
 import { randomInt } from 'node:crypto';
 import { parsePagination } from '../common/pagination';
@@ -31,11 +36,24 @@ export function snapshot(order: ParcelOrder) {
 }
 
 export function hasCurrentDelivery(o: ParcelOrder) {
-  return o.status === 'delivered' && !!o.runnerId && !!o.deliveredAt && !!o.deliveryPhoto;
+  return (
+    o.status === 'delivered' &&
+    !!o.runnerId &&
+    !!o.deliveredAt &&
+    !!o.deliveryPhoto
+  );
 }
 
-export async function event(tx: Tx, o: ParcelOrder, actorId: string, kind: string, note = '') {
-  const result = await tx.parcelEvent.create({ data: { orderId: o.id, actorId, kind, note } });
+export async function event(
+  tx: Tx,
+  o: ParcelOrder,
+  actorId: string,
+  kind: string,
+  note = '',
+) {
+  const result = await tx.parcelEvent.create({
+    data: { orderId: o.id, actorId, kind, note },
+  });
   const titles: Record<string, string> = {
     accept: '有人接了你的跑腿单',
     deliver: '快递已送达，请确认收货',
@@ -51,7 +69,9 @@ export async function event(tx: Tx, o: ParcelOrder, actorId: string, kind: strin
     'auto-assign': '大厅等待超时，已由校区专职跑腿员接单',
   };
   if (titles[kind]) {
-    const recipients = [...new Set([o.buyerId, o.runnerId].filter((x): x is string => !!x))];
+    const recipients = [
+      ...new Set([o.buyerId, o.runnerId].filter((x): x is string => !!x)),
+    ];
     await tx.notification.createMany({
       data: recipients.map((userId) => ({
         userId,
@@ -111,7 +131,13 @@ export class ParcelOrdersService {
 
   async quote(campusId: string, buyerId: string, body: Input) {
     const q = await this.config.quote(this.db, campusId, body);
-    const c = await this.finance.couponQuote(this.db, campusId, buyerId, body.couponId as string | undefined, q.fee);
+    const c = await this.finance.couponQuote(
+      this.db,
+      campusId,
+      buyerId,
+      body.couponId as string | undefined,
+      q.fee,
+    );
     return {
       fee: q.fee,
       urgent: q.urgent,
@@ -127,17 +153,30 @@ export class ParcelOrdersService {
     const requestId = stringValue(body.requestId, '提交标识', 100);
     const id = await this.db.$transaction(async (tx) => {
       await lockKey(tx, 'create:' + buyerId + ':' + requestId);
-      const prior = await tx.parcelOrder.findUnique({ where: { buyerId_requestId: { buyerId, requestId } } });
+      const prior = await tx.parcelOrder.findUnique({
+        where: { buyerId_requestId: { buyerId, requestId } },
+      });
       if (prior) return prior.id;
       await lockKey(tx, 'campus:' + campusId);
       const q = await this.config.quote(tx, campusId, body);
       requireThat(body.authorized === true, '请确认授权跑腿员取件');
       requireThat(q.fee === body.quotedFee, '价格已调整，请重新确认');
       if (body.quotedUrgentFee !== undefined) {
-        requireThat(q.urgentFee === body.quotedUrgentFee, '加急费用已调整，请重新确认');
+        requireThat(
+          q.urgentFee === body.quotedUrgentFee,
+          '加急费用已调整，请重新确认',
+        );
       }
-      const couponId = body.couponId ? stringValue(body.couponId, '优惠券') : undefined;
-      const c = await this.finance.couponQuote(tx, campusId, buyerId, couponId, q.fee);
+      const couponId = body.couponId
+        ? stringValue(body.couponId, '优惠券')
+        : undefined;
+      const c = await this.finance.couponQuote(
+        tx,
+        campusId,
+        buyerId,
+        couponId,
+        q.fee,
+      );
       const now = new Date();
       const payable = Math.max(0, q.fee - c.discount) + q.urgentFee;
       const free = payable === 0;
@@ -145,11 +184,18 @@ export class ParcelOrdersService {
       const pickupCodeDef = defs.find((f) => f.key === 'pickupCode');
       const hasMultiItems = Array.isArray(body.items) && body.items.length > 0;
       const packages: ParcelPackageItem[] = q.packages.map((p, idx) => {
-        const label = q.packages.length > 1 ? `第 ${idx + 1} 个${pickupCodeDef?.label || '取件码'}` : pickupCodeDef?.label || '取件码';
-        const code =
-          hasMultiItems
-            ? stringValue(p.code, label, 80, !(pickupCodeDef?.required || q.packages.length > 1))
-            : p.code;
+        const label =
+          q.packages.length > 1
+            ? `第 ${idx + 1} 个${pickupCodeDef?.label || '取件码'}`
+            : pickupCodeDef?.label || '取件码';
+        const code = hasMultiItems
+          ? stringValue(
+              p.code,
+              label,
+              80,
+              !(pickupCodeDef?.required || q.packages.length > 1),
+            )
+          : p.code;
         return { ...p, code };
       });
       const joinedCodes = packages
@@ -158,7 +204,9 @@ export class ParcelOrdersService {
         .join('、')
         .slice(0, 180);
       const rawFields =
-        body.pickupFields && typeof body.pickupFields === 'object' && !Array.isArray(body.pickupFields)
+        body.pickupFields &&
+        typeof body.pickupFields === 'object' &&
+        !Array.isArray(body.pickupFields)
           ? (body.pickupFields as Record<string, unknown>)
           : undefined;
       const pickupFields = defs.map((f) => {
@@ -178,17 +226,30 @@ export class ParcelOrdersService {
         pickupFields.find((f) => f.key === 'pickupCode' && f.value)?.value ||
         pickupFields.find((f) => f.value)?.value ||
         stringValue(body.pickupCode, '取件码', 180, true);
-      if (packages.length === 1 && !packages[0]!.code && primaryCode) {
-        packages[0]!.code = primaryCode;
+      if (packages.length === 1 && !packages[0].code && primaryCode) {
+        packages[0].code = primaryCode;
       }
       const rawShots = Array.isArray(body.pickupScreenshots)
         ? body.pickupScreenshots
             .map((v) => stringValue(v, '取件截图', 120, true))
             .filter(Boolean)
         : [];
-      const singleShot = body.pickupScreenshot ? stringValue(body.pickupScreenshot, '取件截图') : '';
-      const pkgShots = packages.map((p) => (p.screenshotId ? stringValue(p.screenshotId, '取件截图', 120, true) : '')).filter(Boolean);
-      const screenshotIds = [...new Set([...pkgShots, ...(rawShots.length ? rawShots : singleShot ? [singleShot] : [])])];
+      const singleShot = body.pickupScreenshot
+        ? stringValue(body.pickupScreenshot, '取件截图')
+        : '';
+      const pkgShots = packages
+        .map((p) =>
+          p.screenshotId
+            ? stringValue(p.screenshotId, '取件截图', 120, true)
+            : '',
+        )
+        .filter(Boolean);
+      const screenshotIds = [
+        ...new Set([
+          ...pkgShots,
+          ...(rawShots.length ? rawShots : singleShot ? [singleShot] : []),
+        ]),
+      ];
       requireThat(screenshotIds.length <= 10, '最多上传 10 张取件截图');
       const order = await tx.parcelOrder.create({
         data: {
@@ -210,7 +271,16 @@ export class ParcelOrdersService {
           pickupScreenshot: screenshotIds[0] || null,
           contactName: stringValue(body.contactName, '收货联系人', 80),
           contactPhone: phone(body.contactPhone, '收货电话'),
-          floor: q.mode === 'room' ? stringValue(typeof body.floor === 'number' ? String(body.floor) : body.floor, '楼层', 20) : '',
+          floor:
+            q.mode === 'room'
+              ? stringValue(
+                  typeof body.floor === 'number'
+                    ? String(body.floor)
+                    : body.floor,
+                  '楼层',
+                  20,
+                )
+              : '',
           room: q.mode === 'room' ? stringValue(body.room, '寝室号', 40) : '',
           fee: q.fee,
           tip: q.urgentFee,
@@ -221,21 +291,35 @@ export class ParcelOrdersService {
             packages,
             urgent: q.urgent,
             urgentFee: q.urgentFee,
-            ...(screenshotIds.length ? { pickupScreenshots: screenshotIds } : {}),
+            ...(screenshotIds.length
+              ? { pickupScreenshots: screenshotIds }
+              : {}),
             originalDiscount: c.discount,
             pickupFields,
-            ...(couponId ? { campusCouponBps: c.campusCouponBps, platformCouponBps: c.platformCouponBps } : {}),
+            ...(couponId
+              ? {
+                  campusCouponBps: c.campusCouponBps,
+                  platformCouponBps: c.platformCouponBps,
+                }
+              : {}),
           },
           receiptCode: String(randomInt(0, 1000000)).padStart(6, '0'),
           status: free ? 'waiting' : 'pending_payment',
           payBy: new Date(now.getTime() + 900000),
           effectiveAt: free ? now : null,
-          acceptBy: free ? new Date(now.getTime() + acceptWindowMs(q.snapshot)) : null,
+          acceptBy: free
+            ? new Date(now.getTime() + acceptWindowMs(q.snapshot))
+            : null,
         },
       });
       if (screenshotIds.length) {
         const claimed = await tx.parcelPhoto.updateMany({
-          where: { id: { in: screenshotIds }, actorId: buyerId, stage: 'screenshot', orderId: null },
+          where: {
+            id: { in: screenshotIds },
+            actorId: buyerId,
+            stage: 'screenshot',
+            orderId: null,
+          },
           data: { orderId: order.id },
         });
         requireThat(claimed.count === screenshotIds.length, '取件截图不可用');
@@ -251,7 +335,9 @@ export class ParcelOrdersService {
   async permission(tx: Tx, userId: string, campusId: string) {
     const [config, binding, defaultAddress] = await Promise.all([
       tx.parcelConfig.findUnique({ where: { campusId } }),
-      tx.parcelBinding.findUnique({ where: { campusId_userId: { campusId, userId } } }),
+      tx.parcelBinding.findUnique({
+        where: { campusId_userId: { campusId, userId } },
+      }),
       tx.address.findFirst({
         where: { userId, campusId },
         orderBy: [{ isDefault: 'desc' }, { id: 'asc' }],
@@ -259,13 +345,16 @@ export class ParcelOrdersService {
       }),
     ]);
     const s = settingsOf(config);
-    const userBuildingId = defaultAddress?.buildingId || binding?.buildingId || null;
+    const userBuildingId =
+      defaultAddress?.buildingId || binding?.buildingId || null;
     return {
       settings: s,
       userBuildingId,
       userBuildingName: defaultAddress?.buildingName || '',
       allowed: new Set([
-        ...(s.buildings ?? []).filter((b) => b.freeAccess === true).map((b) => b.id),
+        ...(s.buildings ?? [])
+          .filter((b) => b.freeAccess === true)
+          .map((b) => b.id),
         ...(userBuildingId ? [userBuildingId] : []),
       ]),
     };
@@ -276,10 +365,22 @@ export class ParcelOrdersService {
       tx.user.findUnique({ where: { id: userId } }),
       tx.parcelRunner.findUnique({ where: { userId } }),
       tx.parcelConfig.findUnique({ where: { campusId: o.campusId } }),
-      tx.parcelOrder.count({ where: { runnerId: userId, status: { in: activeStatuses } } }),
+      tx.parcelOrder.count({
+        where: { runnerId: userId, status: { in: activeStatuses } },
+      }),
     ]);
-    requireThat(user?.role === 'user' && user.campusId === o.campusId && user.id !== o.buyerId, '接单身份或校区不符合');
-    requireThat(user.phoneVerifiedAt && user.phoneVerificationSource === 'wechat' && user.verifiedPhone === user.phone, '请先微信授权验证手机号');
+    requireThat(
+      user?.role === 'user' &&
+        user.campusId === o.campusId &&
+        user.id !== o.buyerId,
+      '接单身份或校区不符合',
+    );
+    requireThat(
+      user.phoneVerifiedAt &&
+        user.phoneVerificationSource === 'wechat' &&
+        user.verifiedPhone === user.phone,
+      '请先微信授权验证手机号',
+    );
     requireThat(agreement?.agreedAt, '请先同意跑腿规则');
     requireThat(count < (settingsOf(config).limit ?? 5), '已达到同时接单上限');
   }
@@ -287,7 +388,8 @@ export class ParcelOrdersService {
   async hall(campusId: string, userId: string, query: Record<string, string>) {
     const perm = await this.permission(this.db, userId, campusId);
     const now = new Date();
-    const tab = query.tab === 'waiting' || query.tab === 'accepted' ? query.tab : 'all';
+    const tab =
+      query.tab === 'waiting' || query.tab === 'accepted' ? query.tab : 'all';
     const filters: Prisma.ParcelOrderWhereInput = {
       campusId,
       ...(query.stationId ? { stationId: query.stationId } : {}),
@@ -323,21 +425,39 @@ export class ParcelOrdersService {
             take: 50,
           }),
     ]);
-    const [waitingCount, acceptedCount, runnerActiveCount, latestActive] = await Promise.all([
-      tab === 'accepted' ? this.db.parcelOrder.count({ where: waitingWhere }) : Promise.resolve(waitingRaw.length),
-      tab === 'waiting' ? this.db.parcelOrder.count({ where: acceptedWhere }) : Promise.resolve(acceptedRaw.length),
-      this.db.parcelOrder.count({ where: { runnerId: userId, status: { in: activeStatuses } } }),
-      this.db.parcelOrder.findFirst({
-        where: { runnerId: userId, status: { in: activeStatuses } },
-        select: { id: true, stationName: true, buildingName: true, status: true, pickupBy: true, acceptedAt: true },
-        orderBy: [{ acceptedAt: 'desc' }, { createdAt: 'desc' }],
-      }),
-    ]);
+    const [waitingCount, acceptedCount, runnerActiveCount, latestActive] =
+      await Promise.all([
+        tab === 'accepted'
+          ? this.db.parcelOrder.count({ where: waitingWhere })
+          : Promise.resolve(waitingRaw.length),
+        tab === 'waiting'
+          ? this.db.parcelOrder.count({ where: acceptedWhere })
+          : Promise.resolve(acceptedRaw.length),
+        this.db.parcelOrder.count({
+          where: { runnerId: userId, status: { in: activeStatuses } },
+        }),
+        this.db.parcelOrder.findFirst({
+          where: { runnerId: userId, status: { in: activeStatuses } },
+          select: {
+            id: true,
+            stationName: true,
+            buildingName: true,
+            status: true,
+            pickupBy: true,
+            acceptedAt: true,
+          },
+          orderBy: [{ acceptedAt: 'desc' }, { createdAt: 'desc' }],
+        }),
+      ]);
     const mapRow = (row: (typeof waitingRaw)[number], taken: boolean) => {
       const { snapshot: stored, acceptedAt, ...o } = row;
       const snap = stored as unknown as OrderSnapshot;
-      const pkgs = Array.isArray(snap.packages) && snap.packages.length ? snap.packages : [{ code: '', size: o.size as Size, fee: o.fee }];
-      const canAccept = !taken && (o.mode === 'downstairs' || perm.allowed.has(o.buildingId));
+      const pkgs =
+        Array.isArray(snap.packages) && snap.packages.length
+          ? snap.packages
+          : [{ code: '', size: o.size as Size, fee: o.fee }];
+      const canAccept =
+        !taken && (o.mode === 'downstairs' || perm.allowed.has(o.buildingId));
       const urgent = o.tip > 0 || !!snap.urgent;
       return {
         ...o,
@@ -348,7 +468,9 @@ export class ParcelOrdersService {
         packageCount: pkgs.length,
         packageSizes: pkgs.map((p) => p.size),
         canAccept,
-        pickupBy: taken ? o.pickupBy : new Date(now.getTime() + (snap.pickupMinutes ?? 45) * 60000),
+        pickupBy: taken
+          ? o.pickupBy
+          : new Date(now.getTime() + (snap.pickupMinutes ?? 45) * 60000),
         actions: canAccept ? ['accept'] : [],
       };
     };
@@ -368,7 +490,12 @@ export class ParcelOrdersService {
           +(b.acceptedAt ?? b.createdAt) - +(a.acceptedAt ?? a.createdAt) ||
           b.id.localeCompare(a.id),
       );
-    const combined = tab === 'waiting' ? waitingRanked : tab === 'accepted' ? acceptedRanked : [...waitingRanked, ...acceptedRanked];
+    const combined =
+      tab === 'waiting'
+        ? waitingRanked
+        : tab === 'accepted'
+          ? acceptedRanked
+          : [...waitingRanked, ...acceptedRanked];
     const offset = (page - 1) * pageSize;
     return {
       list: combined.slice(offset, offset + pageSize),
@@ -388,11 +515,24 @@ export class ParcelOrdersService {
   async list(userId: string, campusId: string, query: Record<string, string>) {
     const runner = query.role === 'runner';
     const live = query.active === 'true';
-    const where: Prisma.ParcelOrderWhereInput = runner ? { runnerId: userId } : { buyerId: userId };
+    const where: Prisma.ParcelOrderWhereInput = runner
+      ? { runnerId: userId }
+      : { buyerId: userId };
     const statusFilter = (query.status || '').trim();
     if (statusFilter === 'in_progress') {
       where.status = { in: activeStatuses };
-    } else if (statusFilter && ['pending_payment', 'waiting', 'accepted', 'delivering', 'delivered', 'completed', 'closed'].includes(statusFilter)) {
+    } else if (
+      statusFilter &&
+      [
+        'pending_payment',
+        'waiting',
+        'accepted',
+        'delivering',
+        'delivered',
+        'completed',
+        'closed',
+      ].includes(statusFilter)
+    ) {
       where.status = statusFilter;
     } else if (live) {
       where.status = { notIn: ['closed', 'completed'] };
@@ -408,7 +548,9 @@ export class ParcelOrdersService {
       }),
       this.db.parcelOrder.count({ where }),
     ]);
-    const list = await Promise.all(rows.map((x) => this.detail(campusId, userId, x.id)));
+    const list = await Promise.all(
+      rows.map((x) => this.detail(campusId, userId, x.id)),
+    );
     return { list, total, page, pageSize };
   }
 
@@ -423,10 +565,17 @@ export class ParcelOrdersService {
     const live = activeStatuses.includes(o.status);
     let roomAllowed = true;
     if (!buyer && !runner && o.mode === 'room') {
-      roomAllowed = (await this.permission(this.db, userId, campusId)).allowed.has(o.buildingId);
+      roomAllowed = (
+        await this.permission(this.db, userId, campusId)
+      ).allowed.has(o.buildingId);
     }
-    const hallVisible = o.status === 'waiting' && o.campusId === campusId && !!o.acceptBy && o.acceptBy > new Date();
-    if (!buyer && !runner && !hallVisible) throw new NotFoundException('订单不在可见范围');
+    const hallVisible =
+      o.status === 'waiting' &&
+      o.campusId === campusId &&
+      !!o.acceptBy &&
+      o.acceptBy > new Date();
+    if (!buyer && !runner && !hallVisible)
+      throw new NotFoundException('订单不在可见范围');
 
     const snap = snapshot(o);
     const nowMs = Date.now();
@@ -440,17 +589,25 @@ export class ParcelOrdersService {
         ? new Date(o.acceptedAt.getTime() + interventionMs)
         : null;
     const overdueForBuyer =
-      o.status === 'accepted' && !o.pickedAt && !!interventionAt && nowMs >= interventionAt.getTime();
+      o.status === 'accepted' &&
+      !o.pickedAt &&
+      !!interventionAt &&
+      nowMs >= interventionAt.getTime();
     const canBuyerCancel =
       ['pending_payment', 'waiting'].includes(o.status) ||
-      (o.status === 'accepted' && !o.pickedAt && !!cancelBy && cancelBy.getTime() > nowMs) ||
+      (o.status === 'accepted' &&
+        !o.pickedAt &&
+        !!cancelBy &&
+        cancelBy.getTime() > nowMs) ||
       overdueForBuyer;
     const actions: string[] = [];
     if (buyer) {
-      if (o.status === 'pending_payment' && o.payBy > new Date()) actions.push('pay');
+      if (o.status === 'pending_payment' && o.payBy > new Date())
+        actions.push('pay');
       if (overdueForBuyer) actions.push('requeue');
       if (canBuyerCancel) actions.push('cancel');
-      if (['pending_payment', 'waiting', 'accepted'].includes(o.status)) actions.push('correct');
+      if (['pending_payment', 'waiting', 'accepted'].includes(o.status))
+        actions.push('correct');
       if (hasCurrentDelivery(o)) actions.push('confirm');
     } else if (hallVisible && roomAllowed) {
       actions.push('accept');
@@ -461,24 +618,52 @@ export class ParcelOrdersService {
     }
     if (runner && o.status === 'delivering') actions.push('deliver');
     if (runner && hasCurrentDelivery(o)) actions.push('verify');
-    if ((buyer || runner) && (live || o.status === 'waiting' || (o.completedAt && Date.now() - o.completedAt.getTime() <= 86400000))) {
+    if (
+      (buyer || runner) &&
+      (live ||
+        o.status === 'waiting' ||
+        (o.completedAt && Date.now() - o.completedAt.getTime() <= 86400000))
+    ) {
       actions.push('report');
     }
 
     const financeVisible = buyer || runner;
     const canReadAddress = buyer || (runner && live);
-    const [refunds, cfg, campus, buyerGzh, runnerUser, runnerAddress, runnerPosting] = await Promise.all([
+    const [
+      refunds,
+      cfg,
+      campus,
+      buyerGzh,
+      runnerUser,
+      runnerAddress,
+      runnerPosting,
+    ] = await Promise.all([
       buyer
-        ? this.db.parcelRefundLine.findMany({ where: { orderId: o.id }, select: { amount: true, status: true }, orderBy: { createdAt: 'asc' } })
+        ? this.db.parcelRefundLine.findMany({
+            where: { orderId: o.id },
+            select: { amount: true, status: true },
+            orderBy: { createdAt: 'asc' },
+          })
         : Promise.resolve(undefined),
-      financeVisible ? this.db.parcelConfig.findUnique({ where: { campusId: o.campusId } }) : Promise.resolve(null),
+      financeVisible
+        ? this.db.parcelConfig.findUnique({ where: { campusId: o.campusId } })
+        : Promise.resolve(null),
       financeVisible
         ? this.db.campus.findUnique({
             where: { id: o.campusId },
-            select: { servicePhone: true, serviceQrcode: true, serviceKfUrl: true, serviceKfCorpId: true },
+            select: {
+              servicePhone: true,
+              serviceQrcode: true,
+              serviceKfUrl: true,
+              serviceKfCorpId: true,
+            },
           })
         : Promise.resolve(null),
-      buyer && this.notifications ? this.notifications.resolveUserGzhInfo(userId, o.campusId).catch(() => undefined) : Promise.resolve(undefined),
+      buyer && this.notifications
+        ? this.notifications
+            .resolveUserGzhInfo(userId, o.campusId)
+            .catch(() => undefined)
+        : Promise.resolve(undefined),
       buyer && o.runnerId
         ? this.db.user.findUnique({
             where: { id: o.runnerId },
@@ -499,13 +684,17 @@ export class ParcelOrdersService {
               select: { billId: true },
             })
             .then(async (p) => {
-              if (!p || !p.billId) return { status: 'pending' as const, billPeriod: null };
+              if (!p || !p.billId)
+                return { status: 'pending' as const, billPeriod: null };
               const bill = await this.db.parcelBill.findUnique({
                 where: { id: p.billId },
                 select: { period: true, status: true },
               });
               return {
-                status: (bill?.status === 'paid' ? 'paid' : 'billed') as 'paid' | 'billed',
+                status:
+                  bill?.status === 'paid'
+                    ? ('paid' as const)
+                    : ('billed' as const),
                 billPeriod: bill?.period ?? null,
               };
             })
@@ -513,11 +702,12 @@ export class ParcelOrdersService {
         : Promise.resolve(undefined),
     ]);
 
-    const storedFields = Array.isArray(snap.pickupFields) && snap.pickupFields.length
-      ? snap.pickupFields
-      : o.pickupCode
-        ? [{ key: 'pickupCode', label: '取件码', value: o.pickupCode }]
-        : [];
+    const storedFields =
+      Array.isArray(snap.pickupFields) && snap.pickupFields.length
+        ? snap.pickupFields
+        : o.pickupCode
+          ? [{ key: 'pickupCode', label: '取件码', value: o.pickupCode }]
+          : [];
     const storedPackages: ParcelPackageItem[] =
       Array.isArray(snap.packages) && snap.packages.length
         ? snap.packages
@@ -536,8 +726,14 @@ export class ParcelOrdersService {
           : [];
     const opsEvent = [...o.events]
       .reverse()
-      .find((e) => ['closed', 'refund', 'resolve', 'admin-confirm'].includes(e.kind) && e.note?.trim());
-    const publicRow = Object.fromEntries(Object.keys(publicSelect).map((k) => [k, o[k as keyof ParcelOrder]]));
+      .find(
+        (e) =>
+          ['closed', 'refund', 'resolve', 'admin-confirm'].includes(e.kind) &&
+          e.note?.trim(),
+      );
+    const publicRow = Object.fromEntries(
+      Object.keys(publicSelect).map((k) => [k, o[k as keyof ParcelOrder]]),
+    );
     return {
       ...publicRow,
       urgent: o.tip > 0 || !!snap.urgent,
@@ -546,10 +742,14 @@ export class ParcelOrdersService {
       packageSizes: storedPackages.map((p) => p.size),
       actions,
       canAccept: !buyer && hallVisible ? roomAllowed : undefined,
-      servicePhone: financeVisible ? settingsOf(cfg).primaryContact || campus?.servicePhone || '' : undefined,
+      servicePhone: financeVisible
+        ? settingsOf(cfg).primaryContact || campus?.servicePhone || ''
+        : undefined,
       serviceQrcode: financeVisible ? campus?.serviceQrcode || '' : undefined,
       serviceKfUrl: financeVisible ? campus?.serviceKfUrl || '' : undefined,
-      serviceKfCorpId: financeVisible ? campus?.serviceKfCorpId || '' : undefined,
+      serviceKfCorpId: financeVisible
+        ? campus?.serviceKfCorpId || ''
+        : undefined,
       runnerInfo:
         buyer && runnerUser
           ? (() => {
@@ -565,29 +765,48 @@ export class ParcelOrdersService {
                     : '跑腿同学';
               return {
                 name: displayName,
-                phone: live ? runnerUser.verifiedPhone || runnerUser.phone || '' : '',
+                phone: live
+                  ? runnerUser.verifiedPhone || runnerUser.phone || ''
+                  : '',
               };
             })()
           : undefined,
       point: o.point,
-      pickupBy: o.pickupBy ?? (o.status === 'waiting' ? new Date(Date.now() + (snap.pickupMinutes ?? 45) * 60000) : null),
+      pickupBy:
+        o.pickupBy ??
+        (o.status === 'waiting'
+          ? new Date(Date.now() + (snap.pickupMinutes ?? 45) * 60000)
+          : null),
       ...(financeVisible
         ? {
             buyerId: buyer ? userId : undefined,
             runnerId: runner ? userId : undefined,
             contactMask: maskContactName(o.contactName),
-            packageSpecs: storedPackages.map(({ size, fee }) => ({ size, fee })),
+            packageSpecs: storedPackages.map(({ size, fee }) => ({
+              size,
+              fee,
+            })),
             settlement: runnerPosting,
             issueStatus: o.issueStatus,
             issueReason: o.issueReason,
-            adminReply: opsEvent ? { kind: opsEvent.kind, note: opsEvent.note, createdAt: opsEvent.createdAt } : undefined,
+            adminReply: opsEvent
+              ? {
+                  kind: opsEvent.kind,
+                  note: opsEvent.note,
+                  createdAt: opsEvent.createdAt,
+                }
+              : undefined,
             pickedAt: o.pickedAt,
             completedAt: o.completedAt,
             deliveredAt: o.deliveredAt,
             closedAt: o.closedAt,
             acceptedAt: o.acceptedAt,
             refunds,
-            events: o.events.map((e) => ({ kind: e.kind, note: e.note || '', createdAt: e.createdAt })),
+            events: o.events.map((e) => ({
+              kind: e.kind,
+              note: e.note || '',
+              createdAt: e.createdAt,
+            })),
           }
         : {}),
       ...(canReadAddress
@@ -622,7 +841,13 @@ export class ParcelOrdersService {
     };
   }
 
-  async mutate(campusId: string, userId: string, id: string, action: string, body: Input) {
+  async mutate(
+    campusId: string,
+    userId: string,
+    id: string,
+    action: string,
+    body: Input,
+  ) {
     const outcome = await this.db.$transaction(async (tx) => {
       const o = await lockedOrder(tx, id);
       const now = new Date();
@@ -634,16 +859,31 @@ export class ParcelOrdersService {
         requireThat(campusId === o.campusId, '请切换至订单校区接单');
         await lockKey(tx, 'runner:' + userId);
         await this.eligible(tx, userId, o);
-        requireThat(o.status === 'waiting' && !!o.acceptBy && o.acceptBy > now, '订单已被接走或已失效');
+        requireThat(
+          o.status === 'waiting' && !!o.acceptBy && o.acceptBy > now,
+          '订单已被接走或已失效',
+        );
         if (o.mode === 'room') {
           const perm = await this.permission(tx, userId, o.campusId);
-          requireThat(perm.allowed.has(o.buildingId), '送到寝室订单仅限同楼栋同学接单，请先完善本楼寝室地址');
+          requireThat(
+            perm.allowed.has(o.buildingId),
+            '送到寝室订单仅限同楼栋同学接单，请先完善本楼寝室地址',
+          );
           requireThat(body.canEnter === true, '请确认符合上楼条件');
         }
-        const pickupBy = new Date(now.getTime() + (snapshot(o).pickupMinutes ?? 45) * 60000);
+        const pickupBy = new Date(
+          now.getTime() + (snapshot(o).pickupMinutes ?? 45) * 60000,
+        );
         await tx.parcelOrder.update({
           where: { id },
-          data: { runnerId: userId, acceptedAt: now, pickupBy, status: 'accepted', codeFailures: 0, codeBlockedUntil: null },
+          data: {
+            runnerId: userId,
+            acceptedAt: now,
+            pickupBy,
+            status: 'accepted',
+            codeFailures: 0,
+            codeBlockedUntil: null,
+          },
         });
       } else if (action === 'cancel') {
         requireThat(buyer, '仅下单人可取消');
@@ -659,11 +899,24 @@ export class ParcelOrdersService {
           !o.pickedAt &&
           !!o.acceptedAt &&
           now.getTime() >= o.acceptedAt.getTime() + buyerInterventionMs(snap);
-        if (o.status === 'accepted' && !o.pickedAt && !withinGrace && !overdueForBuyer) {
+        if (
+          o.status === 'accepted' &&
+          !o.pickedAt &&
+          !withinGrace &&
+          !overdueForBuyer
+        ) {
           const mins = Math.round(buyerInterventionMs(snap) / 60000);
-          requireThat(false, `接单已超过3分钟，若超过${mins}分钟仍未取件可直接取消或退回大厅`);
+          requireThat(
+            false,
+            `接单已超过3分钟，若超过${mins}分钟仍未取件可直接取消或退回大厅`,
+          );
         }
-        requireThat(['waiting', 'pending_payment'].includes(o.status) || withinGrace || overdueForBuyer, '订单已取件，请反馈问题');
+        requireThat(
+          ['waiting', 'pending_payment'].includes(o.status) ||
+            withinGrace ||
+            overdueForBuyer,
+          '订单已取件，请反馈问题',
+        );
         const wasPaid = o.status !== 'pending_payment';
         const reason = overdueForBuyer
           ? '接单人超时未取件，消费者取消'
@@ -671,10 +924,18 @@ export class ParcelOrdersService {
             ? '接单3分钟内消费者取消'
             : '消费者取消';
         await this.close(tx, o, userId, reason);
-        return { kind: 'refund' as const, orderId: o.id, notifyStage: wasPaid ? ('closed' as const) : undefined, order: o };
+        return {
+          kind: 'refund' as const,
+          orderId: o.id,
+          notifyStage: wasPaid ? ('closed' as const) : undefined,
+          order: o,
+        };
       } else if (action === 'requeue') {
         requireThat(buyer, '仅下单人可强制退回大厅');
-        requireThat(o.status === 'accepted' && !o.pickedAt, '订单已取件，无法退回大厅');
+        requireThat(
+          o.status === 'accepted' && !o.pickedAt,
+          '订单已取件，无法退回大厅',
+        );
         const snap = snapshot(o);
         const waitMs = buyerInterventionMs(snap);
         requireThat(
@@ -682,8 +943,18 @@ export class ParcelOrdersService {
           `接单未满${Math.round(waitMs / 60000)}分钟，暂不可强制退回大厅`,
         );
         const prevRunnerId = o.runnerId;
-        const nextAcceptBy = new Date(Math.max(o.acceptBy?.getTime() ?? 0, now.getTime() + acceptWindowMs(snap)));
-        const nextExcluded = [...new Set([...(snap.excludedRunnerIds ?? []), ...(prevRunnerId ? [prevRunnerId] : [])])];
+        const nextAcceptBy = new Date(
+          Math.max(
+            o.acceptBy?.getTime() ?? 0,
+            now.getTime() + acceptWindowMs(snap),
+          ),
+        );
+        const nextExcluded = [
+          ...new Set([
+            ...(snap.excludedRunnerIds ?? []),
+            ...(prevRunnerId ? [prevRunnerId] : []),
+          ]),
+        ];
         await tx.parcelOrder.update({
           where: { id },
           data: {
@@ -694,7 +965,7 @@ export class ParcelOrdersService {
             acceptBy: nextAcceptBy,
             codeFailures: 0,
             codeBlockedUntil: null,
-            snapshot: { ...snap, excludedRunnerIds: nextExcluded } as unknown as Prisma.InputJsonValue,
+            snapshot: { ...snap, excludedRunnerIds: nextExcluded },
           },
         });
         await event(
@@ -704,25 +975,45 @@ export class ParcelOrdersService {
           'buyer-timeout-release',
           `接单超过${Math.round(waitMs / 60000)}分钟未取件，下单人已强制退回抢单大厅`,
         );
-        return { kind: 'progress' as const, stage: 'released' as const, order: o };
+        return {
+          kind: 'progress' as const,
+          stage: 'released' as const,
+          order: o,
+        };
       } else if (action === 'release') {
         requireThat(runner, '仅当前接单人可退回大厅');
-        requireThat(o.status === 'accepted' && !o.pickedAt, '已取件订单不可退回大厅');
+        requireThat(
+          o.status === 'accepted' && !o.pickedAt,
+          '已取件订单不可退回大厅',
+        );
         await lockKey(tx, 'runner:' + userId);
         const cnToday = new Date(now.getTime() + 8 * 3600000);
         cnToday.setUTCHours(0, 0, 0, 0);
         const dayStart = new Date(cnToday.getTime() - 8 * 3600000);
         const releasedToday = await tx.parcelEvent.count({
-          where: { actorId: userId, kind: 'release', createdAt: { gte: dayStart } },
+          where: {
+            actorId: userId,
+            kind: 'release',
+            createdAt: { gte: dayStart },
+          },
         });
         requireThat(
           releasedToday < RUNNER_DAILY_RELEASE_LIMIT,
           `今日主动退单已达上限（${RUNNER_DAILY_RELEASE_LIMIT}次），如有异常请反馈问题`,
         );
-        const reason = stringValue(body.reason, '退单原因', 200, true) || '跑腿员主动退回大厅';
+        const reason =
+          stringValue(body.reason, '退单原因', 200, true) ||
+          '跑腿员主动退回大厅';
         const snap = snapshot(o);
-        const nextAcceptBy = new Date(Math.max(o.acceptBy?.getTime() ?? 0, now.getTime() + acceptWindowMs(snap)));
-        const nextExcluded = [...new Set([...(snap.excludedRunnerIds ?? []), userId])];
+        const nextAcceptBy = new Date(
+          Math.max(
+            o.acceptBy?.getTime() ?? 0,
+            now.getTime() + acceptWindowMs(snap),
+          ),
+        );
+        const nextExcluded = [
+          ...new Set([...(snap.excludedRunnerIds ?? []), userId]),
+        ];
         await tx.parcelOrder.update({
           where: { id },
           data: {
@@ -733,129 +1024,243 @@ export class ParcelOrdersService {
             acceptBy: nextAcceptBy,
             codeFailures: 0,
             codeBlockedUntil: null,
-            snapshot: { ...snap, excludedRunnerIds: nextExcluded } as unknown as Prisma.InputJsonValue,
+            snapshot: { ...snap, excludedRunnerIds: nextExcluded },
           },
         });
         await event(tx, o, userId, 'release', reason);
-        return { kind: 'progress' as const, stage: 'released' as const, order: o };
+        return {
+          kind: 'progress' as const,
+          stage: 'released' as const,
+          order: o,
+        };
       } else if (action === 'correct') {
-        requireThat(buyer && ['pending_payment', 'waiting', 'accepted'].includes(o.status), '只能在取件前补正');
+        requireThat(
+          buyer &&
+            ['pending_payment', 'waiting', 'accepted'].includes(o.status),
+          '只能在取件前补正',
+        );
         const edits: Prisma.ParcelOrderUpdateInput = {};
         const snap = snapshot(o);
         const prevPackages: ParcelPackageItem[] =
           Array.isArray(snap.packages) && snap.packages.length
             ? snap.packages
             : [{ code: o.pickupCode, size: o.size as Size, fee: o.fee }];
-        const prevFields = Array.isArray(snap.pickupFields) && snap.pickupFields.length
-          ? snap.pickupFields
-          : [{ key: 'pickupCode', label: '取件码', value: o.pickupCode }];
+        const prevFields =
+          Array.isArray(snap.pickupFields) && snap.pickupFields.length
+            ? snap.pickupFields
+            : [{ key: 'pickupCode', label: '取件码', value: o.pickupCode }];
         let nextSnap: OrderSnapshot | null = null;
         if (Array.isArray(body.packageCodes) && body.packageCodes.length) {
-          requireThat(body.packageCodes.length === prevPackages.length, '包裹数量与原订单不一致');
+          requireThat(
+            body.packageCodes.length === prevPackages.length,
+            '包裹数量与原订单不一致',
+          );
           const nextPackages = prevPackages.map((pkg, idx) => ({
             ...pkg,
-            code: stringValue((body.packageCodes as unknown[])[idx], `包裹 #${idx + 1} 取件码`, 80),
+            code: stringValue(
+              (body.packageCodes as unknown[])[idx],
+              `包裹 #${idx + 1} 取件码`,
+              80,
+            ),
           }));
-          const joined = nextPackages.map((p) => p.code).filter(Boolean).join('、').slice(0, 180);
-          const nextFields = prevFields.map((f) => (f.key === 'pickupCode' ? { ...f, value: joined } : f));
+          const joined = nextPackages
+            .map((p) => p.code)
+            .filter(Boolean)
+            .join('、')
+            .slice(0, 180);
+          const nextFields = prevFields.map((f) =>
+            f.key === 'pickupCode' ? { ...f, value: joined } : f,
+          );
           edits.pickupCode = joined;
-          nextSnap = { ...snap, packages: nextPackages, pickupFields: nextFields };
-        } else if (body.pickupFields && typeof body.pickupFields === 'object' && !Array.isArray(body.pickupFields)) {
+          nextSnap = {
+            ...snap,
+            packages: nextPackages,
+            pickupFields: nextFields,
+          };
+        } else if (
+          body.pickupFields &&
+          typeof body.pickupFields === 'object' &&
+          !Array.isArray(body.pickupFields)
+        ) {
           const rawMap = body.pickupFields as Record<string, unknown>;
           const nextFields = prevFields.map((f) => ({
             ...f,
-            value: rawMap[f.key] != null ? stringValue(rawMap[f.key], f.label, 180, true) : f.value,
+            value:
+              rawMap[f.key] != null
+                ? stringValue(rawMap[f.key], f.label, 180, true)
+                : f.value,
           }));
-          const primary = nextFields.find((f) => f.key === 'pickupCode' && f.value)?.value || nextFields.find((f) => f.value)?.value;
+          const primary =
+            nextFields.find((f) => f.key === 'pickupCode' && f.value)?.value ||
+            nextFields.find((f) => f.value)?.value;
           if (primary != null) edits.pickupCode = primary;
           const nextPackages =
             prevPackages.length === 1 && primary != null
-              ? [{ ...prevPackages[0]!, code: primary.slice(0, 80) }]
+              ? [{ ...prevPackages[0], code: primary.slice(0, 80) }]
               : prevPackages;
-          nextSnap = { ...snap, packages: nextPackages, pickupFields: nextFields };
+          nextSnap = {
+            ...snap,
+            packages: nextPackages,
+            pickupFields: nextFields,
+          };
         } else if (body.pickupCode != null) {
           const nextCode = stringValue(body.pickupCode, '取件码');
           edits.pickupCode = nextCode;
-          const nextFields = prevFields.map((f) => (f.key === 'pickupCode' ? { ...f, value: nextCode } : f));
+          const nextFields = prevFields.map((f) =>
+            f.key === 'pickupCode' ? { ...f, value: nextCode } : f,
+          );
           const nextPackages =
-            prevPackages.length === 1 ? [{ ...prevPackages[0]!, code: nextCode.slice(0, 80) }] : prevPackages;
-          nextSnap = { ...snap, packages: nextPackages, pickupFields: nextFields };
+            prevPackages.length === 1
+              ? [{ ...prevPackages[0], code: nextCode.slice(0, 80) }]
+              : prevPackages;
+          nextSnap = {
+            ...snap,
+            packages: nextPackages,
+            pickupFields: nextFields,
+          };
         }
-        if (body.pickupName != null) edits.pickupName = stringValue(body.pickupName, '取件人姓名', 80);
-        if (body.pickupPhone != null) edits.pickupPhone = phone(body.pickupPhone, '取件电话');
-        if (body.contactName != null) edits.contactName = stringValue(body.contactName, '收货联系人', 80);
-        if (body.contactPhone != null) edits.contactPhone = phone(body.contactPhone, '收货电话');
+        if (body.pickupName != null)
+          edits.pickupName = stringValue(body.pickupName, '取件人姓名', 80);
+        if (body.pickupPhone != null)
+          edits.pickupPhone = phone(body.pickupPhone, '取件电话');
+        if (body.contactName != null)
+          edits.contactName = stringValue(body.contactName, '收货联系人', 80);
+        if (body.contactPhone != null)
+          edits.contactPhone = phone(body.contactPhone, '收货电话');
         if (body.pickupScreenshot) {
-          const newShot = await this.photo(tx, o, userId, 'screenshot', body.pickupScreenshot);
+          const newShot = await this.photo(
+            tx,
+            o,
+            userId,
+            'screenshot',
+            body.pickupScreenshot,
+          );
           edits.pickupScreenshot = newShot;
-          const prevShots = Array.isArray(snap.pickupScreenshots) && snap.pickupScreenshots.length
-            ? snap.pickupScreenshots
-            : o.pickupScreenshot
-              ? [o.pickupScreenshot]
-              : [];
+          const prevShots =
+            Array.isArray(snap.pickupScreenshots) &&
+            snap.pickupScreenshots.length
+              ? snap.pickupScreenshots
+              : o.pickupScreenshot
+                ? [o.pickupScreenshot]
+                : [];
           const nextShots = [...new Set([...prevShots, newShot])].slice(-10);
           nextSnap = { ...(nextSnap ?? snap), pickupScreenshots: nextShots };
         }
-        if (nextSnap) edits.snapshot = nextSnap as unknown as Prisma.InputJsonValue;
+        if (nextSnap) edits.snapshot = nextSnap;
         requireThat(Object.keys(edits).length, '请填写补正信息');
         await tx.parcelOrder.update({ where: { id }, data: edits });
       } else if (action === 'pickup' || action === 'deliver') {
         requireThat(runner, '仅当前接单人可操作');
         const picking = action === 'pickup';
-        if (picking ? !!o.pickedAt : o.deliveredAt && o.status !== 'delivering') return;
-        requireThat(o.status === (picking ? 'accepted' : 'delivering'), '订单状态已变化');
+        if (picking ? !!o.pickedAt : o.deliveredAt && o.status !== 'delivering')
+          return;
+        requireThat(
+          o.status === (picking ? 'accepted' : 'delivering'),
+          '订单状态已变化',
+        );
         if (picking && Array.isArray(body.photos)) {
           const snap = snapshot(o);
-          const pkgs = Array.isArray(snap.packages) && snap.packages.length ? snap.packages : [{ code: o.pickupCode, size: o.size as Size, fee: o.fee }];
+          const pkgs =
+            Array.isArray(snap.packages) && snap.packages.length
+              ? snap.packages
+              : [{ code: o.pickupCode, size: o.size as Size, fee: o.fee }];
           const rawPhotos = body.photos as Array<Record<string, unknown>>;
           const perPackageOverviewMode = rawPhotos.some(
-            (item) => item?.kind === 'overview' && typeof item?.packageIndex === 'number',
+            (item) =>
+              item?.kind === 'overview' &&
+              typeof item?.packageIndex === 'number',
           );
           if (perPackageOverviewMode) {
-            requireThat(rawPhotos.length >= pkgs.length * 2, `每件包裹均需拍摄面单照和全景照（共 ${pkgs.length * 2} 张）`);
+            requireThat(
+              rawPhotos.length >= pkgs.length * 2,
+              `每件包裹均需拍摄面单照和全景照（共 ${pkgs.length * 2} 张）`,
+            );
           } else {
-            requireThat(rawPhotos.length >= pkgs.length + 1, `请拍摄 1 张包裹全景图及全部 ${pkgs.length} 件快递面单照`);
+            requireThat(
+              rawPhotos.length >= pkgs.length + 1,
+              `请拍摄 1 张包裹全景图及全部 ${pkgs.length} 件快递面单照`,
+            );
           }
           const verified: PickupPhotoItem[] = [];
           const seenWaybill = new Set<number>();
           const seenOverview = new Set<number>();
           let overviewId = '';
           for (const item of rawPhotos) {
-            const kind = item?.kind === 'waybill' ? 'waybill' : item?.kind === 'overview' ? 'overview' : '';
-            requireThat(kind === 'waybill' || kind === 'overview', '照片类型不正确');
-            const photoId = await this.photo(tx, o, userId, 'pickup', item?.photoId);
+            const kind =
+              item?.kind === 'waybill'
+                ? 'waybill'
+                : item?.kind === 'overview'
+                  ? 'overview'
+                  : '';
+            requireThat(
+              kind === 'waybill' || kind === 'overview',
+              '照片类型不正确',
+            );
+            const photoId = await this.photo(
+              tx,
+              o,
+              userId,
+              'pickup',
+              item?.photoId,
+            );
             if (kind === 'overview') {
               if (!overviewId) overviewId = photoId;
-              if (typeof item?.packageIndex === 'number' && Number.isInteger(item.packageIndex)) {
+              if (
+                typeof item?.packageIndex === 'number' &&
+                Number.isInteger(item.packageIndex)
+              ) {
                 const idx = item.packageIndex;
-                requireThat(idx >= 0 && idx < pkgs.length, '全景图对应包裹编号不正确');
+                requireThat(
+                  idx >= 0 && idx < pkgs.length,
+                  '全景图对应包裹编号不正确',
+                );
                 seenOverview.add(idx);
                 verified.push({
                   kind: 'overview',
                   photoId,
                   packageIndex: idx,
-                  label: pkgs.length > 1 ? `包裹 ${idx + 1} 全景图` : '包裹全景图',
+                  label:
+                    pkgs.length > 1 ? `包裹 ${idx + 1} 全景图` : '包裹全景图',
                 });
               } else {
-                verified.push({ kind: 'overview', photoId, label: '包裹全景图' });
+                verified.push({
+                  kind: 'overview',
+                  photoId,
+                  label: '包裹全景图',
+                });
               }
             } else {
-              const idx = typeof item?.packageIndex === 'number' && Number.isInteger(item.packageIndex) ? item.packageIndex : -1;
-              requireThat(idx >= 0 && idx < pkgs.length, '面单对应包裹编号不正确');
+              const idx =
+                typeof item?.packageIndex === 'number' &&
+                Number.isInteger(item.packageIndex)
+                  ? item.packageIndex
+                  : -1;
+              requireThat(
+                idx >= 0 && idx < pkgs.length,
+                '面单对应包裹编号不正确',
+              );
               seenWaybill.add(idx);
               const code = pkgs[idx]?.code;
               verified.push({
                 kind: 'waybill',
                 photoId,
                 packageIndex: idx,
-                label: code ? `包裹 ${idx + 1} 面单（${code}）` : `包裹 ${idx + 1} 面单`,
+                label: code
+                  ? `包裹 ${idx + 1} 面单（${code}）`
+                  : `包裹 ${idx + 1} 面单`,
               });
             }
           }
           requireThat(!!overviewId, '请拍摄包裹全景图');
-          requireThat(seenWaybill.size === pkgs.length, `每件包裹的面单均须拍照（还缺 ${pkgs.length - seenWaybill.size} 件）`);
+          requireThat(
+            seenWaybill.size === pkgs.length,
+            `每件包裹的面单均须拍照（还缺 ${pkgs.length - seenWaybill.size} 件）`,
+          );
           if (perPackageOverviewMode) {
-            requireThat(seenOverview.size === pkgs.length, `每件包裹的全景图均须拍照（还缺 ${pkgs.length - seenOverview.size} 件）`);
+            requireThat(
+              seenOverview.size === pkgs.length,
+              `每件包裹的全景图均须拍照（还缺 ${pkgs.length - seenOverview.size} 件）`,
+            );
           }
           await tx.parcelOrder.update({
             where: { id },
@@ -864,15 +1269,26 @@ export class ParcelOrdersService {
               pickedAt: now,
               pickupPhoto: overviewId,
               custodianId: userId,
-              snapshot: { ...snap, pickupPhotos: verified } as unknown as Prisma.InputJsonValue,
+              snapshot: { ...snap, pickupPhotos: verified },
             },
           });
         } else {
-          const photo = await this.photo(tx, o, userId, picking ? 'pickup' : 'delivery', body.photo);
+          const photo = await this.photo(
+            tx,
+            o,
+            userId,
+            picking ? 'pickup' : 'delivery',
+            body.photo,
+          );
           await tx.parcelOrder.update({
             where: { id },
             data: picking
-              ? { status: 'delivering', pickedAt: now, pickupPhoto: photo, custodianId: userId }
+              ? {
+                  status: 'delivering',
+                  pickedAt: now,
+                  pickupPhoto: photo,
+                  custodianId: userId,
+                }
               : { status: 'delivered', deliveredAt: now, deliveryPhoto: photo },
           });
         }
@@ -881,27 +1297,42 @@ export class ParcelOrdersService {
         if (o.status === 'completed') return;
         requireThat(hasCurrentDelivery(o), '请先实际交付并记录凭证');
         if (action === 'verify') {
-          requireThat(!o.codeBlockedUntil || o.codeBlockedUntil <= now, '尝试过多，请稍后再试');
+          requireThat(
+            !o.codeBlockedUntil || o.codeBlockedUntil <= now,
+            '尝试过多，请稍后再试',
+          );
           if (o.receiptCode !== body.code) {
             await tx.parcelOrder.update({
               where: { id },
               data: {
                 codeFailures: { increment: 1 },
-                codeBlockedUntil: (o.codeFailures + 1) % 5 === 0 ? new Date(Date.now() + 600000) : null,
+                codeBlockedUntil:
+                  (o.codeFailures + 1) % 5 === 0
+                    ? new Date(Date.now() + 600000)
+                    : null,
               },
             });
             return '收货码不正确';
           }
         }
         await this.complete(tx, o, userId, action);
-        return { kind: 'progress' as const, stage: 'completed' as const, order: o };
+        return {
+          kind: 'progress' as const,
+          stage: 'completed' as const,
+          order: o,
+        };
       } else if (action === 'report') {
         requireThat(buyer || runner, '无权反馈此单');
         const reason = stringValue(body.reason, '异常原因', 1000);
-        if (body.photo) await this.photo(tx, o, userId, 'exception', body.photo);
+        if (body.photo)
+          await this.photo(tx, o, userId, 'exception', body.photo);
         await tx.parcelOrder.update({
           where: { id },
-          data: { issueStatus: 'open', issueAt: o.issueAt ?? now, issueReason: reason },
+          data: {
+            issueStatus: 'open',
+            issueAt: o.issueAt ?? now,
+            issueReason: reason,
+          },
         });
         await this.finance.hold(tx, o, reason);
         await event(tx, o, userId, 'report', reason);
@@ -911,16 +1342,32 @@ export class ParcelOrdersService {
       }
 
       await event(tx, o, userId, action);
-      if (action === 'accept') return { kind: 'progress' as const, stage: 'accepted' as const, order: o };
-      if (action === 'pickup') return { kind: 'progress' as const, stage: 'picked_up' as const, order: o };
-      if (action === 'deliver') return { kind: 'progress' as const, stage: 'delivered' as const, order: o };
+      if (action === 'accept')
+        return {
+          kind: 'progress' as const,
+          stage: 'accepted' as const,
+          order: o,
+        };
+      if (action === 'pickup')
+        return {
+          kind: 'progress' as const,
+          stage: 'picked_up' as const,
+          order: o,
+        };
+      if (action === 'deliver')
+        return {
+          kind: 'progress' as const,
+          stage: 'delivered' as const,
+          order: o,
+        };
       return;
     });
 
     if (typeof outcome === 'string') requireThat(false, outcome);
     if (outcome?.kind === 'refund') {
       void this.finance.triggerRefunds(outcome.orderId);
-      if (outcome.notifyStage) this.notifyProgress(outcome.order, outcome.notifyStage);
+      if (outcome.notifyStage)
+        this.notifyProgress(outcome.order, outcome.notifyStage);
     } else if (outcome?.kind === 'progress') {
       this.notifyProgress(outcome.order, outcome.stage);
     }
@@ -928,8 +1375,25 @@ export class ParcelOrdersService {
   }
 
   notifyProgress(
-    o: Pick<ParcelOrder, 'id' | 'campusId' | 'buyerId' | 'stationName' | 'buildingName' | 'fee' | 'discount'>,
-    stage: 'accepted' | 'picked_up' | 'delivered' | 'completed' | 'released' | 'closed' | 'refunded' | 'resolved',
+    o: Pick<
+      ParcelOrder,
+      | 'id'
+      | 'campusId'
+      | 'buyerId'
+      | 'stationName'
+      | 'buildingName'
+      | 'fee'
+      | 'discount'
+    >,
+    stage:
+      | 'accepted'
+      | 'picked_up'
+      | 'delivered'
+      | 'completed'
+      | 'released'
+      | 'closed'
+      | 'refunded'
+      | 'resolved',
   ) {
     if (!this.notifications) return;
     void this.notifications
@@ -949,7 +1413,10 @@ export class ParcelOrdersService {
   }
 
   notifyRunnerAssigned(
-    o: Pick<ParcelOrder, 'id' | 'campusId' | 'stationName' | 'buildingName' | 'reward'>,
+    o: Pick<
+      ParcelOrder,
+      'id' | 'campusId' | 'stationName' | 'buildingName' | 'reward'
+    >,
     runnerId: string,
   ) {
     if (!this.notifications) return;
@@ -967,14 +1434,28 @@ export class ParcelOrdersService {
       .catch(() => undefined);
   }
 
-  async photo(tx: Tx, o: ParcelOrder, actorId: string, stage: string, value: unknown) {
+  async photo(
+    tx: Tx,
+    o: ParcelOrder,
+    actorId: string,
+    stage: string,
+    value: unknown,
+  ) {
     const id = stringValue(value, '照片标识');
-    const found = await tx.parcelPhoto.findFirst({ where: { id, orderId: o.id, actorId, stage } });
+    const found = await tx.parcelPhoto.findFirst({
+      where: { id, orderId: o.id, actorId, stage },
+    });
     requireThat(found, '请先成功上传本单现场照片');
     return id;
   }
 
-  async complete(tx: Tx, o: ParcelOrder, actorId: string, kind: string, note = '') {
+  async complete(
+    tx: Tx,
+    o: ParcelOrder,
+    actorId: string,
+    kind: string,
+    note = '',
+  ) {
     const updated = await tx.parcelOrder.update({
       where: { id: o.id },
       data: { status: 'completed', completedAt: new Date(), custodianId: null },

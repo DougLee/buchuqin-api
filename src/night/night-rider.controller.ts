@@ -21,7 +21,10 @@ import { ok, type ApiResponse } from '../common/api-response';
 import { NightRiderService } from './night-rider.service';
 import { NightInventoryService } from './night-inventory.service';
 import { NightOpeningService } from './night-opening.service';
-import { NightCampusEnabledGuard, NightRiderAccessGuard } from './night-campus-enabled.guard';
+import {
+  NightCampusEnabledGuard,
+  NightRiderAccessGuard,
+} from './night-campus-enabled.guard';
 import {
   NightOpeningDto,
   NightShelfDto,
@@ -58,11 +61,18 @@ export class NightRiderController {
   }
 
   @Get('night/opening-requests')
-  async openingRequests(@Req() r: AuthRequest) { return ok(await this.opening!.listStaff(this.auth(r))); }
+  async openingRequests(@Req() r: AuthRequest) {
+    return ok(await this.opening!.listStaff(this.auth(r)));
+  }
 
   @Post('night/opening-requests')
   @UseGuards(NightCampusEnabledGuard)
-  async requestOpening(@Req() r: AuthRequest, @Body() body: NightOpeningDto) { return ok(await this.opening!.request(this.auth(r), body), '营业申请已提交，等待校区审核'); }
+  async requestOpening(@Req() r: AuthRequest, @Body() body: NightOpeningDto) {
+    return ok(
+      await this.opening!.request(this.auth(r), body),
+      '营业申请已提交，等待校区审核',
+    );
+  }
 
   /* ---------- 押金 ---------- */
 
@@ -75,7 +85,11 @@ export class NightRiderController {
 
   @Get('night/deposit')
   @ApiOperation({ summary: '押金详情（余额+流水）' })
-  async depositDetail(@Req() r: AuthRequest, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
+  async depositDetail(
+    @Req() r: AuthRequest,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+  ) {
     return ok(await this.service.depositDetail(this.auth(r), page, pageSize));
   }
 
@@ -159,10 +173,16 @@ export class NightRiderController {
   }
 
   @Get('night/inventory/reports')
-  async inventoryReports(@Req() r: AuthRequest, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
+  async inventoryReports(
+    @Req() r: AuthRequest,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+  ) {
     const staffId = this.auth(r),
       store = await this.inventory.myStore(staffId);
-    return ok(await this.inventory.reportsPage(store.id, staffId, page, pageSize));
+    return ok(
+      await this.inventory.reportsPage(store.id, staffId, page, pageSize),
+    );
   }
 
   @Post('night/inventory/reports')
@@ -200,7 +220,14 @@ export class NightRiderController {
     @Query('pageSize') pageSize?: string,
   ) {
     const store = await this.inventory.myStore(this.auth(r));
-    return ok(await this.inventory.transactionsPage(store.id, productId, page, pageSize));
+    return ok(
+      await this.inventory.transactionsPage(
+        store.id,
+        productId,
+        page,
+        pageSize,
+      ),
+    );
   }
 
   // night/dashboard 已迁 NightRiderBadgeController（同路径）：首页角标轮询
@@ -210,8 +237,19 @@ export class NightRiderController {
   @Put('night/store/:id/delivery-threshold')
   @UseGuards(NightCampusEnabledGuard)
   @ApiOperation({ summary: '设置本楼夜宵起送价（分）' })
-  async setDeliveryThreshold(@Req() r: AuthRequest, @Param('id') storeId: string, @Body() d: NightDeliveryThresholdDto) {
-    return ok(await this.service.setDeliveryThreshold(this.auth(r), r.user.campusId, storeId, d.nightDeliveryThreshold));
+  async setDeliveryThreshold(
+    @Req() r: AuthRequest,
+    @Param('id') storeId: string,
+    @Body() d: NightDeliveryThresholdDto,
+  ) {
+    return ok(
+      await this.service.setDeliveryThreshold(
+        this.auth(r),
+        r.user.campusId,
+        storeId,
+        d.nightDeliveryThreshold,
+      ),
+    );
   }
 
   @Post('night/store/open')
@@ -246,27 +284,43 @@ export class NightRiderController {
 
   @Get('night/aftersales/summary')
   @ApiOperation({ summary: '待处理售后数（夜宵经营入口角标）' })
-  async aftersalesSummary(@Req() r: AuthRequest): Promise<ApiResponse<unknown>> {
+  async aftersalesSummary(
+    @Req() r: AuthRequest,
+  ): Promise<ApiResponse<unknown>> {
     return ok(await this.service.aftersalesSummary(this.auth(r)));
   }
 
   @Get('night/aftersales')
-  @ApiOperation({ summary: '售后列表（scope=pending 待处理 / handled 已处理）' })
+  @ApiOperation({
+    summary: '售后列表（scope=pending 待处理 / handled 已处理）',
+  })
   async aftersales(
     @Req() r: AuthRequest,
     @Query('scope') scope?: string,
   ): Promise<ApiResponse<unknown>> {
-    return ok(await this.service.aftersales(this.auth(r), scope === 'handled' ? 'handled' : 'pending'));
+    return ok(
+      await this.service.aftersales(
+        this.auth(r),
+        scope === 'handled' ? 'handled' : 'pending',
+      ),
+    );
   }
 
   @Post('night/aftersales/:id/approve')
-  @ApiOperation({ summary: '同意售后退款（仅正式楼长；走现有退款机，不自动回库）' })
+  @ApiOperation({
+    summary: '同意售后退款（仅正式楼长；走现有退款机，不自动回库）',
+  })
   async approveAfterSale(
     @Req() r: AuthRequest,
     @Param('id') id: string,
   ): Promise<ApiResponse<unknown>> {
     const res = await this.service.approveAfterSale(this.auth(r), id);
-    return ok(res, res.afterSaleStatus === 'resolved' ? '已同意并退款成功' : '已同意退款，原路退回中');
+    return ok(
+      res,
+      res.afterSaleStatus === 'resolved'
+        ? '已同意并退款成功'
+        : '已同意退款，原路退回中',
+    );
   }
 
   @Post('night/aftersales/:id/reject')
@@ -276,7 +330,10 @@ export class NightRiderController {
     @Param('id') id: string,
     @Body() body: NightReasonDto,
   ): Promise<ApiResponse<unknown>> {
-    return ok(await this.service.rejectAfterSale(this.auth(r), id, body.reason), '已拒绝');
+    return ok(
+      await this.service.rejectAfterSale(this.auth(r), id, body.reason),
+      '已拒绝',
+    );
   }
 
   @Post('night/aftersales/:id/escalate')
@@ -285,7 +342,10 @@ export class NightRiderController {
     @Req() r: AuthRequest,
     @Param('id') id: string,
   ): Promise<ApiResponse<unknown>> {
-    return ok(await this.service.escalateAfterSale(this.auth(r), id), '已转交平台处理');
+    return ok(
+      await this.service.escalateAfterSale(this.auth(r), id),
+      '已转交平台处理',
+    );
   }
 
   /* ---------- 商品 ---------- */
@@ -376,8 +436,21 @@ export class NightRiderController {
 
   @Get('night/income')
   @ApiOperation({ summary: '收入（佣金/配送费两列流水+汇总+押金余额）' })
-  async income(@Req() r: AuthRequest, @Query('month') month?: string, @Query('status') status?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
-    return ok(await this.service.income(this.auth(r), { month, status, page, pageSize }));
+  async income(
+    @Req() r: AuthRequest,
+    @Query('month') month?: string,
+    @Query('status') status?: string,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+  ) {
+    return ok(
+      await this.service.income(this.auth(r), {
+        month,
+        status,
+        page,
+        pageSize,
+      }),
+    );
   }
 
   @Get('night/orders/:id/earning')

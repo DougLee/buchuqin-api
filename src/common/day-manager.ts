@@ -12,7 +12,9 @@ export function dayManagerForBuilding(
     campusId,
     dayDuty: true,
     status: { not: 'deleted' },
-    role: includeInterns ? { in: ['building-manager', 'intern-building-manager'] } : 'building-manager',
+    role: includeInterns
+      ? { in: ['building-manager', 'intern-building-manager'] }
+      : 'building-manager',
     ...(buildingId ? { buildingId } : { building: buildingName! }),
   };
 }

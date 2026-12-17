@@ -2,7 +2,12 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
-import { ParcelOrdersService, event, hasCurrentDelivery, lockedOrder } from './parcel-orders.service';
+import {
+  ParcelOrdersService,
+  event,
+  hasCurrentDelivery,
+  lockedOrder,
+} from './parcel-orders.service';
 import {
   acceptWindowMs,
   activeStatuses,
@@ -16,7 +21,10 @@ import {
 @Injectable()
 export class ParcelTimeoutService {
   private readonly log = new Logger(ParcelTimeoutService.name);
-  constructor(readonly db: PrismaService, readonly orders: ParcelOrdersService) {}
+  constructor(
+    readonly db: PrismaService,
+    readonly orders: ParcelOrdersService,
+  ) {}
 
   private async expirePayments(now: Date, campusId?: string) {
     const unpaid = await this.db.$queryRaw<{ id: string }[]>`
@@ -34,7 +42,9 @@ export class ParcelTimeoutService {
         await this.db.$transaction(async (tx) => {
           const o = await lockedOrder(tx, id);
           if (o.status !== 'pending_payment' || o.payBy > now) return;
-          const unknown = await tx.parcelTrade.count({ where: { orderId: id, kind: 'base', status: 'pending' } });
+          const unknown = await tx.parcelTrade.count({
+            where: { orderId: id, kind: 'base', status: 'pending' },
+          });
           if (!unknown) await this.orders.close(tx, o, 'system', '未支付超时');
         });
       } catch (error) {
@@ -47,7 +57,10 @@ export class ParcelTimeoutService {
   async sweep(campusId?: string) {
     const now = new Date();
     await this.autoAssignDedicated(now, campusId);
-    await Promise.all([this.expirePayments(now, campusId), this.sweepFulfilment(now, campusId)]);
+    await Promise.all([
+      this.expirePayments(now, campusId),
+      this.sweepFulfilment(now, campusId),
+    ]);
   }
 
   /** 大厅等待超过 autoAssignMinutes 后，自动派给校区配置的专职跑腿员（支持楼下与寝室单、负载均衡、避开曾释放本单的同人）。 */
@@ -58,7 +71,9 @@ export class ParcelTimeoutService {
     for (const cfg of configs) {
       const s = normalizeSettings(settingsOf(cfg));
       const waitMins = s.autoAssignMinutes ?? 0;
-      const runners = (s.dedicatedRunners ?? []).filter((r) => r.enabled !== false && !!r.userId);
+      const runners = (s.dedicatedRunners ?? []).filter(
+        (r) => r.enabled !== false && !!r.userId,
+      );
       if (waitMins <= 0 || !runners.length) continue;
 
       const cutoff = new Date(now.getTime() - waitMins * 60000);
@@ -79,40 +94,74 @@ export class ParcelTimeoutService {
         where: { campusId: cfg.campusId },
         select: { id: true, gender: true },
       });
-      const buildingGenderMap = new Map(buildingRows.map((b) => [b.id, b.gender || 'mixed']));
-      const anyRunnerHasGender = runners.some((r) => r.gender === 'male' || r.gender === 'female');
+      const buildingGenderMap = new Map(
+        buildingRows.map((b) => [b.id, b.gender || 'mixed']),
+      );
+      const anyRunnerHasGender = runners.some(
+        (r) => r.gender === 'male' || r.gender === 'female',
+      );
 
       for (const { id } of due) {
         try {
           const outcome = await this.db.$transaction(async (tx) => {
             const o = await lockedOrder(tx, id);
             const ts = new Date();
-            if (o.status !== 'waiting' || !o.effectiveAt || o.effectiveAt > cutoff || !o.acceptBy || o.acceptBy <= ts) {
+            if (
+              o.status !== 'waiting' ||
+              !o.effectiveAt ||
+              o.effectiveAt > cutoff ||
+              !o.acceptBy ||
+              o.acceptBy <= ts
+            ) {
               return null;
             }
             const priorEvents = await tx.parcelEvent.findMany({
               where: {
                 orderId: id,
-                kind: { in: ['release', 'pickup-timeout-release', 'buyer-timeout-release', 'auto-assign'] },
+                kind: {
+                  in: [
+                    'release',
+                    'pickup-timeout-release',
+                    'buyer-timeout-release',
+                    'auto-assign',
+                  ],
+                },
               },
               select: { actorId: true, kind: true, createdAt: true },
               orderBy: { createdAt: 'desc' },
             });
             // If order was released back to hall recently, respect a fresh wait window from the release time
-            const lastRelease = priorEvents.find((e) => e.kind !== 'auto-assign');
-            if (lastRelease && ts.getTime() - lastRelease.createdAt.getTime() < waitMins * 60000) {
+            const lastRelease = priorEvents.find(
+              (e) => e.kind !== 'auto-assign',
+            );
+            if (
+              lastRelease &&
+              ts.getTime() - lastRelease.createdAt.getTime() < waitMins * 60000
+            ) {
               return null;
             }
             const snap = o.snapshot as unknown as OrderSnapshot;
             const excluded = new Set([
-              ...(Array.isArray(snap.excludedRunnerIds) ? snap.excludedRunnerIds : []),
-              ...priorEvents.filter((e) => e.kind === 'release' && e.actorId && e.actorId !== 'system').map((e) => e.actorId),
+              ...(Array.isArray(snap.excludedRunnerIds)
+                ? snap.excludedRunnerIds
+                : []),
+              ...priorEvents
+                .filter(
+                  (e) =>
+                    e.kind === 'release' && e.actorId && e.actorId !== 'system',
+                )
+                .map((e) => e.actorId),
             ]);
             const bGender = buildingGenderMap.get(o.buildingId) || 'mixed';
             const candidates = runners.filter((r) => {
-              if (!r.userId || r.userId === o.buyerId || excluded.has(r.userId)) return false;
+              if (!r.userId || r.userId === o.buyerId || excluded.has(r.userId))
+                return false;
               // 专职人员若分配了楼栋，则仅可接这些楼栋的送到寝室订单
-              if (o.mode === 'room' && r.buildingIds?.length && !r.buildingIds.includes(o.buildingId)) {
+              if (
+                o.mode === 'room' &&
+                r.buildingIds?.length &&
+                !r.buildingIds.includes(o.buildingId)
+              ) {
                 return false;
               }
               // 按楼栋性别匹配专职人员性别（男栋→男专职，女栋→女专职，混合栋不限）
@@ -136,18 +185,30 @@ export class ParcelTimeoutService {
 
             const loadGroups = await tx.parcelOrder.groupBy({
               by: ['runnerId'],
-              where: { runnerId: { in: eligible.map((c) => c.userId!) }, status: { in: activeStatuses } },
+              where: {
+                runnerId: { in: eligible.map((c) => c.userId!) },
+                status: { in: activeStatuses },
+              },
               _count: { _all: true },
             });
-            const loadMap = new Map(loadGroups.map((g) => [g.runnerId || '', g._count._all]));
+            const loadMap = new Map(
+              loadGroups.map((g) => [g.runnerId || '', g._count._all]),
+            );
             const maxConcurrent = s.limit ?? 5;
-            const underLimit = eligible.filter((c) => (loadMap.get(c.userId!) ?? 0) < maxConcurrent);
+            const underLimit = eligible.filter(
+              (c) => (loadMap.get(c.userId!) ?? 0) < maxConcurrent,
+            );
             if (!underLimit.length) return null;
             const chosen = underLimit
               .slice()
-              .sort((a, b) => (loadMap.get(a.userId!) ?? 0) - (loadMap.get(b.userId!) ?? 0))[0]!;
+              .sort(
+                (a, b) =>
+                  (loadMap.get(a.userId!) ?? 0) - (loadMap.get(b.userId!) ?? 0),
+              )[0];
 
-            const pickupBy = new Date(ts.getTime() + (snap.pickupMinutes ?? 45) * 60000);
+            const pickupBy = new Date(
+              ts.getTime() + (snap.pickupMinutes ?? 45) * 60000,
+            );
             const updated = await tx.parcelOrder.update({
               where: { id },
               data: {
@@ -173,7 +234,9 @@ export class ParcelTimeoutService {
             this.orders.notifyRunnerAssigned(outcome.order, outcome.runnerId);
           }
         } catch (error) {
-          this.log.warn('跑腿专职自动派单失败 ' + id + ' ' + (error as Error).message);
+          this.log.warn(
+            '跑腿专职自动派单失败 ' + id + ' ' + (error as Error).message,
+          );
         }
       }
     }
@@ -206,17 +269,39 @@ export class ParcelTimeoutService {
             await this.orders.close(tx, o, 'system', '无人接单超时');
             return { refunded: true, stage: 'closed' as const, order: o };
           }
-          if (o.status === 'delivered' && o.issueStatus !== 'open' && o.deliveredAt && +ts - +o.deliveredAt >= AUTO_CONFIRM_MS && hasCurrentDelivery(o)) {
-            await this.orders.complete(tx, o, 'system', 'auto-confirm', '送达满24小时无异议自动确认收货');
+          if (
+            o.status === 'delivered' &&
+            o.issueStatus !== 'open' &&
+            o.deliveredAt &&
+            +ts - +o.deliveredAt >= AUTO_CONFIRM_MS &&
+            hasCurrentDelivery(o)
+          ) {
+            await this.orders.complete(
+              tx,
+              o,
+              'system',
+              'auto-confirm',
+              '送达满24小时无异议自动确认收货',
+            );
             return { refunded: false, stage: 'completed' as const, order: o };
           }
-          if (o.status === 'accepted' && !o.pickedAt && o.pickupBy && o.pickupBy <= ts) {
+          if (
+            o.status === 'accepted' &&
+            !o.pickedAt &&
+            o.pickupBy &&
+            o.pickupBy <= ts
+          ) {
             const timeoutCount = await tx.parcelEvent.count({
               where: { orderId: id, kind: 'pickup-timeout-release' },
             });
             if (timeoutCount < MAX_TIMEOUT_RELEASES) {
               const snap = o.snapshot as unknown as OrderSnapshot;
-              const nextExcluded = [...new Set([...(snap.excludedRunnerIds ?? []), ...(o.runnerId ? [o.runnerId] : [])])];
+              const nextExcluded = [
+                ...new Set([
+                  ...(snap.excludedRunnerIds ?? []),
+                  ...(o.runnerId ? [o.runnerId] : []),
+                ]),
+              ];
               await tx.parcelOrder.update({
                 where: { id },
                 data: {
@@ -227,13 +312,24 @@ export class ParcelTimeoutService {
                   acceptBy: new Date(ts.getTime() + acceptWindowMs(snap)),
                   codeFailures: 0,
                   codeBlockedUntil: null,
-                  snapshot: { ...snap, excludedRunnerIds: nextExcluded } as unknown as Prisma.InputJsonValue,
+                  snapshot: { ...snap, excludedRunnerIds: nextExcluded },
                 },
               });
-              await event(tx, o, 'system', 'pickup-timeout-release', '原接单人超时未取件，已自动退回抢单大厅');
+              await event(
+                tx,
+                o,
+                'system',
+                'pickup-timeout-release',
+                '原接单人超时未取件，已自动退回抢单大厅',
+              );
               return { refunded: false, stage: 'released' as const, order: o };
             }
-            await this.orders.close(tx, o, 'system', '多次取件超时，已自动关闭并全额退款');
+            await this.orders.close(
+              tx,
+              o,
+              'system',
+              '多次取件超时，已自动关闭并全额退款',
+            );
             return { refunded: true, stage: 'closed' as const, order: o };
           }
           return null;

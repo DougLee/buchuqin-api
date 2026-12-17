@@ -1,5 +1,14 @@
-import { lockManagerAssignments, setNightStoreManager, withDepositReview } from './night-store-assignment';
-import { assertNightEnabled, nightAccess, hasCampusNightHistory, isNightHistoryOperation } from '../common/night-access';
+import {
+  lockManagerAssignments,
+  setNightStoreManager,
+  withDepositReview,
+} from './night-store-assignment';
+import {
+  assertNightEnabled,
+  nightAccess,
+  hasCampusNightHistory,
+  isNightHistoryOperation,
+} from '../common/night-access';
 import {
   BadRequestException,
   ForbiddenException,
@@ -39,7 +48,9 @@ function validateCatalogSalePrice(
   price = product.price,
 ) {
   if (product.nightImportedFromCampus && status === 'on-sale' && price < 1)
-    throw new BadRequestException(`「${product.name}」请先填写大于 0 的夜宵售价`);
+    throw new BadRequestException(
+      `「${product.name}」请先填写大于 0 的夜宵售价`,
+    );
 }
 
 /**
@@ -54,7 +65,11 @@ export class NightAdminService {
   async assertAccess(campusId: string, method: string, path: string) {
     if (!campusId) throw new BadRequestException('请先选择校区');
     if ((await nightAccess(this.db, campusId)).enabled) return;
-    if (isNightHistoryOperation(method, path) && await hasCampusNightHistory(this.db, campusId)) return;
+    if (
+      isNightHistoryOperation(method, path) &&
+      (await hasCampusNightHistory(this.db, campusId))
+    )
+      return;
     throw new ForbiddenException('本校区未开通夜宵服务');
   }
 
@@ -116,13 +131,29 @@ export class NightAdminService {
       throw new BadRequestException('楼栋不属于该校区');
     const store = await this.db.$transaction(async (tx) => {
       await lockManagerAssignments(tx);
-      if (await tx.nightStore.findUnique({ where: { buildingId: body.buildingId } }))
+      if (
+        await tx.nightStore.findUnique({
+          where: { buildingId: body.buildingId },
+        })
+      )
         throw new BadRequestException('该楼栋已存在夜宵店');
       const created = await tx.nightStore.create({
-        data: { campusId, buildingId: body.buildingId, commissionRate: body.commissionRate, status: 'closed' },
+        data: {
+          campusId,
+          buildingId: body.buildingId,
+          commissionRate: body.commissionRate,
+          status: 'closed',
+        },
       });
       if (!body.managerStaffId) return created;
-      await setNightStoreManager(tx, this.inventory, created.id, campusId, body.managerStaffId, false);
+      await setNightStoreManager(
+        tx,
+        this.inventory,
+        created.id,
+        campusId,
+        body.managerStaffId,
+        false,
+      );
       return tx.nightStore.findUniqueOrThrow({ where: { id: created.id } });
     });
     await this.audit(
@@ -154,18 +185,30 @@ export class NightAdminService {
     }
     if (body.commissionRate !== undefined)
       data.commissionRate = body.commissionRate;
-    const after = await withDepositReview(() => this.db.$transaction(
-      async (tx) => {
-        if (body.managerStaffId !== undefined) {
-          await lockManagerAssignments(tx);
-          await setNightStoreManager(tx, this.inventory, id, store.campusId, body.managerStaffId || null, true, body.expectedManagerStaffId);
-        } else {
-          await this.inventory.lockStore(tx, id);
-        }
-        return tx.nightStore.update({ where: { id }, data });
-      },
-      { timeout: 20000 },
-    ), this.orders);
+    const after = await withDepositReview(
+      () =>
+        this.db.$transaction(
+          async (tx) => {
+            if (body.managerStaffId !== undefined) {
+              await lockManagerAssignments(tx);
+              await setNightStoreManager(
+                tx,
+                this.inventory,
+                id,
+                store.campusId,
+                body.managerStaffId || null,
+                true,
+                body.expectedManagerStaffId,
+              );
+            } else {
+              await this.inventory.lockStore(tx, id);
+            }
+            return tx.nightStore.update({ where: { id }, data });
+          },
+          { timeout: 20000 },
+        ),
+      this.orders,
+    );
     await this.audit(
       operator,
       'night.store.update',
@@ -180,7 +223,10 @@ export class NightAdminService {
 
   /** 店铺列表：含今日订单数/销售额、押金余额、营业状态、楼栋/楼长信息。 */
   async stores(campusId: string, status?: string) {
-    const campus = await this.db.campus.findUniqueOrThrow({ where: { id: campusId }, select: { nightStartAt: true, nightEndAt: true } });
+    const campus = await this.db.campus.findUniqueOrThrow({
+      where: { id: campusId },
+      select: { nightStartAt: true, nightEndAt: true },
+    });
     const rows = await this.db.nightStore.findMany({
       where: { campusId, ...(status ? { status } : {}) },
       include: {
@@ -189,7 +235,10 @@ export class NightAdminService {
       },
       orderBy: { createdAt: 'asc' },
     });
-    const aggMap = await new NightReportingService(this.db).campusSales(campusId, campus);
+    const aggMap = await new NightReportingService(this.db).campusSales(
+      campusId,
+      campus,
+    );
     return rows.map((r) => ({
       id: r.id,
       campusId: r.campusId,
@@ -263,7 +312,12 @@ export class NightAdminService {
       await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`night-catalog-${campusId}`}))::text`;
       let warehouse = barcode
         ? await tx.product.findFirst({
-            where: { campusId, barcode, catalogScope: 'campus', nightCatalog: false },
+            where: {
+              campusId,
+              barcode,
+              catalogScope: 'campus',
+              nightCatalog: false,
+            },
           })
         : null;
       if (
@@ -284,7 +338,8 @@ export class NightAdminService {
           where: { id: body.categoryId, campusId },
           select: { id: true },
         });
-        if (!category) throw new BadRequestException('分类不存在或不属于该校区');
+        if (!category)
+          throw new BadRequestException('分类不存在或不属于该校区');
         warehouse = await tx.product.create({
           data: {
             campusId,
@@ -349,21 +404,27 @@ export class NightAdminService {
   ) {
     const product = await this.db.product.findFirst({
       where: { id, nightCatalog: true },
-      include: { warehouseProduct: { select: { campusId: true, nightCatalog: true } } },
+      include: {
+        warehouseProduct: { select: { campusId: true, nightCatalog: true } },
+      },
     });
     if (!product) throw new NotFoundException('夜主档商品不存在');
     validateCatalogSalePrice(product, body.status, body.price);
     const data: Prisma.ProductUpdateInput = {};
     const warehouse = product.warehouseProduct;
-    const followsWarehouse = warehouse?.campusId === product.campusId && !warehouse.nightCatalog;
+    const followsWarehouse =
+      warehouse?.campusId === product.campusId && !warehouse.nightCatalog;
     // 旧后台保存售价时会一并回传打开表单时的分类。
     if (body.categoryId !== undefined && !followsWarehouse) {
-      const category = await this.db.category.findFirst({ where: { id: body.categoryId, campusId: product.campusId } });
+      const category = await this.db.category.findFirst({
+        where: { id: body.categoryId, campusId: product.campusId },
+      });
       if (!category) throw new BadRequestException('分类不存在或不属于该校区');
       data.category = { connect: { id: category.id } };
     }
     if (body.retailUnit !== undefined) {
-      if (!body.retailUnit.trim()) throw new BadRequestException('请填写零售单位');
+      if (!body.retailUnit.trim())
+        throw new BadRequestException('请填写零售单位');
       data.retailUnit = body.retailUnit.trim();
     }
     if (body.name !== undefined) data.name = body.name;
@@ -375,8 +436,10 @@ export class NightAdminService {
     if (body.description !== undefined) data.description = body.description;
     if (body.featured !== undefined) data.featured = body.featured;
     if (body.featuredSort !== undefined) data.featuredSort = body.featuredSort;
-    if (body.purchaseLimit !== undefined) data.purchaseLimit = body.purchaseLimit;
-    if (body.purchaseLimitQty !== undefined) data.purchaseLimitQty = body.purchaseLimitQty;
+    if (body.purchaseLimit !== undefined)
+      data.purchaseLimit = body.purchaseLimit;
+    if (body.purchaseLimitQty !== undefined)
+      data.purchaseLimitQty = body.purchaseLimitQty;
     if (body.subtitle !== undefined) data.subtitle = body.subtitle;
     if (body.status !== undefined) data.status = body.status;
     const after = await this.db.product.update({ where: { id }, data });
@@ -403,28 +466,45 @@ export class NightAdminService {
       throw new BadRequestException('每次选择1至500种夜宵商品');
     return this.db.$transaction(async (tx) => {
       // 锁定同一批次的商品直至审计落库，避免并发改价、上下架时使用旧的价格或状态。
-      const products = await tx.$queryRaw<Pick<Product, 'id' | 'name' | 'price' | 'status' | 'nightImportedFromCampus'>[]>`
+      const products = await tx.$queryRaw<
+        Pick<
+          Product,
+          'id' | 'name' | 'price' | 'status' | 'nightImportedFromCampus'
+        >[]
+      >`
         SELECT id, name, price, status, "nightImportedFromCampus"
         FROM "Product"
         WHERE "campusId" = ${campusId} AND "nightCatalog" AND id IN (${Prisma.join(ids)})
         ORDER BY id FOR UPDATE
       `;
       if (products.length !== ids.length)
-        throw new BadRequestException('包含不属于本校区夜宵商品库的商品，请刷新');
-      const changed = products.filter(product => product.status !== status);
+        throw new BadRequestException(
+          '包含不属于本校区夜宵商品库的商品，请刷新',
+        );
+      const changed = products.filter((product) => product.status !== status);
       if (changed.length) {
         for (const product of changed)
           validateCatalogSalePrice(product, status);
-        await tx.product.updateMany({ where: { id: { in: changed.map(product => product.id) } }, data: { status } });
+        await tx.product.updateMany({
+          where: { id: { in: changed.map((product) => product.id) } },
+          data: { status },
+        });
         await tx.auditLog.createMany({
-          data: changed.map(product => ({
-            operator, campusId, action: 'night.catalog.update', entityType: 'product', entityId: product.id,
+          data: changed.map((product) => ({
+            operator,
+            campusId,
+            action: 'night.catalog.update',
+            entityType: 'product',
+            entityId: product.id,
             before: { price: product.price, status: product.status },
             after: { price: product.price, status },
           })),
         });
       }
-      return { updatedCount: changed.length, skippedCount: products.length - changed.length };
+      return {
+        updatedCount: changed.length,
+        skippedCount: products.length - changed.length,
+      };
     });
   }
 
@@ -572,9 +652,7 @@ export class NightAdminService {
             : '报损仅支持调减（负数）',
         );
       const linkWarehouse =
-        body.delta > 0
-          ? body.type === 'adjust'
-          : body.type === 'returnOut';
+        body.delta > 0 ? body.type === 'adjust' : body.type === 'returnOut';
       if (linkWarehouse) {
         // 仓库关联挂在主档行（Product nightCatalog=true）上，NightProduct 经
         // catalogProduct 关系可达
@@ -598,9 +676,7 @@ export class NightAdminService {
           dayRow.campusId !== store.campusId ||
           dayRow.nightCatalog
         )
-          throw new BadRequestException(
-            '关联仓库商品无效，请先修复仓库关联',
-          );
+          throw new BadRequestException('关联仓库商品无效，请先修复仓库关联');
         const warehouseDelta = -body.delta;
         if (warehouseDelta < 0) {
           // IKY6QE：可售=stock（下单锁定已从 stock 挪入 lockedStock）
@@ -674,7 +750,9 @@ export class NightAdminService {
       orderBy: { createdAt: 'desc' },
     });
   }
-  stockTxnsPage(storeId: string, page?: string, pageSize?: string) { return this.inventory.transactionsPage(storeId, undefined, page, pageSize); }
+  stockTxnsPage(storeId: string, page?: string, pageSize?: string) {
+    return this.inventory.transactionsPage(storeId, undefined, page, pageSize);
+  }
 
   /* ==================== 校区夜宵配置 ==================== */
 
@@ -705,7 +783,10 @@ export class NightAdminService {
     if (!campusId) throw new BadRequestException('请指定校区');
     const campus = await this.campusGuard(campusId);
     await assertNightEnabled(this.db, campusId);
-    if (body.nightEnabled !== campus.nightEnabled) throw new ForbiddenException('请由组织管理员在校区管理中开通或关闭夜宵服务');
+    if (body.nightEnabled !== campus.nightEnabled)
+      throw new ForbiddenException(
+        '请由组织管理员在校区管理中开通或关闭夜宵服务',
+      );
     if (body.nightEnabled) {
       const s = hhmmToMinutes(body.nightStartAt ?? null);
       const e = hhmmToMinutes(body.nightEndAt ?? null);
@@ -826,8 +907,7 @@ export class NightAdminService {
         where: { id: storeId },
         data: { deposit: { increment: body.amount } },
       });
-      if (!won.count)
-        throw new BadRequestException('夜宵店已变化，请刷新重试');
+      if (!won.count) throw new BadRequestException('夜宵店已变化，请刷新重试');
       const txn = await tx.nightDepositTxn.create({
         data: {
           storeId,
@@ -926,18 +1006,41 @@ export class NightAdminService {
   }
 
   /** 持久化退押申请：渠道确认成功才扣押金，处理中持续占用额度。 */
-  refundDeposit(operator: string, storeId: string, body: NightDepositRefundDto) {
-    return new NightDepositRefundService(this.db, this.payments, this.inventory).request(operator, storeId, body);
+  refundDeposit(
+    operator: string,
+    storeId: string,
+    body: NightDepositRefundDto,
+  ) {
+    return new NightDepositRefundService(
+      this.db,
+      this.payments,
+      this.inventory,
+    ).request(operator, storeId, body);
   }
 
   depositRefunds(storeId: string, page?: string, pageSize?: string) {
-    return new NightDepositRefundService(this.db, this.payments, this.inventory).history(storeId, page, pageSize);
+    return new NightDepositRefundService(
+      this.db,
+      this.payments,
+      this.inventory,
+    ).history(storeId, page, pageSize);
   }
 
-  depositTransactions(storeId: string, page?: string, pageSize?: string, kind?: string) { return this.inventory.depositTransactions(storeId, page, pageSize, kind); }
+  depositTransactions(
+    storeId: string,
+    page?: string,
+    pageSize?: string,
+    kind?: string,
+  ) {
+    return this.inventory.depositTransactions(storeId, page, pageSize, kind);
+  }
 
   syncDepositRefund(storeId: string, requestId: string) {
-    return new NightDepositRefundService(this.db, this.payments, this.inventory).sync(storeId, requestId);
+    return new NightDepositRefundService(
+      this.db,
+      this.payments,
+      this.inventory,
+    ).sync(storeId, requestId);
   }
 
   /* ==================== 订单/结算（委托 NightOrderService） ==================== */
@@ -982,8 +1085,23 @@ export class NightAdminService {
     return this.orders.adminOrders(campusId, filters);
   }
 
-  adminOrdersPage(campusId: string, filters: { storeId?: string; status?: string; date?: string; keyword?: string; afterSaleStatus?: string }, page?: string, pageSize?: string) { return this.orders.adminOrdersPage(campusId, filters, page, pageSize); }
-  rejectAfterSale(operator: string, orderId: string, reason: string) { return this.orders.rejectAfterSale(operator, orderId, reason); }
+  adminOrdersPage(
+    campusId: string,
+    filters: {
+      storeId?: string;
+      status?: string;
+      date?: string;
+      keyword?: string;
+      afterSaleStatus?: string;
+    },
+    page?: string,
+    pageSize?: string,
+  ) {
+    return this.orders.adminOrdersPage(campusId, filters, page, pageSize);
+  }
+  rejectAfterSale(operator: string, orderId: string, reason: string) {
+    return this.orders.rejectAfterSale(operator, orderId, reason);
+  }
 
   adminOrderDetail(id: string, includeCost = false) {
     return this.orders.adminOrderDetail(id, includeCost);
@@ -993,8 +1111,12 @@ export class NightAdminService {
     return this.orders.adminRefund(operator, orderId, body);
   }
 
-  syncRefund(orderId: string) { return this.orders.syncRefund(orderId); }
-  settlementCampusIds(batch: string) { return this.orders.settlementCampusIds(batch); }
+  syncRefund(orderId: string) {
+    return this.orders.syncRefund(orderId);
+  }
+  settlementCampusIds(batch: string) {
+    return this.orders.settlementCampusIds(batch);
+  }
 
   settleBatch(campusId: string, storeIds?: string[]) {
     return this.orders.settleBatch(campusId, storeIds);

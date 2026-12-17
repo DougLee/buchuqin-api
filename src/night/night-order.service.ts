@@ -23,14 +23,13 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { marketingEnabled } from '../common/capability';
 import {
   beijingDate,
-  beijingMinutes,
   commissionOf,
-  hhmmToMinutes,
   inNightWindow,
   nightBusinessDate,
   nightDepositTradeNo,
   nightOrderNo,
 } from './night.helpers';
+import { jsonNonEmptyStr, jsonStr } from '../common/order-types';
 import { NightOrderCreateDto, NightRefundDto } from './night.dto';
 import { parsePagination } from '../common/pagination';
 import {
@@ -43,11 +42,23 @@ const asTimeline = (v: unknown): NightTimelineStep[] =>
   JSON.parse(JSON.stringify(Array.isArray(v) ? v : [])) as NightTimelineStep[];
 const USER_ORDER_INCLUDE = {
   refund: true,
-  store: { include: {
-    building: { select: { name: true } },
-    campus: { select: { servicePhone: true, serviceQrcode: true, serviceKfUrl: true, serviceKfCorpId: true, showDeliveryContacts: true, afterSalesGroupQrcode: true, groupQrcodeTip: true } },
-    managerStaff: { select: { id: true, name: true, phone: true } },
-  } },
+  store: {
+    include: {
+      building: { select: { name: true } },
+      campus: {
+        select: {
+          servicePhone: true,
+          serviceQrcode: true,
+          serviceKfUrl: true,
+          serviceKfCorpId: true,
+          showDeliveryContacts: true,
+          afterSalesGroupQrcode: true,
+          groupQrcodeTip: true,
+        },
+      },
+      managerStaff: { select: { id: true, name: true, phone: true } },
+    },
+  },
 } satisfies Prisma.NightOrderInclude;
 
 /** 夜宵订单行快照（items JSON）。 */
@@ -73,6 +84,8 @@ export interface NightTimelineStep {
   description?: string;
   images?: string[];
   proof?: { images: string[]; remark?: string };
+  operatorId?: string;
+  refundId?: string;
 }
 
 const STATUS_TEXT: Record<string, string> = {
@@ -117,7 +130,12 @@ export class NightOrderService implements NightPaymentHandler {
       db,
     ),
   ) {
-    this.refunds = new NightRefundService(db, payments, inventory, (tx, request) => this.finalizeRefund(tx, request));
+    this.refunds = new NightRefundService(
+      db,
+      payments,
+      inventory,
+      (tx, request) => this.finalizeRefund(tx, request),
+    );
     // 注册微信回调分发（YX/ND 前缀）；setter 注入避免模块循环依赖
     this.payments.registerNightPaymentHandler(this);
   }
@@ -151,7 +169,15 @@ export class NightOrderService implements NightPaymentHandler {
     store?: {
       id: string;
       building: { name: string };
-      campus?: { servicePhone: string; serviceQrcode: string; serviceKfUrl: string; serviceKfCorpId: string; showDeliveryContacts: boolean; afterSalesGroupQrcode?: string; groupQrcodeTip?: string };
+      campus?: {
+        servicePhone: string;
+        serviceQrcode: string;
+        serviceKfUrl: string;
+        serviceKfCorpId: string;
+        showDeliveryContacts: boolean;
+        afterSalesGroupQrcode?: string;
+        groupQrcodeTip?: string;
+      };
       managerStaff?: { id: string; name: string; phone?: string } | null;
     } | null;
   }) {
@@ -160,8 +186,10 @@ export class NightOrderService implements NightPaymentHandler {
       orderNo: order.orderNo,
       status: order.status,
       statusText: order.statusText,
-      items: (Array.isArray(order.items) ? order.items : []).map(value => {
-        const { unitGrossCost: _cost, ...publicLine } = value as unknown as NightOrderLine;
+      items: (Array.isArray(order.items) ? order.items : []).map((value) => {
+        const { unitGrossCost, ...publicLine } =
+          value as unknown as NightOrderLine;
+        void unitGrossCost;
         return publicLine;
       }),
       productAmount: order.productAmount,
@@ -180,9 +208,43 @@ export class NightOrderService implements NightPaymentHandler {
       completedAt: order.completedAt?.toISOString() ?? null,
       cancelReason: order.cancelReason,
       afterSaleStatus: order.afterSaleStatus,
-      support: order.store?.campus ? { phone: order.store.campus.servicePhone, qrcode: order.store.campus.serviceQrcode, kfUrl: order.store.campus.serviceKfUrl, corpId: order.store.campus.serviceKfCorpId, groupQrcode: order.store.campus.afterSalesGroupQrcode || '', groupTip: order.store.campus.groupQrcodeTip || '' } : null,
-      deliveryContact: order.paidAt && ['pending-accept', 'delivering', 'delivered'].includes(order.status) && order.store?.campus?.showDeliveryContacts && order.store.managerStaff?.id === order.managerStaffId && order.store.managerStaff?.phone ? { name: order.store.managerStaff.name, phone: order.store.managerStaff.phone } : null,
-      refund: order.refund ? { id: order.refund.id, kind: order.refund.kind, fullProductRefund: order.refund.fullProductRefund, restock: order.refund.restock, reason: order.refund.reason, status: order.refund.status, amount: order.refund.totalAmount, productAmount: order.refund.productAmount, deliveryFeeAmount: order.refund.deliveryFeeAmount, message: order.refund.errorMessage, createdAt: order.refund.createdAt.toISOString(), completedAt: order.refund.completedAt?.toISOString() ?? null } : null,
+      support: order.store?.campus
+        ? {
+            phone: order.store.campus.servicePhone,
+            qrcode: order.store.campus.serviceQrcode,
+            kfUrl: order.store.campus.serviceKfUrl,
+            corpId: order.store.campus.serviceKfCorpId,
+            groupQrcode: order.store.campus.afterSalesGroupQrcode || '',
+            groupTip: order.store.campus.groupQrcodeTip || '',
+          }
+        : null,
+      deliveryContact:
+        order.paidAt &&
+        ['pending-accept', 'delivering', 'delivered'].includes(order.status) &&
+        order.store?.campus?.showDeliveryContacts &&
+        order.store.managerStaff?.id === order.managerStaffId &&
+        order.store.managerStaff?.phone
+          ? {
+              name: order.store.managerStaff.name,
+              phone: order.store.managerStaff.phone,
+            }
+          : null,
+      refund: order.refund
+        ? {
+            id: order.refund.id,
+            kind: order.refund.kind,
+            fullProductRefund: order.refund.fullProductRefund,
+            restock: order.refund.restock,
+            reason: order.refund.reason,
+            status: order.refund.status,
+            amount: order.refund.totalAmount,
+            productAmount: order.refund.productAmount,
+            deliveryFeeAmount: order.refund.deliveryFeeAmount,
+            message: order.refund.errorMessage,
+            createdAt: order.refund.createdAt.toISOString(),
+            completedAt: order.refund.completedAt?.toISOString() ?? null,
+          }
+        : null,
       store: order.store
         ? { id: order.store.id, buildingName: order.store.building.name }
         : null,
@@ -198,36 +260,105 @@ export class NightOrderService implements NightPaymentHandler {
    * 库存在下单即扣（预占口径），支付成功只是状态推进；超时关单回补。
    */
   async submitOrder(userId: string, dto: NightOrderCreateDto) {
-    if (!Array.isArray(dto.items) || !dto.items.length || dto.items.length > 100 || dto.items.some(line => !Number.isSafeInteger(line.quantity) || line.quantity < 1 || line.quantity > 999)) throw new BadRequestException('商品数量不合法');
+    if (
+      !Array.isArray(dto.items) ||
+      !dto.items.length ||
+      dto.items.length > 100 ||
+      dto.items.some(
+        (line) =>
+          !Number.isSafeInteger(line.quantity) ||
+          line.quantity < 1 ||
+          line.quantity > 999,
+      )
+    )
+      throw new BadRequestException('商品数量不合法');
     const quantities = new Map<string, number>();
-    for (const line of dto.items) quantities.set(line.productId, (quantities.get(line.productId) ?? 0) + line.quantity);
-    if ([...quantities.values()].some(qty => qty > 999)) throw new BadRequestException('单品数量最多999件');
-    const seckillIds = [...new Set(dto.items.filter(line => line.asSeckill === true).map(line => line.productId))].sort();
-    if (dto.items.some(line => line.asSeckill !== undefined && typeof line.asSeckill !== 'boolean')) throw new BadRequestException('商品购买渠道不正确');
-    if (dto.items.some(line => line.asSeckill && (!line.promotionId || typeof line.promotionId !== 'string'))) throw new BadRequestException('请选择有效的秒杀活动');
-    if (seckillIds.length > 1) throw new BadRequestException('一个订单限一个秒杀商品');
+    for (const line of dto.items)
+      quantities.set(
+        line.productId,
+        (quantities.get(line.productId) ?? 0) + line.quantity,
+      );
+    if ([...quantities.values()].some((qty) => qty > 999))
+      throw new BadRequestException('单品数量最多999件');
+    const seckillIds = [
+      ...new Set(
+        dto.items
+          .filter((line) => line.asSeckill === true)
+          .map((line) => line.productId),
+      ),
+    ].sort();
+    if (
+      dto.items.some(
+        (line) =>
+          line.asSeckill !== undefined && typeof line.asSeckill !== 'boolean',
+      )
+    )
+      throw new BadRequestException('商品购买渠道不正确');
+    if (
+      dto.items.some(
+        (line) =>
+          line.asSeckill &&
+          (!line.promotionId || typeof line.promotionId !== 'string'),
+      )
+    )
+      throw new BadRequestException('请选择有效的秒杀活动');
+    if (seckillIds.length > 1)
+      throw new BadRequestException('一个订单限一个秒杀商品');
     for (const id of seckillIds) {
-      if (dto.items.some(line => line.productId === id && !line.asSeckill)) throw new BadRequestException('同一商品不可混用秒杀和原价渠道');
-      if (quantities.get(id)! > 1) throw new BadRequestException('秒杀商品每单限购1件');
+      if (dto.items.some((line) => line.productId === id && !line.asSeckill))
+        throw new BadRequestException('同一商品不可混用秒杀和原价渠道');
+      if (quantities.get(id)! > 1)
+        throw new BadRequestException('秒杀商品每单限购1件');
     }
-    const requestHash = createHash('sha256').update(JSON.stringify({ storeId: dto.storeId, addressId: dto.addressId, couponId: dto.couponId ?? null, remark: dto.remark?.trim() ?? '', expectedProductAmount: dto.expectedProductAmount ?? null, expectedDeliveryFee: dto.expectedDeliveryFee ?? null, items: [...quantities].sort(([a], [b]) => a.localeCompare(b)), ...(seckillIds.length ? { seckillIds: seckillIds.map(id => [id, dto.items.find(line => line.productId === id)!.promotionId || null]) } : {}) })).digest('hex');
+    const requestHash = createHash('sha256')
+      .update(
+        JSON.stringify({
+          storeId: dto.storeId,
+          addressId: dto.addressId,
+          couponId: dto.couponId ?? null,
+          remark: dto.remark?.trim() ?? '',
+          expectedProductAmount: dto.expectedProductAmount ?? null,
+          expectedDeliveryFee: dto.expectedDeliveryFee ?? null,
+          items: [...quantities].sort(([a], [b]) => a.localeCompare(b)),
+          ...(seckillIds.length
+            ? {
+                seckillIds: seckillIds.map((id) => [
+                  id,
+                  dto.items.find((line) => line.productId === id)!
+                    .promotionId || null,
+                ]),
+              }
+            : {}),
+        }),
+      )
+      .digest('hex');
     const priorOrder = async () => {
       if (!dto.requestId) return null;
-      const old = await this.db.nightOrder.findUnique({ where: { userId_requestId: { userId, requestId: dto.requestId } } });
-      if (old && old.requestHash !== requestHash) throw new BadRequestException('下单请求标识已用于其他内容，请重新确认订单');
+      const old = await this.db.nightOrder.findUnique({
+        where: { userId_requestId: { userId, requestId: dto.requestId } },
+      });
+      if (old && old.requestHash !== requestHash)
+        throw new BadRequestException(
+          '下单请求标识已用于其他内容，请重新确认订单',
+        );
       return old;
     };
     const prior = await priorOrder();
     if (prior) return this.myOrder(userId, prior.id);
-    try { return await this.createOrder(userId, dto, requestHash); }
-    catch (error) {
+    try {
+      return await this.createOrder(userId, dto, requestHash);
+    } catch (error) {
       const won = await priorOrder();
       if (won) return this.myOrder(userId, won.id);
       throw error;
     }
   }
 
-  private async createOrder(userId: string, dto: NightOrderCreateDto, requestHash: string) {
+  private async createOrder(
+    userId: string,
+    dto: NightOrderCreateDto,
+    requestHash: string,
+  ) {
     const store = await this.db.nightStore.findUnique({
       where: { id: dto.storeId },
       include: {
@@ -248,9 +379,14 @@ export class NightOrderService implements NightPaymentHandler {
       },
     });
     if (!store) throw new NotFoundException('夜宵店不存在');
-    const buyer = await this.db.user.findUnique({ where: { id: userId }, select: { campusId: true, phone: true, role: true } });
-    if (!buyer || buyer.role !== 'user') throw new ForbiddenException('当前账号无用户下单资格');
-    if (buyer.campusId !== store.campusId) throw new BadRequestException('请选择当前校区的夜宵店');
+    const buyer = await this.db.user.findUnique({
+      where: { id: userId },
+      select: { campusId: true, phone: true, role: true },
+    });
+    if (!buyer || buyer.role !== 'user')
+      throw new ForbiddenException('当前账号无用户下单资格');
+    if (buyer.campusId !== store.campusId)
+      throw new BadRequestException('请选择当前校区的夜宵店');
     if (!buyer.phone) throw new BadRequestException('请先绑定手机号后再下单');
     if (!store.managerStaffId)
       throw new BadRequestException('本楼夜宵店暂无楼长经营');
@@ -278,30 +414,68 @@ export class NightOrderService implements NightPaymentHandler {
       where: { id: { in: [...merged.keys()] }, storeId: store.id },
       include: {
         catalogProduct: {
-          select: { name: true, image: true, price: true, status: true, warehouseProduct: { select: { procurementMode: true, localPurchasePrice: true, wholesalePrice: true, unitsPerCase: true } } },
+          select: {
+            name: true,
+            image: true,
+            price: true,
+            status: true,
+            warehouseProduct: {
+              select: {
+                procurementMode: true,
+                localPurchasePrice: true,
+                wholesalePrice: true,
+                unitsPerCase: true,
+              },
+            },
+          },
         },
       },
     });
     if (productRows.length !== merged.size)
       throw new BadRequestException('存在无效商品，请重新选购');
-    const [normalPromotions, seckillPromotions] = await Promise.all([nightPromotions(this.db, productRows.map(row => row.catalogProductId)), nightPromotions(this.db, productRows.map(row => row.catalogProductId), 'seckill')]);
-    const seckillProducts = new Set(dto.items.filter(line => line.asSeckill).map(line => line.productId));
-    const promotions = new Map(productRows.map(row => {
-      const promotion = (seckillProducts.has(row.id) ? seckillPromotions : normalPromotions).get(row.catalogProductId);
-      if (seckillProducts.has(row.id) && !promotion) throw new BadRequestException('秒杀活动未开始或已结束，请重新选购');
-      if (seckillProducts.has(row.id) && promotion!.id !== dto.items.find(line => line.productId === row.id)!.promotionId) throw new BadRequestException('秒杀活动已变化，请移除后重新选购');
-      return [row.catalogProductId, promotion];
-    }));
+    const [normalPromotions, seckillPromotions] = await Promise.all([
+      nightPromotions(
+        this.db,
+        productRows.map((row) => row.catalogProductId),
+      ),
+      nightPromotions(
+        this.db,
+        productRows.map((row) => row.catalogProductId),
+        'seckill',
+      ),
+    ]);
+    const seckillProducts = new Set(
+      dto.items.filter((line) => line.asSeckill).map((line) => line.productId),
+    );
+    const promotions = new Map(
+      productRows.map((row) => {
+        const promotion = (
+          seckillProducts.has(row.id) ? seckillPromotions : normalPromotions
+        ).get(row.catalogProductId);
+        if (seckillProducts.has(row.id) && !promotion)
+          throw new BadRequestException('秒杀活动未开始或已结束，请重新选购');
+        if (
+          seckillProducts.has(row.id) &&
+          promotion!.id !==
+            dto.items.find((line) => line.productId === row.id)!.promotionId
+        )
+          throw new BadRequestException('秒杀活动已变化，请移除后重新选购');
+        return [row.catalogProductId, promotion];
+      }),
+    );
     const lines: NightOrderLine[] = productRows.map((p) => ({
       nightProductId: p.id,
       catalogProductId: p.catalogProductId,
       name: p.catalogProduct.name,
       image: p.catalogProduct.image,
-      price: promotions.get(p.catalogProductId)?.price ?? p.catalogProduct.price,
+      price:
+        promotions.get(p.catalogProductId)?.price ?? p.catalogProduct.price,
       basePrice: p.catalogProduct.price,
       unitGrossCost: nightUnitCost(p.catalogProduct.warehouseProduct),
       ...(seckillProducts.has(p.id) ? { asSeckill: true } : {}),
-      ...(promotions.get(p.catalogProductId) ? { promotionId: promotions.get(p.catalogProductId)!.id } : {}),
+      ...(promotions.get(p.catalogProductId)
+        ? { promotionId: promotions.get(p.catalogProductId)!.id }
+        : {}),
       quantity: merged.get(p.id)!,
     }));
     for (const p of productRows) {
@@ -315,16 +489,32 @@ export class NightOrderService implements NightPaymentHandler {
     const productAmount = lines.reduce((s, l) => s + l.price * l.quantity, 0);
     const deliveryFee =
       store.campus.nightDeliveryFee ?? store.campus.deliveryFeeInstant;
-    if ((dto.expectedProductAmount !== undefined && dto.expectedProductAmount !== productAmount) || (dto.expectedDeliveryFee !== undefined && dto.expectedDeliveryFee !== deliveryFee)) throw new BadRequestException('商品价格或配送费已变化，请刷新后确认金额');
+    if (
+      (dto.expectedProductAmount !== undefined &&
+        dto.expectedProductAmount !== productAmount) ||
+      (dto.expectedDeliveryFee !== undefined &&
+        dto.expectedDeliveryFee !== deliveryFee)
+    )
+      throw new BadRequestException('商品价格或配送费已变化，请刷新后确认金额');
 
-    if (dto.couponId && lines.some(line => line.promotionId)) throw new BadRequestException('活动价与优惠券不可叠加，请重新选择');
+    if (dto.couponId && lines.some((line) => line.promotionId))
+      throw new BadRequestException('活动价与优惠券不可叠加，请重新选择');
     // 夜宵券校验（businessType=night 强隔离：白天券在夜宵结算不可用）
     const userCoupon = dto.couponId
       ? await this.validateNightCoupon(userId, dto.couponId, store.campusId)
       : null;
     const couponDiscount = userCoupon ? userCoupon.coupon.amount : 0;
-    const eligibleAmount = userCoupon?.coupon.nightProductIds.length ? lines.filter(line => userCoupon.coupon.nightProductIds.includes(line.catalogProductId)).reduce((sum, line) => sum + line.price * line.quantity, 0) : productAmount;
-    if (userCoupon && (eligibleAmount === 0 || eligibleAmount < userCoupon.coupon.threshold))
+    const eligibleAmount = userCoupon?.coupon.nightProductIds.length
+      ? lines
+          .filter((line) =>
+            userCoupon.coupon.nightProductIds.includes(line.catalogProductId),
+          )
+          .reduce((sum, line) => sum + line.price * line.quantity, 0)
+      : productAmount;
+    if (
+      userCoupon &&
+      (eligibleAmount === 0 || eligibleAmount < userCoupon.coupon.threshold)
+    )
       throw new BadRequestException('商品金额未达到夜宵券使用门槛');
     // 无门槛大额券防负数单：抵扣超过商品金额的差额不生效（券不抵配送费，
     // PRD 6.9「券优惠不超过适用商品金额，不找零」）
@@ -337,9 +527,12 @@ export class NightOrderService implements NightPaymentHandler {
       await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId} FOR UPDATE`;
 
       if (dto.requestId) {
-        const old = await tx.nightOrder.findUnique({ where: { userId_requestId: { userId, requestId: dto.requestId } } });
+        const old = await tx.nightOrder.findUnique({
+          where: { userId_requestId: { userId, requestId: dto.requestId } },
+        });
         if (old) {
-          if (old.requestHash !== requestHash) throw new BadRequestException('下单请求标识已用于其他内容');
+          if (old.requestHash !== requestHash)
+            throw new BadRequestException('下单请求标识已用于其他内容');
           return old;
         }
       }
@@ -348,19 +541,37 @@ export class NightOrderService implements NightPaymentHandler {
         freshStore.managerStaffId !== store.managerStaffId
       )
         throw new BadRequestException('店铺经营状态已变化，请刷新');
-      const currentCampus = await tx.campus.findUniqueOrThrow({ where: { id: store.campusId } });
+      const currentCampus = await tx.campus.findUniqueOrThrow({
+        where: { id: store.campusId },
+      });
       await this.assertStoreWindow(tx, freshStore, currentCampus);
-      if ((currentCampus.nightDeliveryFee ?? currentCampus.deliveryFeeInstant) !== deliveryFee) throw new BadRequestException('配送费已变化，请重新确认金额');
+      if (
+        (currentCampus.nightDeliveryFee ?? currentCampus.deliveryFeeInstant) !==
+        deliveryFee
+      )
+        throw new BadRequestException('配送费已变化，请重新确认金额');
       const { nightDeliveryThreshold } = await tx.building.findUniqueOrThrow({
-        where: { id: freshStore.buildingId }, select: { nightDeliveryThreshold: true },
+        where: { id: freshStore.buildingId },
+        select: { nightDeliveryThreshold: true },
       });
       if (productAmount < nightDeliveryThreshold) {
         const gap = nightDeliveryThreshold - productAmount;
-        throw new BadRequestException(`本楼夜宵满 ¥${(nightDeliveryThreshold / 100).toFixed(2)} 起送，还差 ¥${(gap / 100).toFixed(2)}`);
+        throw new BadRequestException(
+          `本楼夜宵满 ¥${(nightDeliveryThreshold / 100).toFixed(2)} 起送，还差 ¥${(gap / 100).toFixed(2)}`,
+        );
       }
       if (userCoupon) {
-        const freshCoupon = await tx.coupon.findUniqueOrThrow({ where: { id: userCoupon.couponId } });
-        if ((freshCoupon.expiresAt && freshCoupon.expiresAt <= new Date()) || freshCoupon.amount !== userCoupon.coupon.amount || freshCoupon.threshold !== userCoupon.coupon.threshold || JSON.stringify(freshCoupon.nightProductIds) !== JSON.stringify(userCoupon.coupon.nightProductIds)) throw new BadRequestException('优惠券状态已变化，请重新选择');
+        const freshCoupon = await tx.coupon.findUniqueOrThrow({
+          where: { id: userCoupon.couponId },
+        });
+        if (
+          (freshCoupon.expiresAt && freshCoupon.expiresAt <= new Date()) ||
+          freshCoupon.amount !== userCoupon.coupon.amount ||
+          freshCoupon.threshold !== userCoupon.coupon.threshold ||
+          JSON.stringify(freshCoupon.nightProductIds) !==
+            JSON.stringify(userCoupon.coupon.nightProductIds)
+        )
+          throw new BadRequestException('优惠券状态已变化，请重新选择');
         // 下单锁定优惠券：claimed/released -> locked（与白天同构，防并发双占）
         const locked = await tx.userCoupon.updateMany({
           where: {
@@ -373,21 +584,43 @@ export class NightOrderService implements NightPaymentHandler {
         if (!locked.count)
           throw new BadRequestException('优惠券不可用或已被锁定');
       }
-      const limited = await tx.product.findMany({ where: { id: { in: lines.map(line => line.catalogProductId) }, purchaseLimit: { not: 'none' } } });
+      const limited = await tx.product.findMany({
+        where: {
+          id: { in: lines.map((line) => line.catalogProductId) },
+          purchaseLimit: { not: 'none' },
+        },
+      });
       if (limited.length) {
         const now = new Date();
-        const prior = await tx.nightOrder.findMany({ where: { userId, OR: [
-          { paidAt: { not: null }, status: { notIn: ['cancelled', 'refunded'] } },
-          { status: 'pending-payment' },
-        ] }, select: { items: true, paidAt: true, createdAt: true } });
+        const prior = await tx.nightOrder.findMany({
+          where: {
+            userId,
+            OR: [
+              {
+                paidAt: { not: null },
+                status: { notIn: ['cancelled', 'refunded'] },
+              },
+              { status: 'pending-payment' },
+            ],
+          },
+          select: { items: true, paidAt: true, createdAt: true },
+        });
         for (const product of limited) {
           const start = purchaseWindowStart(product.purchaseLimit, now);
-          let quantity = lines.filter(line => line.catalogProductId === product.id).reduce((sum, line) => sum + line.quantity, 0);
+          let quantity = lines
+            .filter((line) => line.catalogProductId === product.id)
+            .reduce((sum, line) => sum + line.quantity, 0);
           for (const old of prior) {
-            if ((old.paidAt && old.paidAt < start) || !Array.isArray(old.items)) continue;
-            for (const line of old.items as unknown as NightOrderLine[]) if (line.catalogProductId === product.id) quantity += line.quantity;
+            if ((old.paidAt && old.paidAt < start) || !Array.isArray(old.items))
+              continue;
+            for (const line of old.items as unknown as NightOrderLine[])
+              if (line.catalogProductId === product.id)
+                quantity += line.quantity;
           }
-          if (quantity > product.purchaseLimitQty) throw new BadRequestException(`「${product.name}」已超出本周期限购数量，请调整购物车或先关闭待支付订单`);
+          if (quantity > product.purchaseLimitQty)
+            throw new BadRequestException(
+              `「${product.name}」已超出本周期限购数量，请调整购物车或先关闭待支付订单`,
+            );
         }
       }
       // 条件扣库存：影响行数=0 即超卖竞争失败，整个事务回滚（券锁定一并回滚）
@@ -396,14 +629,33 @@ export class NightOrderService implements NightPaymentHandler {
         delta: number;
         afterStock: number;
       }> = [];
-      const [freshNormalPromotions, freshSeckillPromotions] = await Promise.all([nightPromotions(tx, lines.map(line => line.catalogProductId)), nightPromotions(tx, lines.map(line => line.catalogProductId), 'seckill')]);
+      const [freshNormalPromotions, freshSeckillPromotions] = await Promise.all(
+        [
+          nightPromotions(
+            tx,
+            lines.map((line) => line.catalogProductId),
+          ),
+          nightPromotions(
+            tx,
+            lines.map((line) => line.catalogProductId),
+            'seckill',
+          ),
+        ],
+      );
       for (const line of lines) {
         const current = await tx.nightProduct.findUniqueOrThrow({
           where: { id: line.nightProductId },
           include: { catalogProduct: true },
         });
-        const currentPromotion = (line.asSeckill ? freshSeckillPromotions : freshNormalPromotions).get(current.catalogProductId);
-        if ((currentPromotion?.id || null) !== (line.promotionId || null) || (currentPromotion?.price ?? current.catalogProduct.price) !== line.price) throw new BadRequestException('商品活动或价格已变化，请刷新');
+        const currentPromotion = (
+          line.asSeckill ? freshSeckillPromotions : freshNormalPromotions
+        ).get(current.catalogProductId);
+        if (
+          (currentPromotion?.id || null) !== (line.promotionId || null) ||
+          (currentPromotion?.price ?? current.catalogProduct.price) !==
+            line.price
+        )
+          throw new BadRequestException('商品活动或价格已变化，请刷新');
         if (
           !current.onShelf ||
           !current.saleAllowed ||
@@ -416,12 +668,12 @@ export class NightOrderService implements NightPaymentHandler {
           current.stock,
           line.quantity,
         );
-        const updated = (await tx.$queryRaw`
+        const updated = await tx.$queryRaw<Array<{ stock: number }>>`
           UPDATE "NightProduct" SET stock = stock - ${line.quantity}, "inventoryValue" = "inventoryValue" - ${line.inventoryValue}, "inventoryVersion" = "inventoryVersion" + 1
           WHERE id = ${line.nightProductId} AND stock >= ${line.quantity}
           AND "onShelf" = true AND "saleAllowed" = true
           AND "catalogProductId" IN (SELECT id FROM "Product" WHERE status = 'on-sale' AND price = ${line.basePrice ?? line.price})
-          RETURNING stock`) as Array<{ stock: number }>;
+          RETURNING stock`;
         if (!updated.length)
           throw new BadRequestException(`${line.name}库存不足`);
         stockTxnLines.push({
@@ -439,7 +691,11 @@ export class NightOrderService implements NightPaymentHandler {
           storeId: store.id,
           managerStaffId: store.managerStaffId,
           userId,
-          businessDate: nightBusinessDate(now, store.campus.nightStartAt, store.campus.nightEndAt),
+          businessDate: nightBusinessDate(
+            now,
+            store.campus.nightStartAt,
+            store.campus.nightEndAt,
+          ),
           status: 'pending-payment',
           statusText: STATUS_TEXT['pending-payment'],
           items: json(lines),
@@ -561,16 +817,28 @@ export class NightOrderService implements NightPaymentHandler {
     return rows.map((o) => this.orderView(o));
   }
 
-  async myOrdersPage(userId: string, status?: string, page?: string, pageSize?: string) {
-    if (status && status !== 'all' && !(status in STATUS_TEXT)) throw new BadRequestException('订单状态无效');
+  async myOrdersPage(
+    userId: string,
+    status?: string,
+    page?: string,
+    pageSize?: string,
+  ) {
+    if (status && status !== 'all' && !(status in STATUS_TEXT))
+      throw new BadRequestException('订单状态无效');
     await this.expireMyPendingOrders(userId);
     const paging = parsePagination(page, pageSize);
     const where = { userId, ...(status && status !== 'all' ? { status } : {}) };
     const [rows, total] = await Promise.all([
-      this.db.nightOrder.findMany({ where, include: USER_ORDER_INCLUDE, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: (paging.page - 1) * paging.pageSize, take: paging.pageSize }),
+      this.db.nightOrder.findMany({
+        where,
+        include: USER_ORDER_INCLUDE,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: (paging.page - 1) * paging.pageSize,
+        take: paging.pageSize,
+      }),
       this.db.nightOrder.count({ where }),
     ]);
-    return { items: rows.map(row => this.orderView(row)), total, ...paging };
+    return { items: rows.map((row) => this.orderView(row)), total, ...paging };
   }
 
   async sharedOrder(viewerCampusId: string, id: string) {
@@ -585,15 +853,25 @@ export class NightOrderService implements NightPaymentHandler {
       },
     } as const;
     const order =
-      (await this.db.nightOrder.findUnique({ where: { id }, include: storeInclude })) ??
-      (await this.db.nightOrder.findUnique({ where: { orderNo: id }, include: storeInclude }));
+      (await this.db.nightOrder.findUnique({
+        where: { id },
+        include: storeInclude,
+      })) ??
+      (await this.db.nightOrder.findUnique({
+        where: { orderNo: id },
+        include: storeInclude,
+      }));
     if (!order) throw new NotFoundException('订单不存在');
     const viewerCampus = await this.db.campus.findUnique({
       where: { id: viewerCampusId },
       select: { id: true, organizationId: true },
     });
     const orderOrgId = order.store?.campus?.organizationId;
-    if (orderOrgId && viewerCampus?.organizationId && orderOrgId !== viewerCampus.organizationId) {
+    if (
+      orderOrgId &&
+      viewerCampus?.organizationId &&
+      orderOrgId !== viewerCampus.organizationId
+    ) {
       throw new NotFoundException('订单不存在');
     }
     const rawItems = (Array.isArray(order.items) ? order.items : []) as Array<{
@@ -603,9 +881,16 @@ export class NightOrderService implements NightPaymentHandler {
       quantity?: number;
       image?: string;
     }>;
-    const pids = [...new Set(rawItems.map((i) => i.productId).filter((x): x is string => !!x))];
+    const pids = [
+      ...new Set(
+        rawItems.map((i) => i.productId).filter((x): x is string => !!x),
+      ),
+    ];
     const products = pids.length
-      ? await this.db.product.findMany({ where: { id: { in: pids } }, select: { id: true, image: true, subtitle: true } })
+      ? await this.db.product.findMany({
+          where: { id: { in: pids } },
+          select: { id: true, image: true, subtitle: true },
+        })
       : [];
     const prodMap = new Map(products.map((p) => [p.id, p]));
     const items = rawItems.map((it) => {
@@ -660,8 +945,13 @@ export class NightOrderService implements NightPaymentHandler {
       return this.myOrder(userId, id);
     }
     if (order.status === 'cancelled') return this.myOrder(userId, id);
-    if (!['pending-accept', 'cancelling'].includes(order.status)) throw new BadRequestException('楼长已接单，请联系客服处理售后');
-    await this.refunds.request(id, { kind: 'cancel', operatorId: userId, reason: reason || '用户取消' });
+    if (!['pending-accept', 'cancelling'].includes(order.status))
+      throw new BadRequestException('楼长已接单，请联系客服处理售后');
+    await this.refunds.request(id, {
+      kind: 'cancel',
+      operatorId: userId,
+      reason: reason || '用户取消',
+    });
     return this.myOrder(userId, id);
   }
 
@@ -704,23 +994,51 @@ export class NightOrderService implements NightPaymentHandler {
       productIds?: string[];
     },
   ) {
-    if (body.description.trim().length < 5 || body.description.length > 300 || (body.images?.length ?? 0) > 6 || body.images?.some(url => !/^https?:\/\//.test(url))) throw new BadRequestException('请填写5至300字售后说明，并上传最多6张有效图片');
+    if (
+      body.description.trim().length < 5 ||
+      body.description.length > 300 ||
+      (body.images?.length ?? 0) > 6 ||
+      body.images?.some((url) => !/^https?:\/\//.test(url))
+    )
+      throw new BadRequestException(
+        '请填写5至300字售后说明，并上传最多6张有效图片',
+      );
     const order = await this.db.nightOrder.findFirst({ where: { id, userId } });
     if (!order) throw new NotFoundException('订单不存在');
     if (!['delivered', 'completed'].includes(order.status))
       throw new BadRequestException('当前状态不可申请售后');
-    const deliveredAt = order.completedAt || [...asTimeline(order.timeline)].reverse().find(step => step.key === 'completed' || step.key === 'delivered')?.time || order.paidAt;
-    if (!deliveredAt || Date.now() - new Date(deliveredAt).getTime() > 24 * 60 * 60 * 1000) throw new BadRequestException('已超过送达后24小时售后期限');
+    const deliveredAt =
+      order.completedAt ||
+      [...asTimeline(order.timeline)]
+        .reverse()
+        .find((step) => step.key === 'completed' || step.key === 'delivered')
+        ?.time ||
+      order.paidAt;
+    if (
+      !deliveredAt ||
+      Date.now() - new Date(deliveredAt).getTime() > 24 * 60 * 60 * 1000
+    )
+      throw new BadRequestException('已超过送达后24小时售后期限');
     const selected = body.productIds ?? [];
-    if (new Set(selected).size !== selected.length) throw new BadRequestException('退款商品不可重复');
+    if (new Set(selected).size !== selected.length)
+      throw new BadRequestException('退款商品不可重复');
     const lines = order.items as unknown as NightOrderLine[];
-    const selectedLines = selected.map(productId => {
-      const line = lines.find(item => item.nightProductId === productId);
+    const selectedLines = selected.map((productId) => {
+      const line = lines.find((item) => item.nightProductId === productId);
       if (!line) throw new BadRequestException('退款商品不属于本订单');
       return line;
     });
-    const requestedAmount = selectedLines.length ? selectedLines.reduce((amount, line) => amount + line.price * line.quantity, 0) : order.payableAmount - order.deliveryFee;
-    if (requestedAmount < 0 || requestedAmount > order.payableAmount - order.deliveryFee) throw new BadRequestException('退款金额超过实付商品金额');
+    const requestedAmount = selectedLines.length
+      ? selectedLines.reduce(
+          (amount, line) => amount + line.price * line.quantity,
+          0,
+        )
+      : order.payableAmount - order.deliveryFee;
+    if (
+      requestedAmount < 0 ||
+      requestedAmount > order.payableAmount - order.deliveryFee
+    )
+      throw new BadRequestException('退款金额超过实付商品金额');
     const updated = await this.db.nightOrder.updateMany({
       where: { id, status: order.status, afterSaleStatus: null },
       data: {
@@ -734,7 +1052,11 @@ export class NightOrderService implements NightPaymentHandler {
             images: body.images ?? [],
             productIds: selected,
             requestedAmount,
-            requestedItems: selectedLines.map(line => ({ productId: line.nightProductId, name: line.name, quantity: line.quantity })),
+            requestedItems: selectedLines.map((line) => ({
+              productId: line.nightProductId,
+              name: line.name,
+              quantity: line.quantity,
+            })),
             time: new Date().toISOString(),
           },
         ]),
@@ -749,43 +1071,123 @@ export class NightOrderService implements NightPaymentHandler {
 
   async myAfterSales(userId: string, page?: string, pageSize?: string) {
     const paging = parsePagination(page, pageSize);
-    const where: Prisma.NightOrderWhereInput = { userId, OR: [{ afterSaleStatus: { not: null } }, { refund: { isNot: null } }] };
+    const where: Prisma.NightOrderWhereInput = {
+      userId,
+      OR: [{ afterSaleStatus: { not: null } }, { refund: { isNot: null } }],
+    };
     const [rows, total, refunded] = await Promise.all([
-      this.db.nightOrder.findMany({ where, include: USER_ORDER_INCLUDE, orderBy: { createdAt: 'desc' }, skip: (paging.page - 1) * paging.pageSize, take: paging.pageSize }),
+      this.db.nightOrder.findMany({
+        where,
+        include: USER_ORDER_INCLUDE,
+        orderBy: { createdAt: 'desc' },
+        skip: (paging.page - 1) * paging.pageSize,
+        take: paging.pageSize,
+      }),
       this.db.nightOrder.count({ where }),
-      this.db.nightRefund.aggregate({ where: { order: { userId }, status: 'succeeded' }, _sum: { totalAmount: true } }),
+      this.db.nightRefund.aggregate({
+        where: { order: { userId }, status: 'succeeded' },
+        _sum: { totalAmount: true },
+      }),
     ]);
-    return { items: rows.map(order => this.orderView(order)), total, refundedAmount: refunded._sum.totalAmount || 0, ...paging };
+    return {
+      items: rows.map((order) => this.orderView(order)),
+      total,
+      refundedAmount: refunded._sum.totalAmount || 0,
+      ...paging,
+    };
   }
 
   async withdrawAfterSale(userId: string, id: string) {
     const raw = await this.db.nightOrder.findFirst({ where: { id, userId } });
     if (!raw) throw new NotFoundException('订单不存在');
-    return this.db.$transaction(async tx => {
+    return this.db.$transaction(async (tx) => {
       await this.inventory.lockStore(tx, raw.storeId);
       const order = await tx.nightOrder.findUniqueOrThrow({ where: { id } });
-      if (order.afterSaleStatus !== 'requested') throw new BadRequestException('当前售后状态不可撤销');
-      const result = await tx.nightOrder.updateMany({ where: { id, userId, afterSaleStatus: 'requested' }, data: {
-        afterSaleStatus: 'withdrawn',
-        timeline: json([...asTimeline(order.timeline), { key: 'after-sale-withdrawn', title: '用户撤销售后申请', time: new Date().toISOString() }]),
-      } });
-      if (!result.count) throw new BadRequestException('售后状态已变化，请刷新');
-      if (order.status === 'completed') await tx.nightCommissionTxn.updateMany({ where: { orderId: id, status: 'estimated' }, data: { status: 'pending' } });
+      if (order.afterSaleStatus !== 'requested')
+        throw new BadRequestException('当前售后状态不可撤销');
+      const result = await tx.nightOrder.updateMany({
+        where: { id, userId, afterSaleStatus: 'requested' },
+        data: {
+          afterSaleStatus: 'withdrawn',
+          timeline: json([
+            ...asTimeline(order.timeline),
+            {
+              key: 'after-sale-withdrawn',
+              title: '用户撤销售后申请',
+              time: new Date().toISOString(),
+            },
+          ]),
+        },
+      });
+      if (!result.count)
+        throw new BadRequestException('售后状态已变化，请刷新');
+      if (order.status === 'completed')
+        await tx.nightCommissionTxn.updateMany({
+          where: { orderId: id, status: 'estimated' },
+          data: { status: 'pending' },
+        });
       return { id, afterSaleStatus: 'withdrawn' };
     });
   }
 
-  async rejectAfterSale(operatorId: string, id: string, reason: string, expectedManagerId?: string) {
+  async rejectAfterSale(
+    operatorId: string,
+    id: string,
+    reason: string,
+    expectedManagerId?: string,
+  ) {
     if (!reason.trim()) throw new BadRequestException('请填写售后审核说明');
     const raw = await this.db.nightOrder.findUniqueOrThrow({ where: { id } });
-    await this.db.$transaction(async tx => {
-      const store = await this.inventory.lockStore(tx, raw.storeId, expectedManagerId);
+    await this.db.$transaction(async (tx) => {
+      const store = await this.inventory.lockStore(
+        tx,
+        raw.storeId,
+        expectedManagerId,
+      );
       const order = await tx.nightOrder.findUniqueOrThrow({ where: { id } });
-      if (order.afterSaleStatus !== 'requested') throw new BadRequestException('售后状态已变化，请刷新');
-      await tx.nightOrder.update({ where: { id }, data: { afterSaleStatus: 'rejected', timeline: json([...asTimeline(order.timeline), { key: 'after-sale-review', title: '售后审核未通过', description: reason.trim(), operatorId, time: new Date().toISOString() }]) } });
-      if (order.status === 'completed') await tx.nightCommissionTxn.updateMany({ where: { orderId: id, status: 'estimated' }, data: { status: 'pending' } });
-      await tx.auditLog.create({ data: { campusId: store.campusId, operator: operatorId, action: 'night.after-sale.reject', entityType: 'night-order', entityId: id, after: { reason } } });
-      await tx.notification.create({ data: { userId: order.userId, businessType: 'night', orderId: order.id, type: 'order', title: '夜宵售后审核结果', content: reason.trim() } });
+      if (order.afterSaleStatus !== 'requested')
+        throw new BadRequestException('售后状态已变化，请刷新');
+      await tx.nightOrder.update({
+        where: { id },
+        data: {
+          afterSaleStatus: 'rejected',
+          timeline: json([
+            ...asTimeline(order.timeline),
+            {
+              key: 'after-sale-review',
+              title: '售后审核未通过',
+              description: reason.trim(),
+              operatorId,
+              time: new Date().toISOString(),
+            },
+          ]),
+        },
+      });
+      if (order.status === 'completed')
+        await tx.nightCommissionTxn.updateMany({
+          where: { orderId: id, status: 'estimated' },
+          data: { status: 'pending' },
+        });
+      await tx.auditLog.create({
+        data: {
+          campusId: store.campusId,
+          operator: operatorId,
+          action: 'night.after-sale.reject',
+          entityType: 'night-order',
+          entityId: id,
+          after: { reason },
+        },
+      });
+      await tx.notification.create({
+        data: {
+          userId: order.userId,
+          businessType: 'night',
+          orderId: order.id,
+          type: 'order',
+          title: '夜宵售后审核结果',
+          content: reason.trim(),
+        },
+      });
     });
     return this.adminOrderDetail(id);
   }
@@ -794,12 +1196,18 @@ export class NightOrderService implements NightPaymentHandler {
 
   /** 从 timeline 提取最近一条售后申请负载（类型/描述/图/金额/商品明细）。 */
   private static afterSalePayload(timeline: unknown) {
-    const entry = [...asTimeline(timeline)].reverse().find(step => step.key === 'after-sale');
+    const entry = [...asTimeline(timeline)]
+      .reverse()
+      .find((step) => step.key === 'after-sale');
     if (!entry) return null;
     const raw = entry as typeof entry & {
       images?: string[];
       requestedAmount?: number;
-      requestedItems?: Array<{ productId: string; name: string; quantity: number }>;
+      requestedItems?: Array<{
+        productId: string;
+        name: string;
+        quantity: number;
+      }>;
     };
     const desc = raw.description ?? '';
     const sep = desc.indexOf('：');
@@ -815,42 +1223,79 @@ export class NightOrderService implements NightPaymentHandler {
 
   /** 判断售后是否已转交/升级平台。 */
   private static afterSaleEscalated(timeline: unknown): boolean {
-    return asTimeline(timeline).some(step => step.key === 'after-sale-escalated');
+    return asTimeline(timeline).some(
+      (step) => step.key === 'after-sale-escalated',
+    );
   }
 
   /** 提取最近一条售后驳回记录的处理人 ID（供后台处理人列回显）。 */
   private static afterSaleReviewOperatorId(timeline: unknown): string | null {
-    const entry = [...asTimeline(timeline)].reverse().find(step => step.key === 'after-sale-review') as (ReturnType<typeof asTimeline>[number] & { operatorId?: string }) | undefined;
+    const entry = [...asTimeline(timeline)]
+      .reverse()
+      .find((step) => step.key === 'after-sale-review');
     return entry?.operatorId ?? null;
   }
 
   /** 楼长售后处理角色门槛：仅在职正式楼长可操作夜宵售后（实习楼长不参与夜宵店经营）。 */
   private async managerRoleGuard(staffId: string): Promise<void> {
-    const staff = await this.db.staff.findUnique({ where: { id: staffId }, select: { role: true, status: true } });
-    if (!staff || staff.status === 'deleted') throw new ForbiddenException('员工身份已失效，请重新登录');
-    if (staff.role !== 'building-manager') throw new ForbiddenException('仅正式楼长可操作夜宵售后');
+    const staff = await this.db.staff.findUnique({
+      where: { id: staffId },
+      select: { role: true, status: true },
+    });
+    if (!staff || staff.status === 'deleted')
+      throw new ForbiddenException('员工身份已失效，请重新登录');
+    if (staff.role !== 'building-manager')
+      throw new ForbiddenException('仅正式楼长可操作夜宵售后');
   }
 
   /** 楼长售后列表（IKXW9K Q11）：pending=待处理（requested）；handled=已处理（含退款/驳回/用户撤回）。 */
   async managerAfterSales(staffId: string, scope: 'pending' | 'handled') {
     const store = await this.inventory.myStore(staffId);
-    const where = scope === 'pending'
-      ? { storeId: store.id, afterSaleStatus: 'requested' }
-      : { storeId: store.id, OR: [{ afterSaleStatus: { in: ['resolved', 'rejected', 'withdrawn'] } }, { refund: { isNot: null } }] };
+    const where =
+      scope === 'pending'
+        ? { storeId: store.id, afterSaleStatus: 'requested' }
+        : {
+            storeId: store.id,
+            OR: [
+              {
+                afterSaleStatus: { in: ['resolved', 'rejected', 'withdrawn'] },
+              },
+              { refund: { isNot: null } },
+            ],
+          };
     const rows = await this.db.nightOrder.findMany({
       where,
       orderBy: { createdAt: 'desc' },
       take: 100,
       select: {
-        id: true, orderNo: true, productAmount: true, couponDiscount: true, payableAmount: true,
-        status: true, statusText: true, afterSaleStatus: true, createdAt: true, address: true, timeline: true,
-        refund: { select: { totalAmount: true, status: true, operatorId: true, completedAt: true } },
+        id: true,
+        orderNo: true,
+        productAmount: true,
+        couponDiscount: true,
+        payableAmount: true,
+        status: true,
+        statusText: true,
+        afterSaleStatus: true,
+        createdAt: true,
+        address: true,
+        timeline: true,
+        refund: {
+          select: {
+            totalAmount: true,
+            status: true,
+            operatorId: true,
+            completedAt: true,
+          },
+        },
       },
     });
-    return rows.map(row => {
+    return rows.map((row) => {
       const addr = (row.address ?? {}) as Record<string, unknown>;
       const payload = NightOrderService.afterSalePayload(row.timeline);
-      const fallbackAmount = Math.max(0, (row.productAmount ?? row.payableAmount) - (row.couponDiscount ?? 0));
+      const fallbackAmount = Math.max(
+        0,
+        (row.productAmount ?? row.payableAmount) - (row.couponDiscount ?? 0),
+      );
       return {
         id: row.id,
         orderNo: row.orderNo,
@@ -858,19 +1303,23 @@ export class NightOrderService implements NightPaymentHandler {
         orderStatus: row.status,
         orderStatusText: row.statusText,
         afterSaleStatus: row.afterSaleStatus,
-        escalated: row.afterSaleStatus === 'requested' && NightOrderService.afterSaleEscalated(row.timeline),
-        contactName: String(addr.contactName ?? '') || '用户',
-        buildingName: String(addr.buildingName ?? ''),
-        room: String(addr.room ?? ''),
+        escalated:
+          row.afterSaleStatus === 'requested' &&
+          NightOrderService.afterSaleEscalated(row.timeline),
+        contactName: jsonNonEmptyStr(addr.contactName, '用户'),
+        buildingName: jsonStr(addr.buildingName),
+        room: jsonStr(addr.room),
         createdAt: row.createdAt,
         ...payload,
         requestedAmount: payload?.requestedAmount ?? fallbackAmount,
-        refund: row.refund ? {
-          totalAmount: row.refund.totalAmount,
-          status: row.refund.status,
-          operatorId: row.refund.operatorId,
-          completedAt: row.refund.completedAt,
-        } : null,
+        refund: row.refund
+          ? {
+              totalAmount: row.refund.totalAmount,
+              status: row.refund.status,
+              operatorId: row.refund.operatorId,
+              completedAt: row.refund.completedAt,
+            }
+          : null,
       };
     });
   }
@@ -878,7 +1327,9 @@ export class NightOrderService implements NightPaymentHandler {
   /** 待处理数（夜宵经营入口角标）。 */
   async managerAfterSaleSummary(staffId: string) {
     const store = await this.inventory.myStore(staffId);
-    const pending = await this.db.nightOrder.count({ where: { storeId: store.id, afterSaleStatus: 'requested' } });
+    const pending = await this.db.nightOrder.count({
+      where: { storeId: store.id, afterSaleStatus: 'requested' },
+    });
     return { pending };
   }
 
@@ -891,29 +1342,48 @@ export class NightOrderService implements NightPaymentHandler {
       where: { id },
       select: { storeId: true, afterSaleStatus: true, timeline: true },
     });
-    if (!order || order.storeId !== store.id) throw new NotFoundException('订单不存在或非本店订单');
-    if (order.afterSaleStatus !== 'requested') throw new BadRequestException('售后状态已变化，请刷新');
+    if (!order || order.storeId !== store.id)
+      throw new NotFoundException('订单不存在或非本店订单');
+    if (order.afterSaleStatus !== 'requested')
+      throw new BadRequestException('售后状态已变化，请刷新');
     const payload = NightOrderService.afterSalePayload(order.timeline);
-    const refund = await this.refunds.request(id, {
-      kind: 'admin',
-      operatorId: staffId,
-      ...(payload?.requestedAmount != null ? { productAmount: payload.requestedAmount } : {}),
-      restock: false,
-      reason: '楼长同意售后退款',
-    }, staffId);
+    const refund = await this.refunds.request(
+      id,
+      {
+        kind: 'admin',
+        operatorId: staffId,
+        ...(payload?.requestedAmount != null
+          ? { productAmount: payload.requestedAmount }
+          : {}),
+        restock: false,
+        reason: '楼长同意售后退款',
+      },
+      staffId,
+    );
     if (refund.status === 'failed') {
-      throw new BadRequestException(refund.errorMessage || '退款发起失败，请稍后重试或联系平台处理');
+      throw new BadRequestException(
+        refund.errorMessage || '退款发起失败，请稍后重试或联系平台处理',
+      );
     }
-    const afterSaleStatus = refund.status === 'succeeded' ? 'resolved' : 'refund-processing';
-    return { id, afterSaleStatus, refund: { totalAmount: refund.totalAmount, status: refund.status } };
+    const afterSaleStatus =
+      refund.status === 'succeeded' ? 'resolved' : 'refund-processing';
+    return {
+      id,
+      afterSaleStatus,
+      refund: { totalAmount: refund.totalAmount, status: refund.status },
+    };
   }
 
   /** 楼长拒绝售后：复用后台驳回（状态机/审计/用户通知/佣金解锁全复用）。 */
   async managerRejectAfterSale(staffId: string, id: string, reason: string) {
     await this.managerRoleGuard(staffId);
     const store = await this.inventory.myStore(staffId);
-    const order = await this.db.nightOrder.findUnique({ where: { id }, select: { storeId: true } });
-    if (!order || order.storeId !== store.id) throw new NotFoundException('订单不存在或非本店订单');
+    const order = await this.db.nightOrder.findUnique({
+      where: { id },
+      select: { storeId: true },
+    });
+    if (!order || order.storeId !== store.id)
+      throw new NotFoundException('订单不存在或非本店订单');
     await this.rejectAfterSale(staffId, id, reason, staffId);
     return { id, afterSaleStatus: 'rejected' };
   }
@@ -923,18 +1393,43 @@ export class NightOrderService implements NightPaymentHandler {
   async managerEscalateAfterSale(staffId: string, id: string) {
     await this.managerRoleGuard(staffId);
     const store = await this.inventory.myStore(staffId);
-    return this.db.$transaction(async tx => {
+    return this.db.$transaction(async (tx) => {
       await this.inventory.lockStore(tx, store.id, staffId);
-      const order = await tx.nightOrder.findUnique({ where: { id }, select: { storeId: true, afterSaleStatus: true, timeline: true } });
-      if (!order || order.storeId !== store.id) throw new NotFoundException('订单不存在或非本店订单');
-      if (order.afterSaleStatus !== 'requested') throw new BadRequestException('售后状态已变化，请刷新');
+      const order = await tx.nightOrder.findUnique({
+        where: { id },
+        select: { storeId: true, afterSaleStatus: true, timeline: true },
+      });
+      if (!order || order.storeId !== store.id)
+        throw new NotFoundException('订单不存在或非本店订单');
+      if (order.afterSaleStatus !== 'requested')
+        throw new BadRequestException('售后状态已变化，请刷新');
       const timeline = asTimeline(order.timeline);
-      if (timeline.some(step => step.key === 'after-sale-escalated')) return { id, escalated: true };
+      if (timeline.some((step) => step.key === 'after-sale-escalated'))
+        return { id, escalated: true };
       await tx.nightOrder.update({
         where: { id },
-        data: { timeline: json([...timeline, { key: 'after-sale-escalated', title: '已转交平台处理', operatorId: staffId, time: new Date().toISOString() }]) },
+        data: {
+          timeline: json([
+            ...timeline,
+            {
+              key: 'after-sale-escalated',
+              title: '已转交平台处理',
+              operatorId: staffId,
+              time: new Date().toISOString(),
+            },
+          ]),
+        },
       });
-      await tx.auditLog.create({ data: { campusId: store.campusId, operator: staffId, action: 'night.after-sale.escalate', entityType: 'night-order', entityId: id, after: {} } });
+      await tx.auditLog.create({
+        data: {
+          campusId: store.campusId,
+          operator: staffId,
+          action: 'night.after-sale.escalate',
+          entityType: 'night-order',
+          entityId: id,
+          after: {},
+        },
+      });
       return { id, escalated: true };
     });
   }
@@ -952,18 +1447,36 @@ export class NightOrderService implements NightPaymentHandler {
     let escalated = 0;
     for (const row of rows) {
       const preTimeline = asTimeline(row.timeline);
-      const preEntry = [...preTimeline].reverse().find(step => step.key === 'after-sale');
-      if (!preEntry?.time || new Date(preEntry.time).getTime() > deadline) continue;
-      if (preTimeline.some(step => step.key === 'after-sale-escalated')) continue;
-      const marked = await this.db.$transaction(async tx => {
+      const preEntry = [...preTimeline]
+        .reverse()
+        .find((step) => step.key === 'after-sale');
+      if (!preEntry?.time || new Date(preEntry.time).getTime() > deadline)
+        continue;
+      if (preTimeline.some((step) => step.key === 'after-sale-escalated'))
+        continue;
+      const marked = await this.db.$transaction(async (tx) => {
         if (row.storeId) await this.inventory.lockStore(tx, row.storeId);
-        const current = await tx.nightOrder.findUnique({ where: { id: row.id }, select: { afterSaleStatus: true, timeline: true } });
+        const current = await tx.nightOrder.findUnique({
+          where: { id: row.id },
+          select: { afterSaleStatus: true, timeline: true },
+        });
         if (!current || current.afterSaleStatus !== 'requested') return false;
         const timeline = asTimeline(current.timeline);
-        if (timeline.some(step => step.key === 'after-sale-escalated')) return false;
+        if (timeline.some((step) => step.key === 'after-sale-escalated'))
+          return false;
         await tx.nightOrder.update({
           where: { id: row.id },
-          data: { timeline: json([...timeline, { key: 'after-sale-escalated', title: '超时转交平台处理', description: '售后申请超过24小时未处理，已升级平台', time: new Date().toISOString() }]) },
+          data: {
+            timeline: json([
+              ...timeline,
+              {
+                key: 'after-sale-escalated',
+                title: '超时转交平台处理',
+                description: '售后申请超过24小时未处理，已升级平台',
+                time: new Date().toISOString(),
+              },
+            ]),
+          },
         });
         return true;
       });
@@ -981,12 +1494,21 @@ export class NightOrderService implements NightPaymentHandler {
     const order = await this.db.nightOrder.findUnique({ where: { id } });
     if (!order) throw new NotFoundException('订单不存在');
     if (order.storeId !== storeId) throw new ForbiddenException('非本店订单');
-    if (order.managerStaffId !== staffId) throw new ForbiddenException('非本人经营订单');
-    if (order.afterSaleStatus === 'refund-processing') throw new BadRequestException('退款正在核对，暂不可接单');
+    if (order.managerStaffId !== staffId)
+      throw new ForbiddenException('非本人经营订单');
+    if (order.afterSaleStatus === 'refund-processing')
+      throw new BadRequestException('退款正在核对，暂不可接单');
     if (order.status !== 'pending-accept')
       throw new BadRequestException('当前状态不可接单');
     const won = await this.db.nightOrder.updateMany({
-      where: { id, status: 'pending-accept', OR: [{ afterSaleStatus: null }, { afterSaleStatus: { not: 'refund-processing' } }] },
+      where: {
+        id,
+        status: 'pending-accept',
+        OR: [
+          { afterSaleStatus: null },
+          { afterSaleStatus: { not: 'refund-processing' } },
+        ],
+      },
       data: {
         status: 'delivering',
         statusText: STATUS_TEXT.delivering,
@@ -1003,7 +1525,9 @@ export class NightOrderService implements NightPaymentHandler {
     if (!won.count) throw new BadRequestException('订单状态已变化');
     await this.db.notification.create({
       data: {
-        userId: order.userId, businessType: 'night', orderId: order.id,
+        userId: order.userId,
+        businessType: 'night',
+        orderId: order.id,
         type: 'order',
         title: '夜宵订单已接单',
         content: `订单 ${order.orderNo} 楼长已接单，正在为你配送。`,
@@ -1030,7 +1554,8 @@ export class NightOrderService implements NightPaymentHandler {
       if (order.storeId !== storeId) throw new ForbiddenException('非本店订单');
       if (order.managerStaffId !== staffId)
         throw new ForbiddenException('非本人经营订单');
-      if (order.afterSaleStatus === 'refund-processing') throw new BadRequestException('退款正在核对，暂不可送达');
+      if (order.afterSaleStatus === 'refund-processing')
+        throw new BadRequestException('退款正在核对，暂不可送达');
       if (order.status === 'completed') return;
       if (order.status !== 'delivering')
         throw new BadRequestException('当前状态不可标记送达');
@@ -1061,7 +1586,9 @@ export class NightOrderService implements NightPaymentHandler {
         });
       await tx.notification.create({
         data: {
-          userId: order.userId, businessType: 'night', orderId: order.id,
+          userId: order.userId,
+          businessType: 'night',
+          orderId: order.id,
           type: 'delivery',
           title: '夜宵订单已送达',
           content: `订单 ${order.orderNo} 已送达并完成，可在订单详情查看。`,
@@ -1069,7 +1596,19 @@ export class NightOrderService implements NightPaymentHandler {
       });
       return order;
     });
-    if (delivered && this.push) void this.push.orderStatusPush({ ...delivered, businessType: 'night', status: 'delivered', statusText: '已送达' }).catch(error => this.logger.warn(`夜宵用户送达通知失败：${error.message}`));
+    if (delivered && this.push)
+      void this.push
+        .orderStatusPush({
+          ...delivered,
+          businessType: 'night',
+          status: 'delivered',
+          statusText: '已送达',
+        })
+        .catch((error: unknown) =>
+          this.logger.warn(
+            `夜宵用户送达通知失败：${error instanceof Error ? error.message : String(error)}`,
+          ),
+        );
     return { id, status: 'completed' };
   }
 
@@ -1099,8 +1638,16 @@ export class NightOrderService implements NightPaymentHandler {
       expectedMerchantId: order.payMerchantId ?? undefined,
       expectedAppId: order.payAppId ?? undefined,
     });
-    if (payParams.merchantId) await this.db.nightOrder.update({ where: { id: order.id }, data: { payMerchantId: payParams.merchantId, payAppId: payParams.appId } });
-    const { merchantId: _merchant, ...clientParams } = payParams;
+    if (payParams.merchantId)
+      await this.db.nightOrder.update({
+        where: { id: order.id },
+        data: {
+          payMerchantId: payParams.merchantId,
+          payAppId: payParams.appId,
+        },
+      });
+    const { merchantId, ...clientParams } = payParams;
+    void merchantId;
     return {
       orderId: order.id,
       orderNo: order.orderNo,
@@ -1111,10 +1658,7 @@ export class NightOrderService implements NightPaymentHandler {
 
   /** 支付结果轮询兜底：超 30 秒未收到回调时主动向微信查单落账。 */
   /** 售后原因类型 → 中文标签（IKWLHZ 追问/反馈145：时间线展示用中文） */
-  private static readonly AFTER_SALE_TYPE_LABEL: Record<
-    string,
-    string
-  > = {
+  private static readonly AFTER_SALE_TYPE_LABEL: Record<string, string> = {
     quality: '质量问题',
     missing: '少件漏发',
     damaged: '商品破损',
@@ -1187,7 +1731,9 @@ export class NightOrderService implements NightPaymentHandler {
           if (frozen.count)
             await tx.notification.create({
               data: {
-                userId: order.userId, businessType: 'night', orderId: order.id,
+                userId: order.userId,
+                businessType: 'night',
+                orderId: order.id,
                 type: 'order',
                 title: '夜宵订单异常提醒',
                 content: `订单 ${order.orderNo} 支付已收到但订单已超时关闭，客服会尽快处理退款，请勿重复支付。`,
@@ -1210,7 +1756,10 @@ export class NightOrderService implements NightPaymentHandler {
           status: 'pending-accept',
           statusText: STATUS_TEXT['pending-accept'],
           paidAt,
-          timeoutAt: new Date(paidAt.getTime() + (store?.campus.nightAcceptTimeout ?? 30) * 60_000),
+          timeoutAt: new Date(
+            paidAt.getTime() +
+              (store?.campus.nightAcceptTimeout ?? 30) * 60_000,
+          ),
           wxTransactionId: transactionId,
           timeline: json([
             ...asTimeline(order.timeline),
@@ -1266,17 +1815,49 @@ export class NightOrderService implements NightPaymentHandler {
       });
       await tx.notification.create({
         data: {
-          userId: order.userId, businessType: 'night', orderId: order.id,
+          userId: order.userId,
+          businessType: 'night',
+          orderId: order.id,
           type: 'order',
           title: '夜宵订单支付成功',
           content: `订单 ${order.orderNo} 支付成功，楼长即将接单配送。`,
         },
       });
-      return { order, manager: store?.managerStaffId ? { orderId: order.id, staffId: store.managerStaffId, campusId: store.campusId, orderNo: order.orderNo, amountFen: order.payableAmount, buildingName: store.building.name } : null };
+      return {
+        order,
+        manager: store?.managerStaffId
+          ? {
+              orderId: order.id,
+              staffId: store.managerStaffId,
+              campusId: store.campusId,
+              orderNo: order.orderNo,
+              amountFen: order.payableAmount,
+              buildingName: store.building.name,
+            }
+          : null,
+      };
     });
     if (notification && this.push) {
-      if (notification.manager) void this.push.notifyNightManagerNewOrder(notification.manager).catch(error => this.logger.warn(`夜宵楼长新单通知失败：${error.message}`));
-      void this.push.orderStatusPush({ ...notification.order, businessType: 'night', status: 'paid', statusText: '支付成功' }).catch(error => this.logger.warn(`夜宵用户支付通知失败：${error.message}`));
+      if (notification.manager)
+        void this.push
+          .notifyNightManagerNewOrder(notification.manager)
+          .catch((error: unknown) =>
+            this.logger.warn(
+              `夜宵楼长新单通知失败：${error instanceof Error ? error.message : String(error)}`,
+            ),
+          );
+      void this.push
+        .orderStatusPush({
+          ...notification.order,
+          businessType: 'night',
+          status: 'paid',
+          statusText: '支付成功',
+        })
+        .catch((error: unknown) =>
+          this.logger.warn(
+            `夜宵用户支付通知失败：${error instanceof Error ? error.message : String(error)}`,
+          ),
+        );
     }
   }
 
@@ -1292,11 +1873,17 @@ export class NightOrderService implements NightPaymentHandler {
       });
       if (!intent) throw new NotFoundException('押金支付单不存在');
       if (intent.status === 'gateway-closed')
-        throw new ConflictException('押金支付通知与原商户已确认的终态冲突，请核对原单');
+        throw new ConflictException(
+          '押金支付通知与原商户已确认的终态冲突，请核对原单',
+        );
       // 幂等：条件抢占 paid 位，败者直接返回
       const won = await tx.nightDepositOrder.updateMany({
         where: { id: intent.id, status: { in: ['pending', 'closed'] } },
-        data: { status: 'paid', paidAt: new Date(), wxTransactionId: transactionId },
+        data: {
+          status: 'paid',
+          paidAt: new Date(),
+          wxTransactionId: transactionId,
+        },
       });
       if (!won.count) return;
       await tx.nightDepositTxn.create({
@@ -1319,61 +1906,169 @@ export class NightOrderService implements NightPaymentHandler {
 
   /** 网关结果持久化，成功后才结算库存/券/佣金；处理中可重复调用核对原申请。 */
   async adminRefund(operatorId: string, orderId: string, body: NightRefundDto) {
-    const request = await this.refunds.request(orderId, { kind: 'admin', operatorId, productAmount: body.productRefund, refundDeliveryFee: body.refundDeliveryFee, restock: body.restock, reason: body.reason });
-    const order = await this.db.nightOrder.findUniqueOrThrow({ where: { id: orderId } });
-    return { id: orderId, refundId: request.id, refundStatus: request.status, refundAmount: request.totalAmount, fullRefund: request.totalAmount === order.payableAmount, message: request.errorMessage };
+    const request = await this.refunds.request(orderId, {
+      kind: 'admin',
+      operatorId,
+      productAmount: body.productRefund,
+      refundDeliveryFee: body.refundDeliveryFee,
+      restock: body.restock,
+      reason: body.reason,
+    });
+    const order = await this.db.nightOrder.findUniqueOrThrow({
+      where: { id: orderId },
+    });
+    return {
+      id: orderId,
+      refundId: request.id,
+      refundStatus: request.status,
+      refundAmount: request.totalAmount,
+      fullRefund: request.totalAmount === order.payableAmount,
+      message: request.errorMessage,
+    };
   }
 
-  async reconcilePendingRefunds(limit = 50) { return this.refunds.reconcileDue(limit); }
-  async reconcilePendingDepositRefunds(limit = 50) { return new NightDepositRefundService(this.db, this.payments, this.inventory).reconcileDue(limit); }
+  async reconcilePendingRefunds(limit = 50) {
+    return this.refunds.reconcileDue(limit);
+  }
+  async reconcilePendingDepositRefunds(limit = 50) {
+    return new NightDepositRefundService(
+      this.db,
+      this.payments,
+      this.inventory,
+    ).reconcileDue(limit);
+  }
 
   async syncRefund(orderId: string) {
-    const request = await this.db.nightRefund.findUnique({ where: { orderId } });
+    const request = await this.db.nightRefund.findUnique({
+      where: { orderId },
+    });
     if (!request) throw new BadRequestException('该订单尚未申请退款');
     await this.refunds.reconcile(request.id);
     return this.adminOrderDetail(orderId);
   }
 
   async settlementCampusIds(batch: string) {
-    const rows = await this.db.nightCommissionTxn.findMany({ where: { settleBatch: batch }, select: { store: { select: { campusId: true } } }, distinct: ['storeId'] });
+    const rows = await this.db.nightCommissionTxn.findMany({
+      where: { settleBatch: batch },
+      select: { store: { select: { campusId: true } } },
+      distinct: ['storeId'],
+    });
     if (!rows.length) throw new NotFoundException('批次不存在');
-    return [...new Set(rows.map(row => row.store.campusId))];
+    return [...new Set(rows.map((row) => row.store.campusId))];
   }
 
   private async finalizeRefund(tx: Tx, request: NightRefund) {
-    const order = await tx.nightOrder.findUniqueOrThrow({ where: { id: request.orderId } });
-    const productPaid = order.productAmount - order.couponDiscount;
+    const order = await tx.nightOrder.findUniqueOrThrow({
+      where: { id: request.orderId },
+    });
     const productsReturned = request.fullProductRefund;
     const fullRefund = request.totalAmount === order.payableAmount;
     const timeline = asTimeline(order.timeline);
-    if (timeline.some(step => step.key === 'refund' && (step as NightTimelineStep & {refundId?: string}).refundId === request.id)) return;
-    const status = request.kind === 'cancel' ? 'cancelled' : productsReturned ? 'refunded' : request.originalStatus;
-    await tx.nightOrder.update({ where: { id: order.id }, data: {
-      status,
-      statusText: request.kind === 'cancel' ? '已取消并退款' : productsReturned && !fullRefund ? '商品已退款，配送费保留' : STATUS_TEXT[status] || order.statusText,
-      afterSaleStatus: 'resolved',
-      timeline: json([...timeline, { key: 'refund', title: '退款已到账 ¥' + (request.totalAmount / 100).toFixed(2), time: new Date().toISOString(), refundId: request.id, productRefund: request.productAmount, feeRefund: request.deliveryFeeAmount }]),
-    } });
+    if (
+      timeline.some(
+        (step) => step.key === 'refund' && step.refundId === request.id,
+      )
+    )
+      return;
+    const status =
+      request.kind === 'cancel'
+        ? 'cancelled'
+        : productsReturned
+          ? 'refunded'
+          : request.originalStatus;
+    await tx.nightOrder.update({
+      where: { id: order.id },
+      data: {
+        status,
+        statusText:
+          request.kind === 'cancel'
+            ? '已取消并退款'
+            : productsReturned && !fullRefund
+              ? '商品已退款，配送费保留'
+              : STATUS_TEXT[status] || order.statusText,
+        afterSaleStatus: 'resolved',
+        timeline: json([
+          ...timeline,
+          {
+            key: 'refund',
+            title: '退款已到账 ¥' + (request.totalAmount / 100).toFixed(2),
+            time: new Date().toISOString(),
+            refundId: request.id,
+            productRefund: request.productAmount,
+            feeRefund: request.deliveryFeeAmount,
+          },
+        ]),
+      },
+    });
     if (request.restock && productsReturned) {
       await this.releaseOrderResources(tx, order);
     } else if (productsReturned && order.quotaHeld > 0) {
-      if (!order.managerStaffId) throw new BadRequestException('订单缺少原经营者，请核对');
-      const items = (order.items as unknown as NightOrderLine[]).map(line => ({
-        nightProductId: line.nightProductId, name: line.name, quantity: line.quantity, delta: 0,
-        value: line.inventoryValue ?? line.price * line.quantity,
-        unitValue: (line.inventoryValue ?? line.price * line.quantity) / line.quantity, bookQuantity: line.quantity,
-      }));
-      await tx.nightInventoryReport.create({ data: {
-        storeId: order.storeId, managerStaffId: order.managerStaffId, kind: 'order-loss', requestId: 'refund-' + order.id, items: json(items), heldValue: order.quotaHeld, reason: '订单退款未回库：' + request.reason,
-      } });
-      await tx.nightOrder.update({ where: { id: order.id }, data: { quotaHeld: 0 } });
+      if (!order.managerStaffId)
+        throw new BadRequestException('订单缺少原经营者，请核对');
+      const items = (order.items as unknown as NightOrderLine[]).map(
+        (line) => ({
+          nightProductId: line.nightProductId,
+          name: line.name,
+          quantity: line.quantity,
+          delta: 0,
+          value: line.inventoryValue ?? line.price * line.quantity,
+          unitValue:
+            (line.inventoryValue ?? line.price * line.quantity) / line.quantity,
+          bookQuantity: line.quantity,
+        }),
+      );
+      await tx.nightInventoryReport.create({
+        data: {
+          storeId: order.storeId,
+          managerStaffId: order.managerStaffId,
+          kind: 'order-loss',
+          requestId: 'refund-' + order.id,
+          items: json(items),
+          heldValue: order.quotaHeld,
+          reason: '订单退款未回库：' + request.reason,
+        },
+      });
+      await tx.nightOrder.update({
+        where: { id: order.id },
+        data: { quotaHeld: 0 },
+      });
     }
-    if (request.kind === 'cancel') await this.reverseCommission(tx, order.id, '订单取消退款成功冲销');
-    else await this.adjustCommissionOnRefund(tx, order, request.productAmount, request.deliveryFeeAmount);
-    if (productsReturned && order.couponId) await tx.userCoupon.updateMany({ where: { id: order.couponId, status: 'used' }, data: { status: 'released' } });
+    if (request.kind === 'cancel')
+      await this.reverseCommission(tx, order.id, '订单取消退款成功冲销');
+    else
+      await this.adjustCommissionOnRefund(
+        tx,
+        order,
+        request.productAmount,
+        request.deliveryFeeAmount,
+      );
+    if (productsReturned && order.couponId)
+      await tx.userCoupon.updateMany({
+        where: { id: order.couponId, status: 'used' },
+        data: { status: 'released' },
+      });
     // 商品全退但保留配送费时，保留部分应进入待结算，不遗留在预计收入中。
-    if (request.kind !== 'cancel' && productsReturned) await tx.nightCommissionTxn.updateMany({ where: { orderId: order.id, status: 'estimated' }, data: { status: 'pending' } });
-    await tx.notification.create({ data: { userId: order.userId, businessType: 'night', orderId: order.id, type: 'refund', title: request.kind === 'cancel' ? '夜宵订单已取消并退款' : '夜宵退款已完成', content: '订单 ' + order.orderNo + ' 已退款 ¥' + (request.totalAmount / 100).toFixed(2) + '。' } });
+    if (request.kind !== 'cancel' && productsReturned)
+      await tx.nightCommissionTxn.updateMany({
+        where: { orderId: order.id, status: 'estimated' },
+        data: { status: 'pending' },
+      });
+    await tx.notification.create({
+      data: {
+        userId: order.userId,
+        businessType: 'night',
+        orderId: order.id,
+        type: 'refund',
+        title:
+          request.kind === 'cancel' ? '夜宵订单已取消并退款' : '夜宵退款已完成',
+        content:
+          '订单 ' +
+          order.orderNo +
+          ' 已退款 ¥' +
+          (request.totalAmount / 100).toFixed(2) +
+          '。',
+      },
+    });
   }
 
   /** 佣金退款联动（PRD 6.6/T19/T20）：重算 adjust + 配送费 clawback。 */
@@ -1416,14 +2111,17 @@ export class NightOrderService implements NightPaymentHandler {
             base: newBase,
             rate: order.commissionRate,
             amount: delta, // 负向调整（跨期冲回）
-            status: commissionRow.status === 'settled' ? 'pending' : commissionRow.status,
+            status:
+              commissionRow.status === 'settled'
+                ? 'pending'
+                : commissionRow.status,
             settleBatch: null,
             remark: `退款重算：基数 ${newBase}，应得 ${newAmount}，调整 ${delta}`,
           },
         });
       }
     }
-    const feeRow = originals.find(row => row.type === 'deliveryFee');
+    const feeRow = originals.find((row) => row.type === 'deliveryFee');
     if (feeRefund > 0 && feeRow) {
       await tx.nightCommissionTxn.create({
         data: {
@@ -1473,7 +2171,10 @@ export class NightOrderService implements NightPaymentHandler {
       select: { afterSaleStatus: true, status: true },
     });
     if (!order) return;
-    if (['requested', 'refund-processing'].includes(order.afterSaleStatus || '')) return;
+    if (
+      ['requested', 'refund-processing'].includes(order.afterSaleStatus || '')
+    )
+      return;
     await this.db.nightCommissionTxn.updateMany({
       where: { orderId, status: 'estimated' },
       data: { status: 'pending' },
@@ -1603,66 +2304,138 @@ export class NightOrderService implements NightPaymentHandler {
 
   /* ==================== 后台：订单查询 / 结算 ==================== */
 
-  async adminOrders(campusId: string, filters: { storeId?: string; status?: string; date?: string }) {
+  async adminOrders(
+    campusId: string,
+    filters: { storeId?: string; status?: string; date?: string },
+  ) {
     return (await this.adminOrdersPage(campusId, filters, '1', '100')).items;
   }
 
-  async adminOrdersPage(campusId: string, filters: { storeId?: string; status?: string; date?: string; keyword?: string; afterSaleStatus?: string }, page?: string, pageSize?: string) {
-    if (filters.status && !Object.keys(STATUS_TEXT).includes(filters.status)) throw new BadRequestException('订单状态无效');
-    if (filters.date && !/^\d{4}-\d{2}-\d{2}$/.test(filters.date)) throw new BadRequestException('营业日格式无效');
-    if (filters.afterSaleStatus && !['requested', 'refund-processing', 'resolved', 'rejected', 'withdrawn'].includes(filters.afterSaleStatus)) throw new BadRequestException('售后状态无效');
+  async adminOrdersPage(
+    campusId: string,
+    filters: {
+      storeId?: string;
+      status?: string;
+      date?: string;
+      keyword?: string;
+      afterSaleStatus?: string;
+    },
+    page?: string,
+    pageSize?: string,
+  ) {
+    if (filters.status && !Object.keys(STATUS_TEXT).includes(filters.status))
+      throw new BadRequestException('订单状态无效');
+    if (filters.date && !/^\d{4}-\d{2}-\d{2}$/.test(filters.date))
+      throw new BadRequestException('营业日格式无效');
+    if (
+      filters.afterSaleStatus &&
+      ![
+        'requested',
+        'refund-processing',
+        'resolved',
+        'rejected',
+        'withdrawn',
+      ].includes(filters.afterSaleStatus)
+    )
+      throw new BadRequestException('售后状态无效');
     const keyword = filters.keyword?.trim().slice(0, 80);
     const where: Prisma.NightOrderWhereInput = {
       store: { ...(campusId ? { campusId } : {}) },
       ...(filters.storeId ? { storeId: filters.storeId } : {}),
       ...(filters.status ? { status: filters.status } : {}),
       ...(filters.date ? { businessDate: filters.date } : {}),
-      ...(filters.afterSaleStatus ? { afterSaleStatus: filters.afterSaleStatus } : {}),
-      ...(keyword ? { OR: [
-        { orderNo: { contains: keyword } }, { user: { nickname: { contains: keyword } } }, { user: { phone: { contains: keyword } } },
-        { address: { path: ['buildingName'], string_contains: keyword } }, { address: { path: ['room'], string_contains: keyword } },
-      ] } : {}),
+      ...(filters.afterSaleStatus
+        ? { afterSaleStatus: filters.afterSaleStatus }
+        : {}),
+      ...(keyword
+        ? {
+            OR: [
+              { orderNo: { contains: keyword } },
+              { user: { nickname: { contains: keyword } } },
+              { user: { phone: { contains: keyword } } },
+              { address: { path: ['buildingName'], string_contains: keyword } },
+              { address: { path: ['room'], string_contains: keyword } },
+            ],
+          }
+        : {}),
     };
     const paging = parsePagination(page, pageSize);
     const [rows, total] = await Promise.all([
-      this.db.nightOrder.findMany({ where, include: { refund: true, store: { include: { building: { select: { name: true } } } }, user: { select: { id: true, nickname: true, phone: true } } }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: (paging.page - 1) * paging.pageSize, take: paging.pageSize }),
+      this.db.nightOrder.findMany({
+        where,
+        include: {
+          refund: true,
+          store: { include: { building: { select: { name: true } } } },
+          user: { select: { id: true, nickname: true, phone: true } },
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: (paging.page - 1) * paging.pageSize,
+        take: paging.pageSize,
+      }),
       this.db.nightOrder.count({ where }),
     ]);
     // IKXW9K Q14：处理人解析（楼长姓名 / 后台账号，含退款与拒绝双源）+ 售后申请时间、超时与转交标记
     const legacyRejectedIds = rows
-      .filter(o => o.afterSaleStatus === 'rejected' && !o.refund?.operatorId && !NightOrderService.afterSaleReviewOperatorId(o.timeline))
-      .map(o => o.id);
+      .filter(
+        (o) =>
+          o.afterSaleStatus === 'rejected' &&
+          !o.refund?.operatorId &&
+          !NightOrderService.afterSaleReviewOperatorId(o.timeline),
+      )
+      .map((o) => o.id);
     const rejectAuditMap = new Map<string, string>();
     if (legacyRejectedIds.length) {
       const logs = await this.db.auditLog.findMany({
-        where: { action: 'night.after-sale.reject', entityType: 'night-order', entityId: { in: legacyRejectedIds } },
+        where: {
+          action: 'night.after-sale.reject',
+          entityType: 'night-order',
+          entityId: { in: legacyRejectedIds },
+        },
         orderBy: { createdAt: 'desc' },
         select: { entityId: true, operator: true },
       });
       for (const log of logs) {
-        if (log.entityId && log.operator && !rejectAuditMap.has(log.entityId)) rejectAuditMap.set(log.entityId, log.operator);
+        if (log.entityId && log.operator && !rejectAuditMap.has(log.entityId))
+          rejectAuditMap.set(log.entityId, log.operator);
       }
     }
     const resolveOperatorId = (o: (typeof rows)[number]) =>
-      o.refund?.operatorId ?? NightOrderService.afterSaleReviewOperatorId(o.timeline) ?? rejectAuditMap.get(o.id) ?? null;
-    const operatorIds = [...new Set(rows.map(resolveOperatorId).filter((v): v is string => !!v))];
+      o.refund?.operatorId ??
+      NightOrderService.afterSaleReviewOperatorId(o.timeline) ??
+      rejectAuditMap.get(o.id) ??
+      null;
+    const operatorIds = [
+      ...new Set(rows.map(resolveOperatorId).filter((v): v is string => !!v)),
+    ];
     const [staffOps, adminOps] = operatorIds.length
       ? await Promise.all([
-          this.db.staff.findMany({ where: { id: { in: operatorIds } }, select: { id: true, name: true } }),
-          this.db.adminAccount.findMany({ where: { id: { in: operatorIds } }, select: { id: true, username: true, nickname: true } }),
+          this.db.staff.findMany({
+            where: { id: { in: operatorIds } },
+            select: { id: true, name: true },
+          }),
+          this.db.adminAccount.findMany({
+            where: { id: { in: operatorIds } },
+            select: { id: true, username: true, nickname: true },
+          }),
         ])
       : [[], []];
     const operatorName = (id?: string | null): string | null => {
       if (!id) return null;
-      const s = staffOps.find(x => x.id === id);
+      const s = staffOps.find((x) => x.id === id);
       if (s) return `楼长 ${s.name}`;
-      const a = adminOps.find(x => x.id === id);
+      const a = adminOps.find((x) => x.id === id);
       return a ? `后台 ${a.nickname || a.username}` : null;
     };
-    const items = rows.map(o => {
+    const items = rows.map((o) => {
       const payload = NightOrderService.afterSalePayload(o.timeline);
-      const afterSaleOverdue = o.afterSaleStatus === 'requested' && !!payload?.appliedAt && Date.now() - new Date(payload.appliedAt).getTime() > 24 * 60 * 60 * 1000;
-      const afterSaleEscalated = o.afterSaleStatus === 'requested' && NightOrderService.afterSaleEscalated(o.timeline);
+      const afterSaleOverdue =
+        o.afterSaleStatus === 'requested' &&
+        !!payload?.appliedAt &&
+        Date.now() - new Date(payload.appliedAt).getTime() >
+          24 * 60 * 60 * 1000;
+      const afterSaleEscalated =
+        o.afterSaleStatus === 'requested' &&
+        NightOrderService.afterSaleEscalated(o.timeline);
       return {
         ...this.orderView(o),
         user: o.user,
@@ -1674,7 +2447,11 @@ export class NightOrderService implements NightPaymentHandler {
     });
     // 筛选待处理售后时，超时/已转交平台的单页内置顶，便于运营优先处理
     if (filters.afterSaleStatus === 'requested') {
-      items.sort((a, b) => Number(b.afterSaleOverdue || b.afterSaleEscalated) - Number(a.afterSaleOverdue || a.afterSaleEscalated));
+      items.sort(
+        (a, b) =>
+          Number(b.afterSaleOverdue || b.afterSaleEscalated) -
+          Number(a.afterSaleOverdue || a.afterSaleEscalated),
+      );
     }
     return { items, total, ...paging };
   }
@@ -1697,7 +2474,14 @@ export class NightOrderService implements NightPaymentHandler {
     if (!order) throw new NotFoundException('订单不存在');
     return {
       ...this.orderView(order),
-      ...(includeCost ? { items: (Array.isArray(order.items) ? order.items : []) as unknown as NightOrderLine[], profit: nightOrderProfit(order) } : {}),
+      ...(includeCost
+        ? {
+            items: (Array.isArray(order.items)
+              ? order.items
+              : []) as unknown as NightOrderLine[],
+            profit: nightOrderProfit(order),
+          }
+        : {}),
       user: order.user,
       manager: order.store.managerStaff,
       commissionTxns: order.commissionTxns,
@@ -1710,8 +2494,14 @@ export class NightOrderService implements NightPaymentHandler {
    */
   async settleBatch(campusId: string, storeIds?: string[]) {
     if (storeIds?.length) {
-      const allowed = await this.db.nightStore.count({ where: { id: { in: [...new Set(storeIds)] }, ...(campusId ? { campusId } : {}) } });
-      if (allowed !== new Set(storeIds).size) throw new ForbiddenException('结算店铺不属于当前校区或不存在');
+      const allowed = await this.db.nightStore.count({
+        where: {
+          id: { in: [...new Set(storeIds)] },
+          ...(campusId ? { campusId } : {}),
+        },
+      });
+      if (allowed !== new Set(storeIds).size)
+        throw new ForbiddenException('结算店铺不属于当前校区或不存在');
     }
     const scope = storeIds?.length
       ? storeIds
@@ -1731,7 +2521,12 @@ export class NightOrderService implements NightPaymentHandler {
         storeId: { in: scope },
         status: 'pending',
         settleBatch: null,
-        order: { OR: [{ afterSaleStatus: null }, { afterSaleStatus: { notIn: ['requested', 'refund-processing'] } }] },
+        order: {
+          OR: [
+            { afterSaleStatus: null },
+            { afterSaleStatus: { notIn: ['requested', 'refund-processing'] } },
+          ],
+        },
       },
       data: { status: 'settled', settleBatch: batch },
     });
@@ -1752,7 +2547,16 @@ export class NightOrderService implements NightPaymentHandler {
 
   /** 数据库按批次聚合全部流水，不按最近1000笔截断财务汇总。 */
   async settlements(campusId: string) {
-    const rows = await this.db.$queryRaw<Array<{ batch: string; txnCount: number; commissionTotal: bigint; deliveryFeeTotal: bigint; latestAt: Date; markedPaid: boolean }>>`
+    const rows = await this.db.$queryRaw<
+      Array<{
+        batch: string;
+        txnCount: number;
+        commissionTotal: bigint;
+        deliveryFeeTotal: bigint;
+        latestAt: Date;
+        markedPaid: boolean;
+      }>
+    >`
       SELECT t."settleBatch" AS batch, COUNT(*)::int AS "txnCount",
         COALESCE(SUM(CASE WHEN t.type = 'commission' THEN t.amount ELSE 0 END), 0) AS "commissionTotal",
         COALESCE(SUM(CASE WHEN t.type = 'deliveryFee' THEN t.amount ELSE 0 END), 0) AS "deliveryFeeTotal",
@@ -1761,22 +2565,54 @@ export class NightOrderService implements NightPaymentHandler {
       FROM "NightCommissionTxn" t JOIN "NightStore" s ON s.id = t."storeId"
       WHERE s."campusId" = ${campusId} AND t.status = 'settled' AND t."settleBatch" IS NOT NULL
       GROUP BY t."settleBatch" ORDER BY MAX(t."createdAt") DESC, t."settleBatch" DESC`;
-    return rows.map(row => ({ ...row, commissionTotal: Number(row.commissionTotal), deliveryFeeTotal: Number(row.deliveryFeeTotal), latestAt: row.latestAt.toISOString() }));
+    return rows.map((row) => ({
+      ...row,
+      commissionTotal: Number(row.commissionTotal),
+      deliveryFeeTotal: Number(row.deliveryFeeTotal),
+      latestAt: row.latestAt.toISOString(),
+    }));
   }
 
   /** 仅登记财务已在线下完成打款；沿用既有备注，批次串行且重复登记不再追加。 */
   async markBatchPaid(batch: string, operatorId: string, remark: string) {
-    return this.db.$transaction(async tx => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'night-settlement:' + batch}))`;
-      const list = await tx.nightCommissionTxn.findMany({ where: { settleBatch: batch, status: 'settled' }, select: { id: true, remark: true, store: { select: { campusId: true } } } });
-      if (!list.length) throw new NotFoundException('批次不存在或无已结算流水');
-      const outstanding = list.filter(row => !row.remark.includes(' | 已打款 '));
-      if (!outstanding.length) return { batch, txnCount: list.length, alreadyPaid: true };
-      const stamp = ` | 已打款 ${new Date().toISOString()} by ${operatorId}${remark.trim() ? ' ' + remark.trim().slice(0, 100) : ''}`;
-      await tx.$executeRaw`UPDATE "NightCommissionTxn" SET remark = LEFT(remark, ${Math.max(0, 500 - stamp.length)}::int) || ${stamp} WHERE "settleBatch" = ${batch} AND status = 'settled' AND position(' | 已打款 ' in remark) = 0`;
-      for (const campusId of new Set(list.map(row => row.store.campusId))) await tx.auditLog.create({ data: { campusId, operator: operatorId, action: 'night.settlement.markPaid', entityType: 'night-settlement', entityId: batch, after: { txnCount: outstanding.length, remark: remark.trim().slice(0, 100) } } });
-      return { batch, txnCount: list.length, alreadyPaid: false };
-    }, { timeout: 60000 });
+    return this.db.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'night-settlement:' + batch}))`;
+        const list = await tx.nightCommissionTxn.findMany({
+          where: { settleBatch: batch, status: 'settled' },
+          select: {
+            id: true,
+            remark: true,
+            store: { select: { campusId: true } },
+          },
+        });
+        if (!list.length)
+          throw new NotFoundException('批次不存在或无已结算流水');
+        const outstanding = list.filter(
+          (row) => !row.remark.includes(' | 已打款 '),
+        );
+        if (!outstanding.length)
+          return { batch, txnCount: list.length, alreadyPaid: true };
+        const stamp = ` | 已打款 ${new Date().toISOString()} by ${operatorId}${remark.trim() ? ' ' + remark.trim().slice(0, 100) : ''}`;
+        await tx.$executeRaw`UPDATE "NightCommissionTxn" SET remark = LEFT(remark, ${Math.max(0, 500 - stamp.length)}::int) || ${stamp} WHERE "settleBatch" = ${batch} AND status = 'settled' AND position(' | 已打款 ' in remark) = 0`;
+        for (const campusId of new Set(list.map((row) => row.store.campusId)))
+          await tx.auditLog.create({
+            data: {
+              campusId,
+              operator: operatorId,
+              action: 'night.settlement.markPaid',
+              entityType: 'night-settlement',
+              entityId: batch,
+              after: {
+                txnCount: outstanding.length,
+                remark: remark.trim().slice(0, 100),
+              },
+            },
+          });
+        return { batch, txnCount: list.length, alreadyPaid: false };
+      },
+      { timeout: 60000 },
+    );
   }
 
   /* ==================== 押金支付单（楼长端发起） ==================== */
@@ -1793,62 +2629,98 @@ export class NightOrderService implements NightPaymentHandler {
     requestedTier?: number,
     callerStaffId?: string,
   ) {
-    const reserveIntent = () => this.db.$transaction(async tx => {
-      const store = await this.inventory.lockStore(tx, storeId, callerStaffId);
-      if (store.campusId !== campusId) throw new BadRequestException('店铺归属已变化，请刷新');
-      await this.inventory.assertCampusEnabled(campusId, tx);
-      if (await tx.nightDepositRefund.count({ where: { storeId, status: { in: ['requested', 'submitting', 'processing', 'unknown'] } } })) throw new BadRequestException('押金退还处理中，请先完成核对再缴纳');
-      // 押金档位基数校区可配（IKWLHZ，默认 500 元 = 50000 分）
-      const campus = await tx.campus.findUniqueOrThrow({
-        where: { id: campusId },
-        select: { nightDeposit: true },
-      });
-      const base = campus.nightDeposit > 0 ? campus.nightDeposit : 50000;
-      const minimumTier = Math.max(
-        base,
-        (Math.floor(store.deposit / base) + 1) * base,
-      );
-      const targetTier = requestedTier ?? minimumTier;
-      if (
-        !Number.isSafeInteger(targetTier) ||
-        targetTier % base !== 0 ||
-        targetTier < minimumTier ||
-        targetTier > base * 100
-      )
-        throw new BadRequestException('请选择有效的押金档位');
-      const amount = targetTier - store.deposit;
-      if (amount <= 0) throw new BadRequestException('押金已足额，无需缴纳');
-      // 复用未支付旧单（幂等；避免堆积死单）
-      let intent = await tx.nightDepositOrder.findFirst({
-        where: { storeId, status: 'pending', amount },
-        orderBy: { createdAt: 'desc' },
-      });
-      if (!intent) {
-        // 关闭过期旧单（不同金额的 pending 单）
-        await tx.nightDepositOrder.updateMany({
-          where: { storeId, status: 'pending' },
-          data: { status: 'closed' },
-        });
-        const route = await this.payments.nightDepositRoute(campusId, payerAppId);
-        intent = await tx.nightDepositOrder.create({
-          data: {
+    const reserveIntent = () =>
+      this.db.$transaction(
+        async (tx) => {
+          const store = await this.inventory.lockStore(
+            tx,
             storeId,
-            outTradeNo: nightDepositTradeNo(),
-            amount,
-            targetTier,
-            ...route,
-          },
-        });
-      }
-      return intent;
-    }, { timeout: 20000 });
+            callerStaffId,
+          );
+          if (store.campusId !== campusId)
+            throw new BadRequestException('店铺归属已变化，请刷新');
+          await this.inventory.assertCampusEnabled(campusId, tx);
+          if (
+            await tx.nightDepositRefund.count({
+              where: {
+                storeId,
+                status: {
+                  in: ['requested', 'submitting', 'processing', 'unknown'],
+                },
+              },
+            })
+          )
+            throw new BadRequestException('押金退还处理中，请先完成核对再缴纳');
+          // 押金档位基数校区可配（IKWLHZ，默认 500 元 = 50000 分）
+          const campus = await tx.campus.findUniqueOrThrow({
+            where: { id: campusId },
+            select: { nightDeposit: true },
+          });
+          const base = campus.nightDeposit > 0 ? campus.nightDeposit : 50000;
+          const minimumTier = Math.max(
+            base,
+            (Math.floor(store.deposit / base) + 1) * base,
+          );
+          const targetTier = requestedTier ?? minimumTier;
+          if (
+            !Number.isSafeInteger(targetTier) ||
+            targetTier % base !== 0 ||
+            targetTier < minimumTier ||
+            targetTier > base * 100
+          )
+            throw new BadRequestException('请选择有效的押金档位');
+          const amount = targetTier - store.deposit;
+          if (amount <= 0)
+            throw new BadRequestException('押金已足额，无需缴纳');
+          // 复用未支付旧单（幂等；避免堆积死单）
+          let intent = await tx.nightDepositOrder.findFirst({
+            where: { storeId, status: 'pending', amount },
+            orderBy: { createdAt: 'desc' },
+          });
+          if (!intent) {
+            // 关闭过期旧单（不同金额的 pending 单）
+            await tx.nightDepositOrder.updateMany({
+              where: { storeId, status: 'pending' },
+              data: { status: 'closed' },
+            });
+            const route = await this.payments.nightDepositRoute(
+              campusId,
+              payerAppId,
+            );
+            intent = await tx.nightDepositOrder.create({
+              data: {
+                storeId,
+                outTradeNo: nightDepositTradeNo(),
+                amount,
+                targetTier,
+                ...route,
+              },
+            });
+          }
+          return intent;
+        },
+        { timeout: 20000 },
+      );
     let intent = await reserveIntent();
-    if (intent.createdAt.getTime() + DEPOSIT_PAYMENT_WINDOW_MS - Date.now() < PaymentsService.PREPAY_MIN_REMAINING_MS) {
-      const prior = await this.depositPayStatus(storeId, campusId, intent.outTradeNo, true);
-      if (prior.status !== 'gateway-closed') throw new BadRequestException('原押金支付单仍在核对，请刷新押金记录后重试');
+    if (
+      intent.createdAt.getTime() + DEPOSIT_PAYMENT_WINDOW_MS - Date.now() <
+      PaymentsService.PREPAY_MIN_REMAINING_MS
+    ) {
+      const prior = await this.depositPayStatus(
+        storeId,
+        campusId,
+        intent.outTradeNo,
+        true,
+      );
+      if (prior.status !== 'gateway-closed')
+        throw new BadRequestException(
+          '原押金支付单仍在核对，请刷新押金记录后重试',
+        );
       intent = await reserveIntent();
     }
-    const timeExpire = new Date(intent.createdAt.getTime() + DEPOSIT_PAYMENT_WINDOW_MS);
+    const timeExpire = new Date(
+      intent.createdAt.getTime() + DEPOSIT_PAYMENT_WINDOW_MS,
+    );
     const payParams = await this.payments.nightPrepay({
       campusId,
       outTradeNo: intent.outTradeNo,
@@ -1860,8 +2732,16 @@ export class NightOrderService implements NightPaymentHandler {
       expectedMerchantId: intent.payMerchantId ?? undefined,
       expectedAppId: intent.payAppId ?? undefined,
     });
-    if (payParams.merchantId) await this.db.nightDepositOrder.update({ where: { id: intent.id }, data: { payMerchantId: payParams.merchantId, payAppId: payParams.appId } });
-    const { merchantId: _merchant, ...clientParams } = payParams;
+    if (payParams.merchantId)
+      await this.db.nightDepositOrder.update({
+        where: { id: intent.id },
+        data: {
+          payMerchantId: payParams.merchantId,
+          payAppId: payParams.appId,
+        },
+      });
+    const { merchantId, ...clientParams } = payParams;
+    void merchantId;
     return {
       depositOrderId: intent.id,
       outTradeNo: intent.outTradeNo,
@@ -1873,10 +2753,15 @@ export class NightOrderService implements NightPaymentHandler {
 
   async reconcileStoreDeposits(storeId: string, campusId: string) {
     const intents = await this.db.nightDepositOrder.findMany({
-      where: { storeId, store: { campusId }, status: { in: ['pending', 'closed'] } },
+      where: {
+        storeId,
+        store: { campusId },
+        status: { in: ['pending', 'closed'] },
+      },
       select: { outTradeNo: true },
     });
-    for (const intent of intents) await this.depositPayStatus(storeId, campusId, intent.outTradeNo, true);
+    for (const intent of intents)
+      await this.depositPayStatus(storeId, campusId, intent.outTradeNo, true);
   }
 
   /** 押金支付结果轮询兜底（回调故障时查单落账）。 */
@@ -1887,23 +2772,37 @@ export class NightOrderService implements NightPaymentHandler {
     retireExpired = false,
   ) {
     const intent = await this.db.nightDepositOrder.findFirst({
-      where: { storeId, store: { campusId }, ...(outTradeNo ? { outTradeNo } : {}) },
+      where: {
+        storeId,
+        store: { campusId },
+        ...(outTradeNo ? { outTradeNo } : {}),
+      },
       orderBy: { createdAt: 'desc' },
     });
     if (!intent) throw new NotFoundException('押金支付单不存在');
     if (intent.status === 'pending' || intent.status === 'closed') {
       try {
-        const query = () => this.payments.nightTradeState(
-          intent.outTradeNo,
-          campusId,
-          intent.payMerchantId,
-        );
+        const query = () =>
+          this.payments.nightTradeState(
+            intent.outTradeNo,
+            campusId,
+            intent.payMerchantId,
+          );
         let trade = await query();
-        const expired = intent.createdAt.getTime() + DEPOSIT_PAYMENT_WINDOW_MS <= Date.now();
-        if (retireExpired && expired && intent.payMerchantId && trade.tradeState === 'NOTPAY') {
+        const expired =
+          intent.createdAt.getTime() + DEPOSIT_PAYMENT_WINDOW_MS <= Date.now();
+        if (
+          retireExpired &&
+          expired &&
+          intent.payMerchantId &&
+          trade.tradeState === 'NOTPAY'
+        ) {
           // Older clients created gateway orders without an expiry. Only a verified
           // terminal result after asking the original merchant to close permits transfer.
-          await this.payments.closeWechatOrder({ orderNo: intent.outTradeNo, campusId }, intent.payMerchantId);
+          await this.payments.closeWechatOrder(
+            { orderNo: intent.outTradeNo, campusId },
+            intent.payMerchantId,
+          );
           trade = await query();
         }
         if (trade.tradeState === 'SUCCESS')
@@ -1911,8 +2810,13 @@ export class NightOrderService implements NightPaymentHandler {
             intent.outTradeNo,
             trade.transactionId,
           );
-        else if (['CLOSED', 'REVOKED', 'PAYERROR'].includes(trade.tradeState ?? '') ||
-          (retireExpired && expired && intent.payMerchantId && trade.tradeState === 'NOTFOUND')) {
+        else if (
+          ['CLOSED', 'REVOKED', 'PAYERROR'].includes(trade.tradeState ?? '') ||
+          (retireExpired &&
+            expired &&
+            intent.payMerchantId &&
+            trade.tradeState === 'NOTFOUND')
+        ) {
           await this.db.nightDepositOrder.updateMany({
             where: { id: intent.id, status: { in: ['pending', 'closed'] } },
             data: { status: 'gateway-closed' },
@@ -1928,7 +2832,10 @@ export class NightOrderService implements NightPaymentHandler {
     return {
       outTradeNo: fresh.outTradeNo,
       amount: fresh.amount,
-      status: fresh.status === 'gateway-closed' && !retireExpired ? 'closed' : fresh.status,
+      status:
+        fresh.status === 'gateway-closed' && !retireExpired
+          ? 'closed'
+          : fresh.status,
       paidAt: fresh.paidAt?.toISOString() ?? null,
     };
   }
@@ -1963,18 +2870,21 @@ export class NightOrderService implements NightPaymentHandler {
       );
   }
 
-  async assertStoreWindow(db: PrismaService | Prisma.TransactionClient, store: { id: string; managerStaffId: string | null }, campus: { nightEnabled: boolean; nightStartAt: string | null; nightEndAt: string | null }) {
-    if (!campus.nightEnabled) throw new BadRequestException('本校区未开通夜宵服务');
-    if (!await nightOpeningAllowed(db, store, campus)) throw new BadRequestException('未到夜宵营业时间，请先申请临时营业并等待校区审核');
-  }
-
-  /** 白天打烊窗命中判定（照抄 business.service isClosedNow 时间窗分支）。 */
-  private dayCloseWindowHit(start?: string | null, end?: string | null) {
-    const s = hhmmToMinutes(start);
-    const e = hhmmToMinutes(end);
-    if (s === null || e === null || s === e) return false;
-    const nowMin = beijingMinutes();
-    return s < e ? nowMin >= s && nowMin < e : nowMin >= s || nowMin < e;
+  async assertStoreWindow(
+    db: PrismaService | Prisma.TransactionClient,
+    store: { id: string; managerStaffId: string | null },
+    campus: {
+      nightEnabled: boolean;
+      nightStartAt: string | null;
+      nightEndAt: string | null;
+    },
+  ) {
+    if (!campus.nightEnabled)
+      throw new BadRequestException('本校区未开通夜宵服务');
+    if (!(await nightOpeningAllowed(db, store, campus)))
+      throw new BadRequestException(
+        '未到夜宵营业时间，请先申请临时营业并等待校区审核',
+      );
   }
 
   /** 静态出口：营状态下发文案（三态页面用）。 */
@@ -2009,8 +2919,8 @@ export class NightOrderService implements NightPaymentHandler {
                 (!c.expiresAt || c.expiresAt > now) &&
                 (c.total === null || c.claimed < c.total) &&
                 ((c.perUserLimit ?? 1) === 0 ||
-                  mine.filter((x) => x.couponId === c.id)
-                    .length < (c.perUserLimit ?? 1)),
+                  mine.filter((x) => x.couponId === c.id).length <
+                    (c.perUserLimit ?? 1)),
             )
             .map((c) => ({
               id: c.id,

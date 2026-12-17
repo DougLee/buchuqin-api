@@ -4,6 +4,7 @@ import { NightOrderService } from '../night/night-order.service';
 import { DELIVERING_STATUSES } from '../common/order-state';
 import { parsePagination } from '../common/pagination';
 import { PrismaService } from '../database/prisma.service';
+import { jsonNonEmptyStr, jsonRecord, jsonStr } from '../common/order-types';
 
 export interface UserOrderRow {
   key: string;
@@ -42,8 +43,8 @@ const PARCEL_STATUS_TEXT: Record<string, string> = {
 };
 
 export function parcelOrderRow(value: unknown): UserOrderRow {
-  const row = record(value);
-  const rawStatus = String(row.status || '');
+  const row = jsonRecord(value);
+  const rawStatus = jsonStr(row.status);
   const issueOpen = row.issueStatus === 'open';
   const status = issueOpen
     ? 'exception'
@@ -54,31 +55,32 @@ export function parcelOrderRow(value: unknown): UserOrderRow {
         : rawStatus === 'completed'
           ? 'completed'
           : 'cancelled';
-  const sizeText = PARCEL_SIZE_TEXT[String(row.size || '')] || '快递';
-  const modeText = PARCEL_MODE_TEXT[String(row.mode || '')] || '跑腿';
+  const sizeText = PARCEL_SIZE_TEXT[jsonStr(row.size)] || '快递';
+  const modeText = PARCEL_MODE_TEXT[jsonStr(row.mode)] || '跑腿';
   const createdAt =
     row.createdAt instanceof Date
       ? row.createdAt.toISOString()
-      : String(row.createdAt || '');
+      : jsonStr(row.createdAt);
   const payBy =
     row.payBy instanceof Date
       ? row.payBy.toISOString()
       : row.payBy
-        ? String(row.payBy)
+        ? jsonStr(row.payBy)
         : null;
   const effectiveAt =
     row.effectiveAt instanceof Date
       ? row.effectiveAt.toISOString()
       : row.effectiveAt
-        ? String(row.effectiveAt)
+        ? jsonStr(row.effectiveAt)
         : null;
   const fee = Number(row.fee || 0);
   const discount = Number(row.discount || 0);
+  const id = jsonStr(row.id);
   return {
-    key: `parcel:${String(row.id)}`,
+    key: `parcel:${id}`,
     businessType: 'parcel',
-    id: String(row.id),
-    orderNo: String(row.id),
+    id,
+    orderNo: id,
     status,
     statusText: issueOpen
       ? '订单异常'
@@ -87,10 +89,10 @@ export function parcelOrderRow(value: unknown): UserOrderRow {
     timeoutAt: rawStatus === 'pending_payment' ? payBy : null,
     paidAt: effectiveAt,
     payableAmount: Math.max(0, fee - discount),
-    deliveryText: `${String(row.stationName || '驿站')} → ${String(row.buildingName || '宿舍')}`,
+    deliveryText: `${jsonNonEmptyStr(row.stationName, '驿站')} → ${jsonNonEmptyStr(row.buildingName, '宿舍')}`,
     items: [
       {
-        id: String(row.id),
+        id,
         name: `${sizeText} · ${modeText}`,
         image: '',
         quantity: 1,
@@ -98,51 +100,48 @@ export function parcelOrderRow(value: unknown): UserOrderRow {
     ],
   };
 }
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
 export function userOrderRow(
   value: unknown,
   type: UserOrderRow['businessType'],
 ): UserOrderRow {
-  const row = record(value),
-    store = record(row.store);
-  const createdAt = String(row.createdAt || '');
+  const row = jsonRecord(value),
+    store = jsonRecord(row.store);
+  const createdAt = jsonStr(row.createdAt);
+  const id = jsonStr(row.id);
+  const storeId = jsonStr(store.id);
   return {
-    key: `${type}:${row.id}`,
+    key: `${type}:${id}`,
     businessType: type,
-    id: String(row.id),
-    orderNo: String(row.orderNo),
-    status: String(row.status),
-    statusText: String(row.statusText),
+    id,
+    orderNo: jsonStr(row.orderNo),
+    status: jsonStr(row.status),
+    statusText: jsonStr(row.statusText),
     createdAt,
     timeoutAt:
       type === 'night'
         ? row.timeoutAt
-          ? String(row.timeoutAt)
+          ? jsonStr(row.timeoutAt)
           : null
         : new Date(
             new Date(createdAt).getTime() + BusinessService.PAYMENT_TIMEOUT_MS,
           ).toISOString(),
-    ...(store.id ? { storeId: String(store.id) } : {}),
-    paidAt: row.paidAt ? String(row.paidAt) : null,
+    ...(storeId ? { storeId } : {}),
+    paidAt: row.paidAt ? jsonStr(row.paidAt) : null,
     payableAmount: Number(row.payableAmount),
     deliveryText:
       type === 'night'
-        ? `${store.buildingName || '本楼'} · 夜宵配送`
-        : String(row.estimatedArrival || ''),
+        ? `${jsonNonEmptyStr(store.buildingName, '本楼')} · 夜宵配送`
+        : jsonStr(row.estimatedArrival),
     afterSaleStatus: row.afterSaleStatus
-      ? String(row.afterSaleStatus)
+      ? jsonStr(row.afterSaleStatus)
       : undefined,
     items: (Array.isArray(row.items) ? row.items : []).map((value) => {
-      const line = record(value),
-        product = type === 'day' ? record(line.product) : line;
+      const line = jsonRecord(value),
+        product = type === 'day' ? jsonRecord(line.product) : line;
       return {
-        id: String(type === 'day' ? product.id : line.nightProductId),
-        name: String(product.name || ''),
-        image: String(product.image || ''),
+        id: jsonStr(type === 'day' ? product.id : line.nightProductId),
+        name: jsonStr(product.name),
+        image: jsonStr(product.image),
         quantity: Number(line.quantity),
       };
     }),

@@ -144,7 +144,8 @@ export class PrinterService {
             select: { deliveryWxAppId: true, deliveryWxSecret: true },
           })
         : null;
-      const appid = org?.deliveryWxAppId?.trim() || process.env.WX_APPID_DELIVERY;
+      const appid =
+        org?.deliveryWxAppId?.trim() || process.env.WX_APPID_DELIVERY;
       const secret =
         org?.deliveryWxSecret?.trim() || process.env.WX_SECRET_DELIVERY;
       if (!appid || !secret) {
@@ -156,9 +157,10 @@ export class PrinterService {
       const tokenRes = await fetch(
         `https://api.weixin.qq.com/cgi-bin/token?grant_type=client_credential&appid=${appid}&secret=${secret}`,
       );
-      const tokenData = (await tokenRes.json().catch(() => null)) as
-        | { access_token?: string; errmsg?: string }
-        | null;
+      const tokenData = (await tokenRes.json().catch(() => null)) as {
+        access_token?: string;
+        errmsg?: string;
+      } | null;
       if (!tokenData?.access_token)
         throw new Error(
           `access_token 获取失败: ${tokenData?.errmsg ?? '无返回'}`,
@@ -177,9 +179,11 @@ export class PrinterService {
           }),
         },
       );
-      const linkData = (await linkRes.json().catch(() => null)) as
-        | { errcode?: number; errmsg?: string; url_link?: string }
-        | null;
+      const linkData = (await linkRes.json().catch(() => null)) as {
+        errcode?: number;
+        errmsg?: string;
+        url_link?: string;
+      } | null;
       if (!linkData?.url_link)
         throw new Error(
           `URL Link 生成失败(${linkData?.errcode}): ${linkData?.errmsg ?? '无返回'}`,
@@ -208,7 +212,9 @@ export class PrinterService {
     const userKey = process.env.XPYUN_USERKEY;
     const sn = snOverride ?? process.env.XPYUN_PRINTER_SN;
     if (!user || !userKey || !sn) {
-      this.logger.debug('芯烨云凭证未配置（XPYUN_USER/USERKEY/PRINTER_SN），跳过打印');
+      this.logger.debug(
+        '芯烨云凭证未配置（XPYUN_USER/USERKEY/PRINTER_SN），跳过打印',
+      );
       return;
     }
     const timestamp = Math.floor(Date.now() / 1000);
@@ -226,9 +232,10 @@ export class PrinterService {
         ...(opts?.cacheIfOffline ? { mode: 1, expiresIn: 14400 } : {}),
       }),
     });
-    const data = (await res.json().catch(() => null)) as
-      | { code?: number; msg?: string }
-      | null;
+    const data = (await res.json().catch(() => null)) as {
+      code?: number;
+      msg?: string;
+    } | null;
     if (!res.ok || !data || data.code !== 0)
       throw new Error(
         `芯烨云打印失败(${data?.code ?? res.status}): ${data?.msg ?? '无返回'}`,
@@ -290,10 +297,12 @@ export class PrinterService {
         RETURNING "seq"`;
       order.dailySeq = rows[0]?.seq ?? null;
       if (order.dailySeq != null) {
-        await this.db.order.update({
-          where: { id: order.id },
-          data: { dailySeq: order.dailySeq },
-        }).catch(() => undefined); // 回写失败不阻塞出票（票面已带号）
+        await this.db.order
+          .update({
+            where: { id: order.id },
+            data: { dailySeq: order.dailySeq },
+          })
+          .catch(() => undefined); // 回写失败不阻塞出票（票面已带号）
       }
     }
     const n = Math.min(Math.max(1, Math.floor(copies)), COPY_LABELS.length);
@@ -323,12 +332,7 @@ export class PrinterService {
         ? [this.buildReceipt(order, undefined, showLocation, showQrcode)]
         : COPY_LABELS.slice(0, n).map((label, index) => {
             if (index === 0)
-              return this.buildReceipt(
-                order,
-                label,
-                showLocation,
-                showQrcode,
-              );
+              return this.buildReceipt(order, label, showLocation, showQrcode);
             return this.buildReceipt(
               {
                 ...order,
@@ -392,13 +396,11 @@ export class PrinterService {
         items: [{ sn, name: name || sn }],
       }),
     });
-    const data = (await res.json().catch(() => null)) as
-      | {
-          code?: number;
-          msg?: string;
-          data?: { success?: string[]; fail?: string[]; failMsg?: string[] };
-        }
-      | null;
+    const data = (await res.json().catch(() => null)) as {
+      code?: number;
+      msg?: string;
+      data?: { success?: string[]; fail?: string[]; failMsg?: string[] };
+    } | null;
     if (!res.ok || !data || data.code !== 0)
       throw new BadRequestException(
         `芯烨云绑定失败(${data?.code ?? res.status}): ${data?.msg ?? '无返回'}`,
@@ -499,7 +501,8 @@ export class PrinterService {
     for (const seg of wrapText(receiverLine, BIG_LINE_WIDTH))
       lines.push(TAG.bold(seg));
     if (address.contactName || address.phone) {
-      const contactLine = `联系人：${address.contactName ?? ''} ${maskPhone(address.phone)}`.trim();
+      const contactLine =
+        `联系人：${address.contactName ?? ''} ${maskPhone(address.phone)}`.trim();
       for (const seg of wrapText(contactLine, BIG_LINE_WIDTH))
         lines.push(TAG.bold(seg));
     }
@@ -521,7 +524,7 @@ export class PrinterService {
 
 /** 半角位宽：CJK 全角记 2，其余记 1。 */
 function charWidth(ch: string): number {
-  return /[⺀-鿿豈-﫿！-｠　-〿]/.test(ch)
+  return /[\u2E80-\u9FFF\uF900-\uFAFF\uFF01-\uFF60\u3000-\u303F]/.test(ch)
     ? 2
     : 1;
 }
@@ -613,5 +616,7 @@ function fmtTime(t: Date | string): string {
 }
 function maskPhone(phone?: string): string {
   if (!phone) return '';
-  return phone.length === 11 ? `${phone.slice(0, 3)}****${phone.slice(7)}` : phone;
+  return phone.length === 11
+    ? `${phone.slice(0, 3)}****${phone.slice(7)}`
+    : phone;
 }

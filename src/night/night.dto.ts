@@ -38,7 +38,9 @@ export class NightStoreUpdateDto {
 }
 
 export class NightCatalogCreateDto {
-  @IsOptional() @IsIn(['none', 'once', 'weekly', 'monthly']) purchaseLimit?: string;
+  @IsOptional()
+  @IsIn(['none', 'once', 'weekly', 'monthly'])
+  purchaseLimit?: string;
   @IsOptional() @IsInt() @Min(1) @Max(9999) purchaseLimitQty?: number;
   @IsOptional() @IsString() campusId?: string;
   @IsString() @MinLength(1) @MaxLength(60) name!: string;
@@ -46,7 +48,12 @@ export class NightCatalogCreateDto {
   @IsInt() @Min(1) price!: number;
   @IsOptional() @IsInt() @Min(0) originalPrice?: number;
   @IsOptional() @IsString() image?: string;
-  @IsOptional() @IsArray() @ArrayMaxSize(10) @IsString({ each: true }) @MaxLength(2048, { each: true }) images?: string[];
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @IsString({ each: true })
+  @MaxLength(2048, { each: true })
+  images?: string[];
   @IsOptional() @IsString() @MaxLength(2000) description?: string;
   @IsOptional() @IsBoolean() featured?: boolean;
   @IsOptional() @IsInt() @Min(0) @Max(9999) featuredSort?: number;
@@ -58,7 +65,9 @@ export class NightCatalogCreateDto {
 }
 
 export class NightCatalogUpdateDto {
-  @IsOptional() @IsIn(['none', 'once', 'weekly', 'monthly']) purchaseLimit?: string;
+  @IsOptional()
+  @IsIn(['none', 'once', 'weekly', 'monthly'])
+  purchaseLimit?: string;
   @IsOptional() @IsInt() @Min(1) @Max(9999) purchaseLimitQty?: number;
   @IsOptional() @IsString() @MinLength(1) categoryId?: string;
   @IsOptional() @IsString() @MinLength(1) @MaxLength(20) retailUnit?: string;
@@ -66,7 +75,12 @@ export class NightCatalogUpdateDto {
   @IsOptional() @IsInt() @Min(1) price?: number;
   @IsOptional() @IsInt() @Min(0) originalPrice?: number;
   @IsOptional() @IsString() image?: string;
-  @IsOptional() @IsArray() @ArrayMaxSize(10) @IsString({ each: true }) @MaxLength(2048, { each: true }) images?: string[];
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @IsString({ each: true })
+  @MaxLength(2048, { each: true })
+  images?: string[];
   @IsOptional() @IsString() @MaxLength(2000) description?: string;
   @IsOptional() @IsBoolean() featured?: boolean;
   @IsOptional() @IsInt() @Min(0) @Max(9999) featuredSort?: number;
@@ -118,7 +132,10 @@ export class NightConfigDto {
   @IsOptional() @IsInt() @Min(0) @Max(5000) nightDeliveryFee?: number | null;
   /** 新建楼栋的夜宵起送价（分）。旧客户端未提交时保留现值。 */
   @ValidateIf((_object, value) => value !== undefined)
-  @IsInt() @Min(0) @Max(2_147_483_647) nightDeliveryThreshold?: number;
+  @IsInt()
+  @Min(0)
+  @Max(2_147_483_647)
+  nightDeliveryThreshold?: number;
   /** 楼长押金档位（分，IKWLHZ）：缴纳按此档递增，余额低于一档自动闭店；默认 50000=500 元 */
   @IsOptional() @IsInt() @Min(10000) @Max(5000000) nightDeposit?: number;
   /** 强警告二次确认：夜宵开始早于校区闭店时刻时须显式 true（PRD V1.5 A02） */
@@ -191,8 +208,11 @@ export class NightCatalogSyncDto {
 }
 
 export class NightCatalogBatchStatusDto extends NightCatalogSyncDto {
-  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(500)
-  @IsString({ each: true }) @MinLength(1, { each: true })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(500)
+  @IsString({ each: true })
+  @MinLength(1, { each: true })
   productIds!: string[];
   @IsIn(['on-sale', 'off-sale']) status!: 'on-sale' | 'off-sale';
 }
@@ -211,7 +231,8 @@ export class NightReasonDto {
 }
 
 export class NightInventoryReviewDto extends NightReviewDto {
-  @IsOptional() @IsIn(['platform', 'manager']) responsibility?: 'platform' | 'manager';
+  @IsOptional() @IsIn(['platform', 'manager']) responsibility?:
+    'platform' | 'manager';
   @IsOptional() @IsInt() @Min(0) compensationAmount?: number;
 }
 export class NightReceiveItemDto {
@@ -295,8 +316,17 @@ export class NightAfterSaleDto {
   @IsIn(['quality', 'missing', 'damaged', 'wrong', 'other']) type!:
     'quality' | 'missing' | 'damaged' | 'wrong' | 'other';
   @IsString() @MinLength(5) @MaxLength(300) description!: string;
-  @IsOptional() @IsArray() @ArrayMaxSize(6) @IsString({ each: true }) @MaxLength(2048, { each: true }) images?: string[];
-  @IsOptional() @IsArray() @ArrayMaxSize(100) @IsString({ each: true }) productIds?: string[];
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(6)
+  @IsString({ each: true })
+  @MaxLength(2048, { each: true })
+  images?: string[];
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(100)
+  @IsString({ each: true })
+  productIds?: string[];
 }
 
 export class NightOpeningDto {

@@ -40,7 +40,10 @@ export class NightUserController {
 
   @Get('entry')
   @ApiOperation({ summary: '夜宵入口数据（夜宵开关/窗口/白天闭店态）' })
-  async entry(@Req() req: AuthRequest, @Query("buildingId") buildingId?: string) {
+  async entry(
+    @Req() req: AuthRequest,
+    @Query('buildingId') buildingId?: string,
+  ) {
     return ok(await this.service.entry(this.campusId(req), buildingId));
   }
 
@@ -78,7 +81,12 @@ export class NightUserController {
 
   @Get('orders')
   @ApiOperation({ summary: '我的夜宵订单（?status 过滤）' })
-  async orders(@Req() req: AuthRequest, @Query('status') status?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
+  async orders(
+    @Req() req: AuthRequest,
+    @Query('status') status?: string,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+  ) {
     return ok(await this.service.orders(req.user.id, status, page, pageSize));
   }
 
@@ -102,7 +110,13 @@ export class NightUserController {
     @Body() d: CancelReasonDto,
   ) {
     const order = await this.service.cancelOrder(req.user.id, id, d.reason);
-    const message = ['cancelled', 'refunded'].includes(order.status) ? '订单已取消' : order.refund?.status === 'failed' ? '退款未完成' : order.status === 'cancelling' ? '退款处理中' : '订单状态已更新，请核对';
+    const message = ['cancelled', 'refunded'].includes(order.status)
+      ? '订单已取消'
+      : order.refund?.status === 'failed'
+        ? '退款未完成'
+        : order.status === 'cancelling'
+          ? '退款处理中'
+          : '订单状态已更新，请核对';
     return ok(order, message);
   }
 
@@ -129,14 +143,21 @@ export class NightUserController {
 
   @Get('after-sales')
   @ApiOperation({ summary: '我的夜宵售后和退款记录（分页）' })
-  async afterSales(@Req() req: AuthRequest, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
+  async afterSales(
+    @Req() req: AuthRequest,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+  ) {
     return ok(await this.service.afterSales(req.user.id, page, pageSize));
   }
 
   @Post('orders/:id/after-sale/withdraw')
   @ApiOperation({ summary: '撤销尚未审核的本人夜宵售后' })
   async withdrawAfterSale(@Req() req: AuthRequest, @Param('id') id: string) {
-    return ok(await this.service.withdrawAfterSale(req.user.id, id), '售后申请已撤销');
+    return ok(
+      await this.service.withdrawAfterSale(req.user.id, id),
+      '售后申请已撤销',
+    );
   }
 
   @Post('orders/:id/pay')

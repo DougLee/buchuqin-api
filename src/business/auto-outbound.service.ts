@@ -63,7 +63,6 @@ export class AutoOutboundService {
         }
       }
     }
-    if (total)
-      this.logger.log(`订单自动出库：本次出库 ${total} 单 paid`);
+    if (total) this.logger.log(`订单自动出库：本次出库 ${total} 单 paid`);
   }
 }

@@ -28,29 +28,41 @@ export interface AdminRoute {
 }
 
 export function listAdminRoutes(): AdminRoute[] {
-  const ctrlPath = (Reflect.getMetadata(PATH_METADATA, AdminController) as string) ?? '';
+  const ctrlPath =
+    (Reflect.getMetadata(PATH_METADATA, AdminController) as string) ?? '';
   const out: AdminRoute[] = [];
   for (const key of Object.getOwnPropertyNames(AdminController.prototype)) {
     if (key === 'constructor') continue;
-    const handler = AdminController.prototype[key as keyof typeof AdminController.prototype];
+    const handler: unknown = Object.getOwnPropertyDescriptor(
+      AdminController.prototype,
+      key,
+    )?.value;
     if (typeof handler !== 'function') continue;
-    const methodNum = Reflect.getMetadata(METHOD_METADATA, handler) as number | undefined;
-    const subPath = Reflect.getMetadata(PATH_METADATA, handler) as string | string[] | undefined;
+    const methodNum = Reflect.getMetadata(METHOD_METADATA, handler) as
+      number | undefined;
+    const subPath = Reflect.getMetadata(PATH_METADATA, handler) as
+      string | string[] | undefined;
     if (methodNum === undefined || subPath === undefined) continue;
     const method = METHOD_NAMES[methodNum];
     if (!method) continue;
     for (const s of Array.isArray(subPath) ? subPath : [subPath]) {
-      const path = `/${ctrlPath}/${String(s)}`.replace(/\/+$/, '') || `/${ctrlPath}`;
+      const path =
+        `/${ctrlPath}/${String(s)}`.replace(/\/+$/, '') || `/${ctrlPath}`;
       out.push({ method, path });
     }
   }
   return out.sort((a, b) =>
-    a.path === b.path ? a.method.localeCompare(b.method) : a.path.localeCompare(b.path),
+    a.path === b.path
+      ? a.method.localeCompare(b.method)
+      : a.path.localeCompare(b.path),
   );
 }
 
 /** :param 段替换为样例值（矩阵扫描直接请求用；不同参数名给不同值便于肉眼排查） */
-export function concreteRoute(route: AdminRoute): { method: string; path: string } {
+export function concreteRoute(route: AdminRoute): {
+  method: string;
+  path: string;
+} {
   let i = 0;
   return {
     method: route.method,

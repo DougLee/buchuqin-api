@@ -1,10 +1,6 @@
 import type { AuthRequest } from '../../auth/jwt-auth.guard';
 import type { RbacContext } from './rbac.service';
-import {
-  LEGACY_ROLE_MAP,
-  MENU_NODES,
-  ROLE_TEMPLATES,
-} from './registry';
+import { LEGACY_ROLE_MAP, MENU_NODES, ROLE_TEMPLATES } from './registry';
 
 /**
  * 单测夹具（RBAC 蛋词体系）：旧五角色 → 等价 RBAC 上下文。
@@ -66,21 +62,12 @@ export function legacyRbacCtx(
   }
   const plan = LEGACY_ROLE_MAP[role];
   const template = ROLE_TEMPLATES.find((t) => t.code === plan?.template);
-  if (!template)
-    throw new Error(`spec 夹具不支持角色: ${role}（非后台角色）`);
-  return ctxFromTemplate(
-    role,
-    template,
-    campusId,
-    plan.scope === 'platform',
-  );
+  if (!template) throw new Error(`spec 夹具不支持角色: ${role}（非后台角色）`);
+  return ctxFromTemplate(role, template, campusId, plan.scope === 'platform');
 }
 
 /** 带旧角色语义的请求夹具：{ user: {...claims}, rbac: 有效权限上下文 } */
-export function specReq(
-  role: string,
-  campusId = 'campus-hbut',
-): AuthRequest {
+export function specReq(role: string, campusId = 'campus-hbut'): AuthRequest {
   const ctx = legacyRbacCtx(role, campusId);
   return {
     user: {
