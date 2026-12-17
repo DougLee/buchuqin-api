@@ -22,25 +22,28 @@ export class NightUserService {
 
   /** 校区夜宵配置 + 当前窗口态（白天店与夜宵店入口互斥展示的判定源）。 */
   private async campusNightConfig(campusId: string, buildingId?: string) {
-    const campus = await this.db.campus.findUnique({
-      where: { id: campusId },
-      select: {
-        id: true,
-        name: true,
-        nightEnabled: true,
-        nightStartAt: true,
-        nightEndAt: true,
-        nightPayTimeout: true,
-        nightAcceptTimeout: true,
-        nightDeliveryFee: true,
-        deliveryFeeInstant: true,
-        closeStart: true,
-        closeEnd: true,
-        manualClosed: true,
-      },
-    });
+    const [campus, nightAcc] = await Promise.all([
+      this.db.campus.findUnique({
+        where: { id: campusId },
+        select: {
+          id: true,
+          name: true,
+          nightEnabled: true,
+          nightStartAt: true,
+          nightEndAt: true,
+          nightPayTimeout: true,
+          nightAcceptTimeout: true,
+          nightDeliveryFee: true,
+          deliveryFeeInstant: true,
+          closeStart: true,
+          closeEnd: true,
+          manualClosed: true,
+        },
+      }),
+      nightAccess(this.db, campusId),
+    ]);
     if (!campus) throw new NotFoundException('校区不存在');
-    const enabled = (await nightAccess(this.db, campusId)).enabled;
+    const enabled = nightAcc.enabled;
     const inWindow = inNightWindow(campus.nightStartAt, campus.nightEndAt);
     // 白天闭店判定（与楼长开店互斥校验同口径）
     const s = beijingMinutes();
@@ -53,15 +56,28 @@ export class NightUserService {
           ? s >= cs && s < ce
           : s >= cs || s < ce
         : false);
-    const store = enabled && buildingId ? await this.db.nightStore.findFirst({ where: { buildingId, campusId }, include: { managerStaff: { select: { role: true, status: true } } } }) : null;
-    const currentStoreOpen = !!store && store.status === 'open' && store.managerStaff?.role === 'building-manager' && store.managerStaff.status !== 'deleted' && await nightOpeningAllowed(this.db, store, campus);
+    const store =
+      enabled && buildingId
+        ? await this.db.nightStore.findFirst({
+            where: { buildingId, campusId },
+            include: { managerStaff: { select: { role: true, status: true } } },
+          })
+        : null;
+    const currentStoreOpen =
+      !!store &&
+      store.status === 'open' &&
+      store.managerStaff?.role === 'building-manager' &&
+      store.managerStaff.status !== 'deleted' &&
+      (await nightOpeningAllowed(this.db, store, campus));
     return {
       campusId: campus.id,
       campusName: campus.name,
       nightEnabled: enabled,
       nightStartAt: enabled ? campus.nightStartAt : null,
       nightEndAt: enabled ? campus.nightEndAt : null,
-      nightDeliveryFee: enabled ? campus.nightDeliveryFee ?? campus.deliveryFeeInstant : 0,
+      nightDeliveryFee: enabled
+        ? (campus.nightDeliveryFee ?? campus.deliveryFeeInstant)
+        : 0,
       // 三元组：入口展示与下单校验共用（inNight = 夜宵可购窗口）
       dayClosed,
       inWindow: enabled && inWindow,
@@ -88,49 +104,112 @@ export class NightUserService {
    */
   async stores(campusId: string, buildingId?: string) {
     const cfg = await this.campusNightConfig(campusId, buildingId);
-    const buildings = cfg.nightEnabled ? await this.db.building.findMany({
-      where: {
-        campusId,
-        status: 'active',
-        ...(buildingId ? { id: buildingId } : {}),
-      },
-      orderBy: { name: 'asc' },
-      include: {
-        nightStore: {
-          include: {
-            managerStaff: { select: { id: true, name: true, role: true, status: true } },
+    const buildings = cfg.nightEnabled
+      ? await this.db.building.findMany({
+          where: {
+            campusId,
+            status: 'active',
+            ...(buildingId ? { id: buildingId } : {}),
           },
+          orderBy: { name: 'asc' },
+          include: {
+            nightStore: {
+              include: {
+                managerStaff: {
+                  select: {
+                    id: true,
+                    name: true,
+                    role: true,
+                    status: true,
+                    campusId: true,
+                  },
+                },
+              },
+            },
+          },
+        })
+      : [];
+    // 批量查非夜宵时段内的临时开店审批，消除逐楼栋 nightOpeningAllowed N+1
+    const now = new Date();
+    const candidateOpenStores = !cfg.inWindow
+      ? buildings
+          .map((b) => b.nightStore)
+          .filter(
+            (s): s is NonNullable<typeof s> =>
+              !!s &&
+              !!s.managerStaffId &&
+              s.status === 'open' &&
+              s.managerStaff?.role === 'building-manager' &&
+              s.managerStaff.status !== 'deleted' &&
+              s.managerStaff.campusId === campusId,
+          )
+      : [];
+    const approvedOpeningKeys = new Set<string>();
+    if (candidateOpenStores.length) {
+      const approvedRows = await this.db.nightOpeningRequest.findMany({
+        where: {
+          storeId: { in: candidateOpenStores.map((s) => s.id) },
+          status: 'approved',
+          startAt: { lte: now },
+          endAt: { gt: now },
         },
+        select: { storeId: true, managerStaffId: true },
+      });
+      for (const r of approvedRows) {
+        approvedOpeningKeys.add(`${r.storeId}:${r.managerStaffId}`);
+      }
+    }
+    const stores = buildings.map((b) => {
+      const store = b.nightStore;
+      // 三态（PRD B03/U03）：无楼长招募中 → 有楼长休息中 → 营业中
+      const validOpenManager =
+        !!store &&
+        !!store.managerStaffId &&
+        store.status === 'open' &&
+        store.managerStaff?.role === 'building-manager' &&
+        store.managerStaff.status !== 'deleted' &&
+        store.managerStaff.campusId === campusId;
+      const openingOk =
+        validOpenManager &&
+        (cfg.inWindow ||
+          approvedOpeningKeys.has(`${store.id}:${store.managerStaffId}`));
+      const state =
+        !store || !store.managerStaffId
+          ? 'no-manager'
+          : openingOk
+            ? 'open'
+            : 'resting';
+      return {
+        buildingId: b.id,
+        buildingName: b.name,
+        nightDeliveryThreshold: b.nightDeliveryThreshold,
+        storeId: store?.id ?? null,
+        state,
+        storeStatus: store?.status ?? null,
+        managerName: store?.managerStaff?.name ?? null,
+        // 公告位预留（一期无配置入口，恒空串）
+        announcement: '',
+      };
+    });
+    return {
+      session: {
+        nightEnabled: cfg.nightEnabled,
+        inWindow: cfg.inWindow,
+        dayClosed: cfg.dayClosed,
+        inNightSession: stores.some((s) => s.state === 'open'),
+        nightStartAt: cfg.nightStartAt,
+        nightEndAt: cfg.nightEndAt,
       },
-    }) : [];
-    const stores = await Promise.all(buildings.map(async b => {
-        const store = b.nightStore;
-        // 三态（PRD B03/U03）：无楼长招募中 → 有楼长休息中 → 营业中
-        const state =
-          !store || !store.managerStaffId
-            ? 'no-manager'
-            : store.status === 'open' && store.managerStaff?.role === 'building-manager' && store.managerStaff.status !== 'deleted' && await nightOpeningAllowed(this.db, store, cfg)
-              ? 'open'
-              : 'resting';
-        return {
-          buildingId: b.id,
-          buildingName: b.name,
-          nightDeliveryThreshold: b.nightDeliveryThreshold,
-          storeId: store?.id ?? null,
-          state,
-          storeStatus: store?.status ?? null,
-          managerName: store?.managerStaff?.name ?? null,
-          // 公告位预留（一期无配置入口，恒空串）
-          announcement: '',
-        };
-
-    }));
-    return { session: { nightEnabled: cfg.nightEnabled, inWindow: cfg.inWindow, dayClosed: cfg.dayClosed, inNightSession: stores.some(s => s.state === 'open'), nightStartAt: cfg.nightStartAt, nightEndAt: cfg.nightEndAt }, stores };
+      stores,
+    };
   }
 
   /** 店铺详情（三态 + 营业时间 + 公告位预留）。 */
   async storeDetail(campusId: string, storeId: string) {
-    const target = await this.db.nightStore.findFirst({ where: { id: storeId, campusId }, select: { buildingId: true } });
+    const target = await this.db.nightStore.findFirst({
+      where: { id: storeId, campusId },
+      select: { buildingId: true },
+    });
     if (!target) throw new NotFoundException('夜宵店不存在');
     const list = await this.stores(campusId, target.buildingId);
     const row = list.stores.find((s) => s.storeId === storeId);
@@ -179,30 +258,66 @@ export class NightUserService {
       },
       orderBy: { createdAt: 'asc' },
     });
-    const [promotions, seckill] = await Promise.all([nightPromotions(this.db, rows.map(row => row.catalogProductId)), nightPromotions(this.db, rows.map(row => row.catalogProductId), 'seckill')]);
-    return rows.sort((a, b) =>
-      // IKTU033：楼长推荐（楼栋行）优先——本店首页/货架排序自管；主档运营
-      // 推荐位（admin 设的 catalogProduct.featured）作次级兜底，再按创建序
-      Number(b.featured) - Number(a.featured) ||
-      a.featuredSort - b.featuredSort ||
-      Number(b.catalogProduct.featured) - Number(a.catalogProduct.featured) ||
-      a.catalogProduct.featuredSort - b.catalogProduct.featuredSort,
-    ).map((r) => ({
+    const [promotions, seckill] = await Promise.all([
+      nightPromotions(
+        this.db,
+        rows.map((row) => row.catalogProductId),
+      ),
+      nightPromotions(
+        this.db,
+        rows.map((row) => row.catalogProductId),
+        'seckill',
+      ),
+    ]);
+    return rows
+      .sort(
+        (a, b) =>
+          // IKTU033：楼长推荐（楼栋行）优先——本店首页/货架排序自管；主档运营
+          // 推荐位（admin 设的 catalogProduct.featured）作次级兜底，再按创建序
+          Number(b.featured) - Number(a.featured) ||
+          a.featuredSort - b.featuredSort ||
+          Number(b.catalogProduct.featured) -
+            Number(a.catalogProduct.featured) ||
+          a.catalogProduct.featuredSort - b.catalogProduct.featuredSort,
+      )
+      .map((r) => ({
         id: r.id,
         catalogProductId: r.catalogProductId,
-        purchaseLimitMeta: r.catalogProduct.purchaseLimit && r.catalogProduct.purchaseLimit !== 'none' ? { kind: r.catalogProduct.purchaseLimit, qty: r.catalogProduct.purchaseLimitQty } : undefined,
+        purchaseLimitMeta:
+          r.catalogProduct.purchaseLimit &&
+          r.catalogProduct.purchaseLimit !== 'none'
+            ? {
+                kind: r.catalogProduct.purchaseLimit,
+                qty: r.catalogProduct.purchaseLimitQty,
+              }
+            : undefined,
         name: r.catalogProduct.name,
         image: r.catalogProduct.image,
         images: r.catalogProduct.images,
         description: r.catalogProduct.description,
-        originalPrice: promotions.has(r.catalogProductId) ? r.catalogProduct.price : r.catalogProduct.originalPrice,
+        originalPrice: promotions.has(r.catalogProductId)
+          ? r.catalogProduct.price
+          : r.catalogProduct.originalPrice,
         // IKTU033：featured 语义=楼长推荐（楼栋行级）；货架「精选推荐」chip 由它驱动
         featured: r.featured,
         featuredSort: r.featuredSort,
         subtitle: r.catalogProduct.subtitle,
-        price: promotions.get(r.catalogProductId)?.price ?? r.catalogProduct.price,
-        seckill: seckill.has(r.catalogProductId) ? { id: seckill.get(r.catalogProductId)!.id, price: seckill.get(r.catalogProductId)!.price, endsAt: seckill.get(r.catalogProductId)!.endsAt.toISOString() } : null,
-        promotion: promotions.has(r.catalogProductId) ? { id: promotions.get(r.catalogProductId)!.id, type: promotions.get(r.catalogProductId)!.type, endsAt: promotions.get(r.catalogProductId)!.endsAt.toISOString() } : null,
+        price:
+          promotions.get(r.catalogProductId)?.price ?? r.catalogProduct.price,
+        seckill: seckill.has(r.catalogProductId)
+          ? {
+              id: seckill.get(r.catalogProductId)!.id,
+              price: seckill.get(r.catalogProductId)!.price,
+              endsAt: seckill.get(r.catalogProductId)!.endsAt.toISOString(),
+            }
+          : null,
+        promotion: promotions.has(r.catalogProductId)
+          ? {
+              id: promotions.get(r.catalogProductId)!.id,
+              type: promotions.get(r.catalogProductId)!.type,
+              endsAt: promotions.get(r.catalogProductId)!.endsAt.toISOString(),
+            }
+          : null,
         categoryId: r.catalogProduct.categoryId,
         categoryName: r.catalogProduct.category.name,
         retailUnit: r.catalogProduct.retailUnit,

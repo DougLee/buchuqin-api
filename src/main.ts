@@ -2,6 +2,7 @@ import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import type { NestExpressApplication } from '@nestjs/platform-express';
+import compression from 'compression';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { AppModule } from './app.module';
@@ -17,6 +18,7 @@ async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     rawBody: true,
   });
+  app.use(compression({ threshold: 1024 }));
   app.setGlobalPrefix('api/v1');
   // IKFQM9：信任反代一跳的 X-Forwarded-For——生产在 OpenResty 后，不设则
   // req.ip 恒为 127.0.0.1，ThrottlerGuard 全站用户共享同一计数桶（曾致官库

@@ -89,9 +89,11 @@ export class FulfillmentService {
   }
   async updateStatus(staffId: string, status: 'online' | 'paused' | 'offline') {
     const updated = await this.db.staff.updateMany({
-      where: { id: staffId, status: { not: 'deleted' } }, data: { status },
+      where: { id: staffId, status: { not: 'deleted' } },
+      data: { status },
     });
-    if (!updated.count) throw new ForbiddenException('员工身份已失效，请重新登录');
+    if (!updated.count)
+      throw new ForbiddenException('员工身份已失效，请重新登录');
     return this.profile(staffId);
   }
   /** 骑手/楼长自助改号（IKP0AP）：履约端 token 即本人凭证（controller auth()
@@ -155,11 +157,10 @@ export class FulfillmentService {
 
   async dashboard(staffId: string) {
     const profile = await this.profile(staffId);
-    const [performance, tasks] = await Promise.all([
-      this.performance(staffId),
-      this.tasks(staffId),
+    const [performance, active] = await Promise.all([
+      this.performance(staffId, profile),
+      this.tasks(staffId, undefined, undefined, profile, true),
     ]);
-    const active = tasks.filter((x) => x.status !== 'completed');
     return {
       profile,
       stats: {
@@ -180,21 +181,61 @@ export class FulfillmentService {
     };
   }
   /** 绩效从订单 timeline 真实计算，不再读 Staff 冗余字段。 */
-  async performance(staffId: string) {
-    const s = await this.profile(staffId);
-    const orders = s.dayDuty === false ? [] : await this.db.order.findMany({
-      where: {
-        campusId: s.campusId,
-        status: { notIn: ['pending-payment', 'cancelled', 'refunded'] },
-      },
-    });
+  async performance(
+    staffId: string,
+    staffOverride?: Awaited<ReturnType<FulfillmentService['profile']>>,
+  ) {
+    const s = staffOverride ?? (await this.profile(staffId));
+    const period = new Date().toISOString().slice(0, 7);
+    const dayStart = new Date();
+    dayStart.setHours(0, 0, 0, 0);
+    // 并行拉取订单瘦身列 + 佣金聚合 + 校区提成配置（避免拉取大 JSON items 列及 3 段串行查库）
+    const [orders, incomeAgg, todayIncomeAgg, campusRow] = await Promise.all([
+      s.dayDuty === false
+        ? Promise.resolve([])
+        : this.db.order.findMany({
+            where: {
+              campusId: s.campusId,
+              status: { notIn: ['pending-payment', 'cancelled', 'refunded'] },
+            },
+            select: {
+              id: true,
+              status: true,
+              payableAmount: true,
+              paidAt: true,
+              address: true,
+              package: true,
+              timeline: true,
+            },
+          }),
+      // 收入口径统一（IK8W5L）：本月 Commission 记录合计（含负向调整），不再按单数×常量估算。
+      this.db.commission.aggregate({
+        where: { staffId, period },
+        _sum: { amount: true },
+      }),
+      // IKKTTP 今日收入：今日落账的 Commission 合计（含负向调整），与本月口径同源
+      this.db.commission.aggregate({
+        where: { staffId, createdAt: { gte: dayStart } },
+        _sum: { amount: true },
+      }),
+      // IKRSIZ #108 / IKRSIX #112：校区销售额展示开关与提成模式/比例
+      this.db.campus.findUnique({
+        where: { id: s.campusId },
+        select: {
+          managerSalesVisible: true,
+          managerCommissionMode: true,
+          managerCommissionRate: true,
+        },
+      }),
+    ]);
     const mine = this.attributedOrders(s, orders);
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
     // 送达时间优先取送达凭证时间（delivered 动作写入），历史单回退 timeline 末节点。
     const deliveredAt = (order: (typeof orders)[number]) => {
       const proof = (order.package as JsonMap | null)?.proof as
-        JsonMap | undefined;
+        | JsonMap
+        | undefined;
       const time = proof?.time ?? (order.timeline as JsonMap[]).at(-1)?.time;
       return time ? new Date(String(time)) : null;
     };
@@ -218,7 +259,7 @@ export class FulfillmentService {
     });
     // 推广订单金额（IKIRO6）：归属订单中完成单的实付合计——今日/本月两个口径，
     // 激励看板（督促按单推广），与佣金体系无关。
-    const monthStart = startOfToday;
+    const monthStart = new Date(startOfToday.getTime());
     monthStart.setDate(1);
     const inMonth = (x: (typeof completed)[number]) =>
       (deliveredAt(x)?.getTime() ?? 0) >= monthStart.getTime();
@@ -226,32 +267,8 @@ export class FulfillmentService {
       list.reduce((sum, x) => sum + Number(x.payableAmount ?? 0), 0);
     const rate = (n: number, d: number) =>
       d ? Number(((n / d) * 100).toFixed(1)) : 0;
-    // 收入口径统一（IK8W5L）：本月 Commission 记录合计（含负向调整），不再按单数×常量估算。
-    const period = new Date().toISOString().slice(0, 7);
-    const incomeAgg = await this.db.commission.aggregate({
-      where: { staffId, period },
-      _sum: { amount: true },
-    });
-    // IKKTTP 今日收入：今日落账的 Commission 合计（含负向调整），与本月口径同源
-    const dayStart = new Date();
-    dayStart.setHours(0, 0, 0, 0);
-    const todayIncomeAgg = await this.db.commission.aggregate({
-      where: { staffId, createdAt: { gte: dayStart } },
-      _sum: { amount: true },
-    });
-    // IKRSIZ #108：校区可关「楼长销售额展示」——关闭时不下发金额（null=前端
-    // 不渲染销售额两格），避免改包抓包看数；收入两格不受影响。
-    // IKRSIX #112：同查提成模式/比例随根级下发（楼长端「本单提成预估」口径用：
-    // rate 模式=round((实付−配送费)×rate/10000)，per-order=按单固定直取）。
-    const campusRow = await this.db.campus.findUnique({
-      where: { id: s.campusId },
-      select: {
-        managerSalesVisible: true,
-        managerCommissionMode: true,
-        managerCommissionRate: true,
-      },
-    });
     const salesVisible = campusRow?.managerSalesVisible ?? true;
+    const monthCompleted = completed.filter(inMonth);
     return {
       // IKRSIX #112 前端口子：根级提成模式（per-order|rate）与万分比比例
       commissionMode: campusRow?.managerCommissionMode ?? 'per-order',
@@ -272,8 +289,8 @@ export class FulfillmentService {
       completedTotal: completed.length,
       // IKIRO6：推广订单金额（分）——今日/本月（送达时间口径，与 completed 一致）
       todayGmv: salesVisible ? gmvOf(completedToday) : null,
-      monthGmv: salesVisible ? gmvOf(completed.filter(inMonth)) : null,
-      monthOrders: completed.filter(inMonth).length,
+      monthGmv: salesVisible ? gmvOf(monthCompleted) : null,
+      monthOrders: monthCompleted.length,
       income: incomeAgg._sum.amount ?? 0,
       // IKKTTP 首页金额四联：今日/本月 × 销售额/收入（income=本月佣金合计）
       todayIncome: todayIncomeAgg._sum.amount ?? 0,
@@ -305,21 +322,56 @@ export class FulfillmentService {
       return String(address.buildingId) === String(staff.buildingId);
     return String(address.buildingName) === staff.building;
   }
-  async tasks(staffId: string, status?: string, buildingId?: string) {
-    const staff = await this.profile(staffId);
+  async tasks(
+    staffId: string,
+    status?: string,
+    buildingId?: string,
+    staffOverride?: Awaited<ReturnType<FulfillmentService['profile']>>,
+    excludeCompleted = false,
+  ) {
+    const staff = staffOverride ?? (await this.profile(staffId));
     // IKKRMV：后台员工配送（staff_delivery）组织的校区不进骑手任务列表
     // ——订单出库后不进骑手任务池（不入池不通知），配送与送达由后台订单
     // 动作（staff-deliver/staff-complete）推进；rider_delivery 校区不变。
-    if (staff.dayDuty === false || await campusStaffDelivery(this.db, staff.campusId)) return [];
+    if (
+      staff.dayDuty === false ||
+      (await campusStaffDelivery(this.db, staff.campusId))
+    )
+      return [];
     const manager = ['building-manager', 'intern-building-manager'].includes(
       staff.role,
     );
+    // 数据库层下推状态过滤：非 completed 视图直接跳过历史已完成订单，避免全表扫描
+    const statusWhere: Prisma.StringFilter =
+      status === 'completed'
+        ? { in: ['delivered', 'completed'] }
+        : excludeCompleted ||
+            (status &&
+              status !== 'all' &&
+              [
+                'unfinished',
+                'delivering',
+                'waiting',
+                'incoming',
+                'available',
+                'exception',
+              ].includes(status))
+          ? {
+              notIn: [
+                'pending-payment',
+                'cancelled',
+                'refunded',
+                'delivered',
+                'completed',
+              ],
+            }
+          : { notIn: ['pending-payment', 'cancelled', 'refunded'] };
     const orders = this.attributedOrders(
       staff,
       await this.db.order.findMany({
         where: {
           campusId: staff.campusId,
-          status: { notIn: ['pending-payment', 'cancelled', 'refunded'] },
+          status: statusWhere,
           // 骑手视图：已被其他配送员接走的单不再出现在任务池。
           ...(!manager
             ? { OR: [{ riderId: null }, { riderId: staffId }] }
@@ -339,6 +391,7 @@ export class FulfillmentService {
         const a = o.address as JsonMap | null;
         return String(a?.buildingId ?? '') === buildingId;
       });
+    if (!orders.length) return [];
     // 提成展示口径统一（IK8W5L）：已生成的 Commission 记录优先，未送达单按规则预览。
     const riderIds = [
       ...new Set(
@@ -346,31 +399,33 @@ export class FulfillmentService {
       ),
     ];
     // IKQFG4：提成预览改校区配送费直取（规则表废弃），不再 loadRules
-    const [campusFees, records, riders] = await Promise.all([
-      this.db.campus.findUnique({
-        where: { id: staff.campusId },
-        select: { deliveryFeeInstant: true, deliveryFeeScheduled: true },
-      }),
-      this.db.commission.findMany({
-        where: { staffId, orderId: { in: orders.map((o) => o.id) } },
-      }),
-      // 骑手信息（IKP0AP）：楼长/骑手任务卡带配送员姓名+电话，一条 in 批查防 N+1
-      riderIds.length
-        ? this.db.staff.findMany({
-            where: { id: { in: riderIds } },
-            select: { id: true, name: true, phone: true },
-          })
-        : Promise.resolve(
-            [] as Array<{ id: string; name: string; phone: string }>,
-          ),
-    ]);
+    const [campusFees, records, riders, buildingGenderById] = await Promise.all(
+      [
+        this.db.campus.findUnique({
+          where: { id: staff.campusId },
+          select: { deliveryFeeInstant: true, deliveryFeeScheduled: true },
+        }),
+        this.db.commission.findMany({
+          where: { staffId, orderId: { in: orders.map((o) => o.id) } },
+        }),
+        // 骑手信息（IKP0AP）：楼长/骑手任务卡带配送员姓名+电话，一条 in 批查防 N+1
+        riderIds.length
+          ? this.db.staff.findMany({
+              where: { id: { in: riderIds } },
+              select: { id: true, name: true, phone: true },
+            })
+          : Promise.resolve(
+              [] as Array<{ id: string; name: string; phone: string }>,
+            ),
+        this.buildingGenderByOrder(orders),
+      ],
+    );
     const commissionByOrder = new Map(
       records.map((r) => [r.orderId, r.amount]),
     );
     const riderById = new Map(
       riders.map((r) => [r.id, { name: r.name, phone: r.phone }]),
     );
-    const buildingGenderById = await this.buildingGenderByOrder(orders);
     const result = orders.map((o) =>
       this.toTask(
         o as unknown as JsonMap,
@@ -393,9 +448,67 @@ export class FulfillmentService {
     );
   }
   async task(staffId: string, id: string) {
-    const task = (await this.tasks(staffId)).find((x) => x.id === id);
-    if (!task) throw new NotFoundException('履约任务不存在');
-    return task;
+    const staff = await this.profile(staffId);
+    if (
+      staff.dayDuty === false ||
+      (await campusStaffDelivery(this.db, staff.campusId))
+    )
+      throw new NotFoundException('履约任务不存在');
+    const prefix = `task-${staff.role}-`;
+    if (!id.startsWith(prefix)) throw new NotFoundException('履约任务不存在');
+    const orderId = id.slice(prefix.length);
+    const order = await this.db.order.findFirst({
+      where: { id: orderId, campusId: staff.campusId },
+    });
+    if (
+      !order ||
+      ['pending-payment', 'cancelled', 'refunded'].includes(order.status)
+    )
+      throw new NotFoundException('履约任务不存在');
+    const manager = ['building-manager', 'intern-building-manager'].includes(
+      staff.role,
+    );
+    if (manager) {
+      if (
+        !this.isOwnBuilding(staff, order.address as JsonMap) ||
+        (order.package as JsonMap | null)?.lastMileMode === 'customer-pickup'
+      )
+        throw new NotFoundException('履约任务不存在');
+    } else if (order.riderId && order.riderId !== staffId) {
+      throw new NotFoundException('履约任务不存在');
+    }
+    const [campusFees, records, rider, buildingGenderById] = await Promise.all([
+      this.db.campus.findUnique({
+        where: { id: staff.campusId },
+        select: { deliveryFeeInstant: true, deliveryFeeScheduled: true },
+      }),
+      this.db.commission.findMany({
+        where: { staffId, orderId: order.id },
+      }),
+      order.riderId
+        ? this.db.staff.findUnique({
+            where: { id: order.riderId },
+            select: { id: true, name: true, phone: true },
+          })
+        : Promise.resolve(null),
+      this.buildingGenderByOrder([order]),
+    ]);
+    const commissionByOrder = new Map(
+      records.map((r) => [r.orderId, r.amount]),
+    );
+    const riderById = new Map(
+      rider ? [[rider.id, { name: rider.name, phone: rider.phone }]] : [],
+    );
+    return this.toTask(
+      order as unknown as JsonMap,
+      staff.role as StaffRole,
+      staff.id,
+      commissionByOrder,
+      campusFees ?? { deliveryFeeInstant: 0, deliveryFeeScheduled: 0 },
+      staff.campusWarehouseName,
+      riderById,
+      buildingGenderById,
+    );
   }
   /**
    * 抢单池（IK8W5U）：本校园"待一级配送"且无归属（riderId 为空）的任务。
@@ -405,7 +518,11 @@ export class FulfillmentService {
    */
   async availableTasks(staffId: string, buildingId?: string) {
     const staff = await this.profile(staffId);
-    if (staff.dayDuty === false || await campusStaffDelivery(this.db, staff.campusId)) return [];
+    if (
+      staff.dayDuty === false ||
+      (await campusStaffDelivery(this.db, staff.campusId))
+    )
+      return [];
     const orders = await this.db.order.findMany({
       where: {
         campusId: staff.campusId,
@@ -457,7 +574,8 @@ export class FulfillmentService {
       throw new BadRequestException(
         '该校区为后台员工配送模式，骑手端无配送任务',
       );
-    if (staff.dayDuty === false) throw new ForbiddenException('该员工未负责白天配送');
+    if (staff.dayDuty === false)
+      throw new ForbiddenException('该员工未负责白天配送');
     const prefix = `task-${staff.role}-`;
     if (!id.startsWith(prefix)) throw new NotFoundException('履约任务不存在');
     const orderId = id.slice(prefix.length);
@@ -480,10 +598,21 @@ export class FulfillmentService {
         // 这里堵住直调接口对他楼订单 receive/delivered 的横向越权。
         if (manager) {
           // Serialize the action with a campus operator changing this manager's assignment.
-          const [current] = await tx.$queryRaw<Array<{ role: string; buildingId: string | null; building: string; dayDuty: boolean }>>`
+          const [current] = await tx.$queryRaw<
+            Array<{
+              role: string;
+              buildingId: string | null;
+              building: string;
+              dayDuty: boolean;
+            }>
+          >`
             SELECT role, "buildingId", building, "dayDuty" FROM "Staff"
             WHERE id = ${staffId} AND "campusId" = ${staff.campusId} AND status <> 'deleted' FOR SHARE`;
-          if (!current?.dayDuty || current.role !== staff.role || !this.isOwnBuilding(current, order.address as JsonMap))
+          if (
+            !current?.dayDuty ||
+            current.role !== staff.role ||
+            !this.isOwnBuilding(current, order.address as JsonMap)
+          )
             throw new ForbiddenException('非本楼订单，无权操作');
         }
         // IKRQFK（道哥 2026-10-30 拍板方案一）：转单即释放回抢单池——
@@ -532,7 +661,7 @@ export class FulfillmentService {
               status: 'waiting-first-mile',
               riderId: null,
               statusText: ORDER_STATUS_TEXT['waiting-first-mile'],
-              timeline: timeline as unknown as Prisma.InputJsonValue,
+              timeline: timeline,
             },
           });
           if (!released.count)
@@ -744,8 +873,18 @@ export class FulfillmentService {
       if (pushDone.notifyManager) {
         const addr = pushDone.address as JsonMap;
         // 2026-09-09：企微通道接收人角色与订阅消息对齐（含实习楼长）。
-        const where = dayManagerForBuilding(pushDone.campusId, addr?.buildingId, addr?.buildingName);
-        const manager = where ? await this.db.staff.findFirst({ where, orderBy: { role: 'asc' }, select: { id: true } }) : null;
+        const where = dayManagerForBuilding(
+          pushDone.campusId,
+          addr?.buildingId,
+          addr?.buildingName,
+        );
+        const manager = where
+          ? await this.db.staff.findFirst({
+              where,
+              orderBy: { role: 'asc' },
+              select: { id: true },
+            })
+          : null;
         if (manager)
           void this.push?.wecomToStaff(
             manager.id,
@@ -779,7 +918,8 @@ export class FulfillmentService {
     const orderNo = parseScanOrderNo(rawOrderNo);
     if (!orderNo) throw new BadRequestException('缺少订单号（扫码内容为空）');
     const staff = await this.profile(staffId);
-    if (staff.dayDuty === false) throw new ForbiddenException('该员工未负责白天配送');
+    if (staff.dayDuty === false)
+      throw new ForbiddenException('该员工未负责白天配送');
     // IKKRMV：后台员工配送校区订单不经骑手推进（与 updateTask 同门禁）。
     if (await campusStaffDelivery(this.db, staff.campusId))
       throw new BadRequestException(
@@ -884,7 +1024,9 @@ export class FulfillmentService {
       // 角色键为 building-manager（Staff.role 字典），冒烟曾误写 manager 致空列表
       where: {
         campusId: me.campusId,
-        role: 'building-manager', dayDuty: true, status: { not: 'deleted' },
+        role: 'building-manager',
+        dayDuty: true,
+        status: { not: 'deleted' },
         id: { not: staffId },
       },
       orderBy: [{ building: 'asc' }, { name: 'asc' }],
@@ -904,7 +1046,12 @@ export class FulfillmentService {
       const candidate = await this.db.staff.findUnique({
         where: { id: dto.substituteStaffId },
       });
-      if (!candidate || candidate.role !== 'building-manager' || !candidate.dayDuty || candidate.status === 'deleted')
+      if (
+        !candidate ||
+        candidate.role !== 'building-manager' ||
+        !candidate.dayDuty ||
+        candidate.status === 'deleted'
+      )
         throw new BadRequestException('代班对象不存在或不是楼长');
       if (candidate.campusId !== me?.campusId)
         throw new BadRequestException('代班楼长必须为同校园员工');
@@ -976,9 +1123,12 @@ export class FulfillmentService {
       select: { baseSalary: true, status: true },
     });
     const currentMonth = new Date().toISOString().slice(0, 7);
-    const base = bill && (bill.status !== 'pending-review' || period !== currentMonth)
-      ? bill.baseSalary
-      : s.dayDuty && s.role === 'building-manager' ? (campus?.buildingManagerBaseSalary ?? 0) : 0;
+    const base =
+      bill && (bill.status !== 'pending-review' || period !== currentMonth)
+        ? bill.baseSalary
+        : s.dayDuty && s.role === 'building-manager'
+          ? (campus?.buildingManagerBaseSalary ?? 0)
+          : 0;
     return {
       month: period,
       baseSalary: base,

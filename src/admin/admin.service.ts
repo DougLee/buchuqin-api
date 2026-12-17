@@ -1,5 +1,16 @@
-import { nightAccess, assertNightEnabled, closeNightStores } from '../common/night-access';
-import { parcelAccess, syncParcelPlatformEnabled } from '../common/parcel-access';
+import {
+  nightAccess,
+  assertNightEnabled,
+  closeNightStores,
+} from '../common/night-access';
+import {
+  parcelAccess,
+  syncParcelPlatformEnabled,
+} from '../common/parcel-access';
+import {
+  invalidateCampusContext,
+  invalidateOrganizationContext,
+} from '../common/campus-context';
 import { RbacService } from './rbac/rbac.service';
 import {
   BadRequestException,
@@ -94,7 +105,12 @@ import { campusStaffDelivery } from '../common/organization';
 // IKX2Z7 删除楼长前校验夜宵店绑定（人员删除不再静默断链夜宵店）
 import { staffNightStoreNames } from '../night/night.helpers';
 import { NightOrderService } from '../night/night-order.service';
-import { assertSameDutyBuilding, lockManagerAssignments, setNightStoreManager, withDepositReview } from '../night/night-store-assignment';
+import {
+  assertSameDutyBuilding,
+  lockManagerAssignments,
+  setNightStoreManager,
+  withDepositReview,
+} from '../night/night-store-assignment';
 import { NightInventoryService } from '../night/night-inventory.service';
 import {
   approvedRefundAmount,
@@ -429,7 +445,27 @@ export class AdminService {
       stocktakeAgg,
     ] = await Promise.all([
       this.db.campus.findFirstOrThrow({ where: { id: campusId } }),
-      this.db.order.findMany({ where: { campusId } }),
+      // 仅拉取有效订单的看板所需列（排除 pending-payment/cancelled 及大 JSON items 列）
+      this.db.order.findMany({
+        where: {
+          campusId,
+          status: { notIn: ['pending-payment', 'cancelled'] },
+        },
+        select: {
+          id: true,
+          orderNo: true,
+          userId: true,
+          status: true,
+          createdAt: true,
+          paidAt: true,
+          payableAmount: true,
+          deliveryFee: true,
+          discount: true,
+          address: true,
+          package: true,
+          timeline: true,
+        },
+      }),
       this.db.building.findMany({ where: { campusId } }),
       this.trend(campusId),
       this.activities(campusId),
@@ -523,7 +559,10 @@ export class AdminService {
       (sum, p) => sum + p.stock * unitCost(p),
       0,
     );
-    const forecastSales = stockRows.reduce((sum, p) => sum + p.stock * p.price, 0);
+    const forecastSales = stockRows.reduce(
+      (sum, p) => sum + p.stock * p.price,
+      0,
+    );
     const stockQtyByProduct = new Map(
       stocktakeAgg.map((r) => [r.productId, -this.num(r._sum.delta ?? 0)]),
     );
@@ -673,7 +712,8 @@ export class AdminService {
           '存货成本：可售库存（stock）× 商品当前每零售单位成本（与订单行成本快照同口径：LOCAL=本地进货价/HQ=批发价/历史=批发价按含量折算）；无 cost.read 恒 0',
         stocktakeCost:
           '盘点成本：库存核减流水（InventoryTxn adjust 负向，含盘点校准与人工核减）数量 × 商品当前成本价估算（流水无成本快照，估算口径同 stockCost）；无 cost.read 恒 0',
-        forecastSales: '预计销售额：可售库存（stock）× 商品售价（price）合计（分）',
+        forecastSales:
+          '预计销售额：可售库存（stock）× 商品售价（price）合计（分）',
       },
       trend,
       activities,
@@ -767,10 +807,18 @@ export class AdminService {
     });
     const map = new Map<
       string,
-      { buildingId: string; buildingName: string; orders: number; sales: number }
+      {
+        buildingId: string;
+        buildingName: string;
+        orders: number;
+        sales: number;
+      }
     >();
     for (const o of orders) {
-      const addr = o.address as { buildingId?: string; buildingName?: string } | null;
+      const addr = o.address as {
+        buildingId?: string;
+        buildingName?: string;
+      } | null;
       const buildingId = String(addr?.buildingId ?? '');
       const buildingName = String(addr?.buildingName ?? '未知楼栋');
       const key = buildingId || buildingName;
@@ -782,7 +830,8 @@ export class AdminService {
       };
       cur.orders += 1;
       // 净额口径同校区日报 IKLEDG：实付 − Refund.amount（不用订单状态推断）
-      cur.sales += this.num(o.payableAmount) -
+      cur.sales +=
+        this.num(o.payableAmount) -
         o.refunds.reduce((sum, r) => sum + r.amount, 0);
       map.set(key, cur);
     }
@@ -1056,8 +1105,11 @@ export class AdminService {
       // IKRSJ1 #93：价格列排序（售价/批发价/建议零售价），缺省维持销量序
       // IKY6QE 追加：已售列（sales）可排序——升序排查滞销、降序看畅销
       orderBy:
-        sortBy && ['price', 'wholesalePrice', 'originalPrice', 'sales'].includes(sortBy)
-          ? ({ [sortBy]: sortDir === 'asc' ? 'asc' : 'desc' } as Prisma.ProductOrderByWithRelationInput)
+        sortBy &&
+        ['price', 'wholesalePrice', 'originalPrice', 'sales'].includes(sortBy)
+          ? {
+              [sortBy]: sortDir === 'asc' ? 'asc' : 'desc',
+            }
           : { sales: 'desc' },
     });
     // IKAJSO「上游已更新」角标：官方库 updatedAt 晚于本校区同步时间即标记
@@ -1665,8 +1717,14 @@ export class AdminService {
   /** 首页 Banner 管理（IK9RX2）：校园维度，sort 升序；删除为物理删。 */
   /** Banner 列表（IKAJSL）：campusId 空 = 总部视角查全部并附 campusName。
    *  IKB5PB：placement 可选过滤（支付广告位独立菜单只看 pay-success）。 */
-  async banners(campusId: string, placement?: string, status?: string, businessType = 'day') {
-    if (!['day', 'night'].includes(businessType)) throw new BadRequestException('业务类型不正确');
+  async banners(
+    campusId: string,
+    placement?: string,
+    status?: string,
+    businessType = 'day',
+  ) {
+    if (!['day', 'night'].includes(businessType))
+      throw new BadRequestException('业务类型不正确');
     const xs = await this.db.banner.findMany({
       where: {
         ...(campusId ? { campusId } : {}),
@@ -1803,8 +1861,14 @@ export class AdminService {
    *  无删除（留审计），已结束不可改。 */
   /** IKB5PA：state 过滤（live/upcoming/ended/disabled，按时间窗读时判定），
    *  不传 = 全部。口径与前台 promoState 一致。 */
-  async promotions(campusId: string, state?: string, categoryId?: string, businessType = 'day') {
-    if (!['day', 'night'].includes(businessType)) throw new BadRequestException('业务类型不正确');
+  async promotions(
+    campusId: string,
+    state?: string,
+    categoryId?: string,
+    businessType = 'day',
+  ) {
+    if (!['day', 'night'].includes(businessType))
+      throw new BadRequestException('业务类型不正确');
     const xs = await this.db.promotion.findMany({
       where: { product: { campusId, nightCatalog: businessType === 'night' } },
       orderBy: { createdAt: 'desc' },
@@ -2497,7 +2561,10 @@ export class AdminService {
     });
     if (!official)
       throw new BadRequestException('官方库中该商品已被删除，无法拉取');
-    const categoryId = await this.remapCategoryToCampus(official.categoryId, campusId);
+    const categoryId = await this.remapCategoryToCampus(
+      official.categoryId,
+      campusId,
+    );
     const after = await this.db.product.update({
       where: { id },
       data: {
@@ -2661,10 +2728,7 @@ export class AdminService {
       const reservedStock = Number(
         fresh?.nightReservedStock ?? product.nightReservedStock ?? 0,
       );
-      const target = Math.max(
-        body.countedQty - lockedStock - reservedStock,
-        0,
-      );
+      const target = Math.max(body.countedQty - lockedStock - reservedStock, 0);
       const delta = target - before;
       if (!delta)
         return {
@@ -2792,36 +2856,32 @@ export class AdminService {
         t.reason === '盘点校准'
           ? '未填写原因'
           : t.reason.replace(/^盘点校准：/, '');
-      const cur =
-        byReason.get(reason) ??
-        {
-          reason,
-          count: 0,
-          totalQty: 0,
-          totalCost: 0,
-          products: new Map<
-            string,
-            {
-              productId: string;
-              productName: string;
-              qty: number;
-              cost: number;
-            }
-          >(),
-        };
+      const cur = byReason.get(reason) ?? {
+        reason,
+        count: 0,
+        totalQty: 0,
+        totalCost: 0,
+        products: new Map<
+          string,
+          {
+            productId: string;
+            productName: string;
+            qty: number;
+            cost: number;
+          }
+        >(),
+      };
       cur.count += 1;
       const reducedQty = t.delta < 0 ? -t.delta : 0;
       const cost = reducedQty * this.unitCostFenOf(t.product);
       cur.totalQty += reducedQty;
       cur.totalCost += cost;
-      const p =
-        cur.products.get(t.productId) ??
-        {
-          productId: t.product.id,
-          productName: t.product.name,
-          qty: 0,
-          cost: 0,
-        };
+      const p = cur.products.get(t.productId) ?? {
+        productId: t.product.id,
+        productName: t.product.name,
+        qty: 0,
+        cost: 0,
+      };
       p.qty += reducedQty;
       p.cost += cost;
       cur.products.set(t.productId, p);
@@ -4234,7 +4294,11 @@ export class AdminService {
             data: {
               barcode: bcTaken ? null : official.barcode,
               campusId: order.campusId,
-              categoryId: await this.remapCategoryToCampus(official.categoryId, order.campusId, tx),
+              categoryId: await this.remapCategoryToCampus(
+                official.categoryId,
+                order.campusId,
+                tx,
+              ),
               name: official.name,
               subtitle: official.subtitle,
               price: official.price,
@@ -4439,9 +4503,7 @@ export class AdminService {
             },
           }
         : {}),
-      ...(opts.campusId
-        ? { order: { campusId: opts.campusId } }
-        : {}),
+      ...(opts.campusId ? { order: { campusId: opts.campusId } } : {}),
     };
     const [rows, total] = await Promise.all([
       this.db.transferLog.findMany({
@@ -5037,7 +5099,12 @@ export class AdminService {
     });
     const where: Prisma.InventoryTxnWhereInput = {
       productId: productId || undefined,
-      product: { campusId, name: query.productName?.trim() ? contains(query.productName) : undefined },
+      product: {
+        campusId,
+        name: query.productName?.trim()
+          ? contains(query.productName)
+          : undefined,
+      },
       type: query.type?.trim() || undefined,
       createdAt: {
         gte: start ? new Date(`${start}T00:00:00+08:00`) : undefined,
@@ -5050,7 +5117,10 @@ export class AdminService {
         where: { OR: [{ nickname: match }, { username: match }] },
         select: { id: true },
       });
-      where.OR = [{ operator: match }, { operator: { in: accounts.map(a => a.id) } }];
+      where.OR = [
+        { operator: match },
+        { operator: { in: accounts.map((a) => a.id) } },
+      ];
     }
     const { page, pageSize } = parsePagination(query.page, query.pageSize);
     const keyword = query.keyword?.trim();
@@ -5061,13 +5131,23 @@ export class AdminService {
     } satisfies Prisma.InventoryTxnFindManyArgs;
     // 旧 keyword 针对映射后的行执行通用匹配；结构化筛选直接在数据库计数、分页。
     const [rows, total] = keyword
-      ? [await this.db.inventoryTxn.findMany(list), 0] as const
-      : await this.db.$transaction(async tx => {
-        const count = await tx.inventoryTxn.count({ where });
-        const skip = (page - 1) * pageSize;
-        const slice = skip < count ? await tx.inventoryTxn.findMany({ ...list, skip, take: pageSize }) : [];
-        return [slice, count] as const;
-      }, { isolationLevel: 'RepeatableRead' });
+      ? ([await this.db.inventoryTxn.findMany(list), 0] as const)
+      : await this.db.$transaction(
+          async (tx) => {
+            const count = await tx.inventoryTxn.count({ where });
+            const skip = (page - 1) * pageSize;
+            const slice =
+              skip < count
+                ? await tx.inventoryTxn.findMany({
+                    ...list,
+                    skip,
+                    take: pageSize,
+                  })
+                : [];
+            return [slice, count] as const;
+          },
+          { isolationLevel: 'RepeatableRead' },
+        );
     const names = await this.operatorNames(rows.map((x) => x.operator));
     const items = rows.map((x) => ({
       ...x,
@@ -5087,15 +5167,13 @@ export class AdminService {
    * 分组（如「配送中」= waiting-first-mile,first-mile,last-mile），单值兼容旧下拉。
    * IKAJSL：campusId 空 = 总部跨校区视角（附 campusName 列）。
    */
-  async orders(
+  private buildOrdersWhere(
     status: string | undefined,
     campusId: string,
     deliveryMode?: string,
     start?: string,
     end?: string,
-    // IKKRMY：无 cost.read 时 items 行内成本快照/估算字段剔除（毛利列口径来源）
-    costRead = true,
-  ) {
+  ): Prisma.OrderWhereInput {
     const statuses =
       status && status !== 'all'
         ? status
@@ -5103,31 +5181,36 @@ export class AdminService {
             .map((s) => s.trim())
             .filter(Boolean)
         : [];
-    const xs = await this.db.order.findMany({
-      where: {
-        ...(campusId ? { campusId } : {}),
-        ...(statuses.length ? { status: { in: statuses } } : {}),
-        // IKD6FG：配送方式筛选（instant/scheduled）
-        ...(deliveryMode ? { deliveryMode } : {}),
-        // IKJ9XQ 对账：创建时间范围（北京时间日界，与列表「下单时间」列同字段）
-        ...(start || end
-          ? {
-              createdAt: {
-                ...(start ? { gte: new Date(`${start}T00:00:00+08:00`) } : {}),
-                ...(end ? { lte: new Date(`${end}T23:59:59.999+08:00`) } : {}),
-              },
-            }
-          : {}),
-      },
-      include: {
-        user: { select: { id: true, nickname: true, phone: true } },
-        // warehouseName：小票票头（IKBT6N）
-        campus: {
-          select: { name: true, shortName: true, warehouseName: true },
-        },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+    return {
+      ...(campusId ? { campusId } : {}),
+      ...(statuses.length ? { status: { in: statuses } } : {}),
+      // IKD6FG：配送方式筛选（instant/scheduled）
+      ...(deliveryMode ? { deliveryMode } : {}),
+      // IKJ9XQ 对账：创建时间范围（北京时间日界，与列表「下单时间」列同字段）
+      ...(start || end
+        ? {
+            createdAt: {
+              ...(start ? { gte: new Date(`${start}T00:00:00+08:00`) } : {}),
+              ...(end ? { lte: new Date(`${end}T23:59:59.999+08:00`) } : {}),
+            },
+          }
+        : {}),
+    };
+  }
+
+  private async enrichOrders(
+    xs: Array<
+      Prisma.OrderGetPayload<{
+        include: {
+          user: { select: { id: true; nickname: true; phone: true } };
+          campus: {
+            select: { name: true; shortName: true; warehouseName: true };
+          };
+        };
+      }>
+    >,
+    costRead: boolean,
+  ) {
     // IKB5P5：items 快照不含库位，按 productId 回查实时库位（拣货看当前库位，
     // 商品调位后历史单也指向新位置）；查不到（官方库下架）回落空。
     const productIds = [
@@ -5205,6 +5288,71 @@ export class AdminService {
     }));
     // IKKRMY：成本快照字段输出层裁剪（无 cost.read 不可见，前端毛利列同源隐藏）
     return costRead ? mapped : mapped.map((row) => trimOrderCost(row));
+  }
+
+  async orders(
+    status: string | undefined,
+    campusId: string,
+    deliveryMode?: string,
+    start?: string,
+    end?: string,
+    // IKKRMY：无 cost.read 时 items 行内成本快照/估算字段剔除（毛利列口径来源）
+    costRead = true,
+  ) {
+    const xs = await this.db.order.findMany({
+      where: this.buildOrdersWhere(status, campusId, deliveryMode, start, end),
+      include: {
+        user: { select: { id: true, nickname: true, phone: true } },
+        // warehouseName：小票票头（IKBT6N）
+        campus: {
+          select: { name: true, shortName: true, warehouseName: true },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    return this.enrichOrders(xs, costRead);
+  }
+
+  /** DB 层分页订单列表（无 keyword 时直接 skip/take，避免全表扫描与全量商品回查）。 */
+  async ordersPage(
+    status: string | undefined,
+    campusId: string,
+    deliveryMode: string | undefined,
+    start: string | undefined,
+    end: string | undefined,
+    costRead: boolean,
+    page?: string,
+    pageSize?: string,
+  ) {
+    const { page: p, pageSize: size } = parsePagination(page, pageSize);
+    const where = this.buildOrdersWhere(
+      status,
+      campusId,
+      deliveryMode,
+      start,
+      end,
+    );
+    const [xs, total] = await Promise.all([
+      this.db.order.findMany({
+        where,
+        include: {
+          user: { select: { id: true, nickname: true, phone: true } },
+          campus: {
+            select: { name: true, shortName: true, warehouseName: true },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+        skip: (p - 1) * size,
+        take: size,
+      }),
+      this.db.order.count({ where }),
+    ]);
+    return {
+      items: await this.enrichOrders(xs, costRead),
+      page: p,
+      pageSize: size,
+      total,
+    };
   }
   /** 订单状态计数（IKAJSP）：一次 groupBy 拉全量状态分布，Tab 角标用；先不做缓存，量级到了再说。
    *  IKAJSL：campusId 空 = 全校区合计。 */
@@ -5433,7 +5581,9 @@ export class AdminService {
     ]);
     const manager = managerRows[0]?.staff ?? null;
     return {
-      rider: rider ? { name: rider.name, phone: rider.phone, staffNo: rider.staffNo } : null,
+      rider: rider
+        ? { name: rider.name, phone: rider.phone, staffNo: rider.staffNo }
+        : null,
       manager: manager
         ? {
             name: manager.name,
@@ -5890,14 +6040,25 @@ export class AdminService {
     );
   }
   /** IKB5PA：status 过滤（online/paused/offline），不传 = 全部在职口径（除 deleted）。 */
-  async staff(campusId: string, status?: string, role?: string, duty?: string, dutyReview?: string) {
-    if (duty && !['day', 'night', 'both'].includes(duty)) throw new BadRequestException('负责业务无效');
-    if (dutyReview && dutyReview !== 'pending') throw new BadRequestException('职责核对状态无效');
-    const dutyFilter: Prisma.StaffWhereInput = dutyReview === 'pending' ? { dutyReviewPending: true } : {};
+  async staff(
+    campusId: string,
+    status?: string,
+    role?: string,
+    duty?: string,
+    dutyReview?: string,
+  ) {
+    if (duty && !['day', 'night', 'both'].includes(duty))
+      throw new BadRequestException('负责业务无效');
+    if (dutyReview && dutyReview !== 'pending')
+      throw new BadRequestException('职责核对状态无效');
+    const dutyFilter: Prisma.StaffWhereInput =
+      dutyReview === 'pending' ? { dutyReviewPending: true } : {};
     if (duty) {
       dutyFilter.role = 'building-manager';
       dutyFilter.dayDuty = duty !== 'night';
-      if (duty !== 'night') dutyFilter.nightStores = duty === 'both' ? { some: { campusId } } : { none: { campusId } };
+      if (duty !== 'night')
+        dutyFilter.nightStores =
+          duty === 'both' ? { some: { campusId } } : { none: { campusId } };
     }
     const xs = await this.db.staff.findMany({
       where: {
@@ -5907,7 +6068,17 @@ export class AdminService {
         ...(role ? { role } : {}),
         AND: dutyFilter,
       },
-      include: { buildingRef: true, nightStores: { where: { campusId }, select: { id: true, buildingId: true, building: { select: { name: true } } } } },
+      include: {
+        buildingRef: true,
+        nightStores: {
+          where: { campusId },
+          select: {
+            id: true,
+            buildingId: true,
+            building: { select: { name: true } },
+          },
+        },
+      },
       orderBy: { staffNo: 'asc' },
     });
     return xs.map((x) => ({
@@ -5921,35 +6092,68 @@ export class AdminService {
   /** 服务范围（IKGVOO，2026-09-18 道哥定版）：员工可选所属校区——必须是真实
    *  运营校区（type=campus，拒绝 official/hq 伪校区），缺省回落账号绑定校区。 */
   private async staffCampus(tx: Prisma.TransactionClient, campusId: string) {
-    const campus = await tx.campus.findFirst({ where: { id: campusId, type: 'campus' }, select: { id: true, name: true } });
-    if (!campus) throw new BadRequestException('所属校区不存在或不可用，请先选择服务范围');
+    const campus = await tx.campus.findFirst({
+      where: { id: campusId, type: 'campus' },
+      select: { id: true, name: true },
+    });
+    if (!campus)
+      throw new BadRequestException('所属校区不存在或不可用，请先选择服务范围');
     return campus;
   }
 
   private async staffBuilding(
-    tx: Prisma.TransactionClient, campusId: string, buildingId: string,
-    role: string, staffId?: string,
+    tx: Prisma.TransactionClient,
+    campusId: string,
+    buildingId: string,
+    role: string,
+    staffId?: string,
   ) {
-    const building = await tx.building.findFirst({ where: { id: buildingId, campusId }, select: { name: true } });
+    const building = await tx.building.findFirst({
+      where: { id: buildingId, campusId },
+      select: { name: true },
+    });
     if (!building) throw new BadRequestException('楼栋不存在');
-    if (role === 'building-manager' && await tx.staff.findFirst({
-      where: { buildingId, dayDuty: true, role, status: { not: 'deleted' }, ...(staffId ? { id: { not: staffId } } : {}) },
-      select: { id: true },
-    })) throw new BadRequestException('该楼栋已有在职楼长');
+    if (
+      role === 'building-manager' &&
+      (await tx.staff.findFirst({
+        where: {
+          buildingId,
+          dayDuty: true,
+          role,
+          status: { not: 'deleted' },
+          ...(staffId ? { id: { not: staffId } } : {}),
+        },
+        select: { id: true },
+      }))
+    )
+      throw new BadRequestException('该楼栋已有在职楼长');
     return building.name;
   }
 
   private staffRoleText(role: string, building: string, dayDuty: boolean) {
-    if (role === 'building-manager') return dayDuty ? `${building}楼长` : '夜店楼长';
+    if (role === 'building-manager')
+      return dayDuty ? `${building}楼长` : '夜店楼长';
     if (role === 'intern-building-manager') return `${building}实习楼长`;
     return role === 'fulltime-rider' ? '全职配送员' : '兼职配送员';
   }
 
   /** Awaiting first/last-mile fulfillment still belongs to the current day assignment. */
-  private async assertDayHandover(tx: Prisma.TransactionClient, staff: {
-    campusId: string; buildingId: string | null; building: string; role: string; dayDuty: boolean;
-  }) {
-    if (!staff.dayDuty || !staff.buildingId || !['building-manager', 'intern-building-manager'].includes(staff.role)) return;
+  private async assertDayHandover(
+    tx: Prisma.TransactionClient,
+    staff: {
+      campusId: string;
+      buildingId: string | null;
+      building: string;
+      role: string;
+      dayDuty: boolean;
+    },
+  ) {
+    if (
+      !staff.dayDuty ||
+      !staff.buildingId ||
+      !['building-manager', 'intern-building-manager'].includes(staff.role)
+    )
+      return;
     const order = await tx.$queryRaw<Array<{ id: string }>>`
       SELECT id FROM "Order"
       WHERE "campusId" = ${staff.campusId}
@@ -5958,128 +6162,342 @@ export class AdminService {
              OR (address->>'buildingId' IS NULL AND address->>'buildingName' = ${staff.building}))
         AND (package->>'lastMileMode') IS DISTINCT FROM 'customer-pickup'
       LIMIT 1`;
-    if (order.length) throw new BadRequestException('原负责楼栋还有未完成的白天订单，请先完成履约后交接');
+    if (order.length)
+      throw new BadRequestException(
+        '原负责楼栋还有未完成的白天订单，请先完成履约后交接',
+      );
   }
 
   async createStaff(body: CreateStaffDto, operator: string, campusId: string) {
-    const staff = await withDepositReview(() => this.db.$transaction(async (tx) => {
-      await lockManagerAssignments(tx);
-      const target = await this.staffCampus(tx, body.campusId || campusId);
-      if (await tx.staff.findUnique({ where: { staffNo: body.staffNo }, select: { id: true } }))
-        throw new BadRequestException('工号已存在');
-      const dayDuty = body.dayDuty ?? true;
-      const isManager = ['building-manager', 'intern-building-manager'].includes(body.role);
-      if ((!dayDuty || body.nightStoreId) && body.role !== 'building-manager')
-        throw new BadRequestException('夜店负责人须为正式楼长');
-      if (!dayDuty && !body.nightStoreId) throw new BadRequestException('仅夜店楼长必须指定负责的夜店');
-      if (!dayDuty && body.buildingId) throw new BadRequestException('仅夜店楼长无需绑定白天楼栋');
-      if (!isManager && body.buildingId) throw new BadRequestException('配送员角色无需绑定楼栋');
-      if (isManager && dayDuty && !body.buildingId) throw new BadRequestException('楼长必须绑定楼栋');
-      const building = body.buildingId
-        ? await this.staffBuilding(tx, target.id, body.buildingId, body.role) : target.name;
-      const created = await tx.staff.create({
-        data: { campusId: target.id, name: body.name, role: body.role, dayDuty,
-          roleText: this.staffRoleText(body.role, building, dayDuty),
-          staffNo: body.staffNo, phone: body.phone ?? '', buildingId: body.buildingId ?? null,
-          building: dayDuty ? building : '待分配', status: body.status ?? 'online', onTimeRate: 100, income: 0 },
-      });
-      if (body.nightStoreId) await setNightStoreManager(tx, new NightInventoryService(this.db), body.nightStoreId, target.id, created.id, false);
-      return created;
-    }, { timeout: 20000 }), this.nightOrders);
-    await this.audit(operator, 'staff.create', 'staff', staff.id, null,
-      { name: staff.name, staffNo: staff.staffNo, dayDuty: staff.dayDuty, nightStoreId: body.nightStoreId ?? null }, staff.campusId);
+    const staff = await withDepositReview(
+      () =>
+        this.db.$transaction(
+          async (tx) => {
+            await lockManagerAssignments(tx);
+            const target = await this.staffCampus(
+              tx,
+              body.campusId || campusId,
+            );
+            if (
+              await tx.staff.findUnique({
+                where: { staffNo: body.staffNo },
+                select: { id: true },
+              })
+            )
+              throw new BadRequestException('工号已存在');
+            const dayDuty = body.dayDuty ?? true;
+            const isManager = [
+              'building-manager',
+              'intern-building-manager',
+            ].includes(body.role);
+            if (
+              (!dayDuty || body.nightStoreId) &&
+              body.role !== 'building-manager'
+            )
+              throw new BadRequestException('夜店负责人须为正式楼长');
+            if (!dayDuty && !body.nightStoreId)
+              throw new BadRequestException('仅夜店楼长必须指定负责的夜店');
+            if (!dayDuty && body.buildingId)
+              throw new BadRequestException('仅夜店楼长无需绑定白天楼栋');
+            if (!isManager && body.buildingId)
+              throw new BadRequestException('配送员角色无需绑定楼栋');
+            if (isManager && dayDuty && !body.buildingId)
+              throw new BadRequestException('楼长必须绑定楼栋');
+            const building = body.buildingId
+              ? await this.staffBuilding(
+                  tx,
+                  target.id,
+                  body.buildingId,
+                  body.role,
+                )
+              : target.name;
+            const created = await tx.staff.create({
+              data: {
+                campusId: target.id,
+                name: body.name,
+                role: body.role,
+                dayDuty,
+                roleText: this.staffRoleText(body.role, building, dayDuty),
+                staffNo: body.staffNo,
+                phone: body.phone ?? '',
+                buildingId: body.buildingId ?? null,
+                building: dayDuty ? building : '待分配',
+                status: body.status ?? 'online',
+                onTimeRate: 100,
+                income: 0,
+              },
+            });
+            if (body.nightStoreId)
+              await setNightStoreManager(
+                tx,
+                new NightInventoryService(this.db),
+                body.nightStoreId,
+                target.id,
+                created.id,
+                false,
+              );
+            return created;
+          },
+          { timeout: 20000 },
+        ),
+      this.nightOrders,
+    );
+    await this.audit(
+      operator,
+      'staff.create',
+      'staff',
+      staff.id,
+      null,
+      {
+        name: staff.name,
+        staffNo: staff.staffNo,
+        dayDuty: staff.dayDuty,
+        nightStoreId: body.nightStoreId ?? null,
+      },
+      staff.campusId,
+    );
     return staff;
   }
 
-  async updateStaff(id: string, body: UpdateStaffDto, operator: string, campusId?: string) {
-    const { before, after } = await withDepositReview(() => this.db.$transaction(async (tx) => {
-      await lockManagerAssignments(tx);
-      const before = await tx.staff.findFirst({
-        where: { id, ...(campusId !== undefined ? { campusId } : {}), status: { not: 'deleted' } },
-        include: { nightStores: { select: { id: true, buildingId: true } } },
-      });
-      if (!before) throw new NotFoundException('员工不存在');
-      const incompleteReview = body.confirmDuties && (
-        body.expectedDayDuty === undefined || body.expectedDayBuildingId === undefined || body.expectedNightStoreId === undefined
-      );
-      if (incompleteReview ||
-          (body.expectedDayDuty !== undefined && before.dayDuty !== body.expectedDayDuty) ||
-          (body.expectedDayBuildingId !== undefined && before.buildingId !== body.expectedDayBuildingId))
-        throw new ConflictException('该楼长的分工已变更，请刷新后重新核对');
-      if (body.expectedNightStoreId !== undefined && (before.nightStores[0]?.id ?? null) !== body.expectedNightStoreId)
-        throw new ConflictException('该楼长负责的夜店已变更，请刷新后重试');
-      if (body.staffNo && body.staffNo !== before.staffNo &&
-        await tx.staff.findUnique({ where: { staffNo: body.staffNo }, select: { id: true } }))
-        throw new BadRequestException('工号已存在');
-      const target = await this.staffCampus(tx, body.campusId || before.campusId);
-      const campusChanged = target.id !== before.campusId;
-      const role = body.role ?? before.role;
-      const manager = ['building-manager', 'intern-building-manager'].includes(role);
-      const dayDuty = body.dayDuty ?? (role === 'building-manager' ? before.dayDuty : true);
-      if (role !== 'building-manager' && (!dayDuty || body.nightStoreId))
-        throw new BadRequestException('夜店负责人须为正式楼长');
-      if (campusChanged && before.nightStores.length)
-        throw new BadRequestException('请先交接原校区夜店，再更改所属校区');
-      if (role !== 'building-manager' && before.nightStores.length && body.nightStoreId !== null)
-        throw new BadRequestException('请先交接夜店，再更改员工角色');
-      const nightStore = body.nightStoreId !== undefined ? body.nightStoreId : before.nightStores[0]?.id;
-      if (!dayDuty && !nightStore && (before.dayDuty || body.nightStoreId !== undefined))
-        throw new BadRequestException('仅夜店楼长必须指定负责的夜店');
-      if (body.buildingId && (!manager || !dayDuty))
-        throw new BadRequestException(!manager ? '配送员角色无需绑定楼栋' : '仅夜店楼长无需绑定白天楼栋');
-      let buildingId = body.buildingId === undefined ? before.buildingId : body.buildingId;
-      if (!dayDuty || !manager || (campusChanged && body.buildingId === undefined)) buildingId = null;
-      if (dayDuty && manager && !before.dayDuty && !buildingId) throw new BadRequestException('请绑定白天负责的楼栋');
-      const assignmentChanged = campusChanged || role !== before.role || dayDuty !== before.dayDuty || buildingId !== before.buildingId;
-      if (assignmentChanged || body.confirmDuties) {
-        for (const store of before.nightStores) {
-          if (body.nightStoreId === undefined || store.id === body.nightStoreId)
-            assertSameDutyBuilding({ dayDuty, buildingId }, store.buildingId);
-        }
-      }
-      if (campusChanged || before.buildingId !== buildingId || !dayDuty || !manager)
-        await this.assertDayHandover(tx, before);
-      let building = before.building;
-      if (assignmentChanged || body.buildingId !== undefined) {
-        building = buildingId
-          ? await this.staffBuilding(tx, target.id, buildingId, role, id)
-          : (manager ? '待分配' : target.name);
-      }
-      const inventory = new NightInventoryService(this.db);
-      if (body.nightStoreId !== undefined) {
-        for (const old of before.nightStores) {
-          if (old.id !== body.nightStoreId) await setNightStoreManager(tx, inventory, old.id, before.campusId, null, false);
-        }
-      }
-      const after = await tx.staff.update({ where: { id }, data: {
-        campusId: target.id, role, dayDuty, buildingId, building,
-        ...(body.confirmDuties || assignmentChanged || body.nightStoreId !== undefined && (before.nightStores[0]?.id ?? null) !== body.nightStoreId
-          ? { dutyReviewPending: false } : {}),
-        ...(assignmentChanged || body.buildingId !== undefined ? { roleText: this.staffRoleText(role, building, dayDuty) } : {}),
-        name: body.name, staffNo: body.staffNo, status: body.status,
-        ...(body.phone !== undefined ? { phone: body.phone ?? '' } : {}),
-      } });
-      if (body.nightStoreId && !before.nightStores.some(s => s.id === body.nightStoreId))
-        await setNightStoreManager(tx, inventory, body.nightStoreId, target.id, id, false);
-      return { before, after };
-    }, { timeout: 20000 }), this.nightOrders);
-    await this.audit(operator, 'staff.update', 'staff', id, before, { ...after, nightStoreId: body.nightStoreId }, after.campusId);
+  async updateStaff(
+    id: string,
+    body: UpdateStaffDto,
+    operator: string,
+    campusId?: string,
+  ) {
+    const { before, after } = await withDepositReview(
+      () =>
+        this.db.$transaction(
+          async (tx) => {
+            await lockManagerAssignments(tx);
+            const before = await tx.staff.findFirst({
+              where: {
+                id,
+                ...(campusId !== undefined ? { campusId } : {}),
+                status: { not: 'deleted' },
+              },
+              include: {
+                nightStores: { select: { id: true, buildingId: true } },
+              },
+            });
+            if (!before) throw new NotFoundException('员工不存在');
+            const incompleteReview =
+              body.confirmDuties &&
+              (body.expectedDayDuty === undefined ||
+                body.expectedDayBuildingId === undefined ||
+                body.expectedNightStoreId === undefined);
+            if (
+              incompleteReview ||
+              (body.expectedDayDuty !== undefined &&
+                before.dayDuty !== body.expectedDayDuty) ||
+              (body.expectedDayBuildingId !== undefined &&
+                before.buildingId !== body.expectedDayBuildingId)
+            )
+              throw new ConflictException(
+                '该楼长的分工已变更，请刷新后重新核对',
+              );
+            if (
+              body.expectedNightStoreId !== undefined &&
+              (before.nightStores[0]?.id ?? null) !== body.expectedNightStoreId
+            )
+              throw new ConflictException(
+                '该楼长负责的夜店已变更，请刷新后重试',
+              );
+            if (
+              body.staffNo &&
+              body.staffNo !== before.staffNo &&
+              (await tx.staff.findUnique({
+                where: { staffNo: body.staffNo },
+                select: { id: true },
+              }))
+            )
+              throw new BadRequestException('工号已存在');
+            const target = await this.staffCampus(
+              tx,
+              body.campusId || before.campusId,
+            );
+            const campusChanged = target.id !== before.campusId;
+            const role = body.role ?? before.role;
+            const manager = [
+              'building-manager',
+              'intern-building-manager',
+            ].includes(role);
+            const dayDuty =
+              body.dayDuty ??
+              (role === 'building-manager' ? before.dayDuty : true);
+            if (role !== 'building-manager' && (!dayDuty || body.nightStoreId))
+              throw new BadRequestException('夜店负责人须为正式楼长');
+            if (campusChanged && before.nightStores.length)
+              throw new BadRequestException(
+                '请先交接原校区夜店，再更改所属校区',
+              );
+            if (
+              role !== 'building-manager' &&
+              before.nightStores.length &&
+              body.nightStoreId !== null
+            )
+              throw new BadRequestException('请先交接夜店，再更改员工角色');
+            const nightStore =
+              body.nightStoreId !== undefined
+                ? body.nightStoreId
+                : before.nightStores[0]?.id;
+            if (
+              !dayDuty &&
+              !nightStore &&
+              (before.dayDuty || body.nightStoreId !== undefined)
+            )
+              throw new BadRequestException('仅夜店楼长必须指定负责的夜店');
+            if (body.buildingId && (!manager || !dayDuty))
+              throw new BadRequestException(
+                !manager
+                  ? '配送员角色无需绑定楼栋'
+                  : '仅夜店楼长无需绑定白天楼栋',
+              );
+            let buildingId =
+              body.buildingId === undefined
+                ? before.buildingId
+                : body.buildingId;
+            if (
+              !dayDuty ||
+              !manager ||
+              (campusChanged && body.buildingId === undefined)
+            )
+              buildingId = null;
+            if (dayDuty && manager && !before.dayDuty && !buildingId)
+              throw new BadRequestException('请绑定白天负责的楼栋');
+            const assignmentChanged =
+              campusChanged ||
+              role !== before.role ||
+              dayDuty !== before.dayDuty ||
+              buildingId !== before.buildingId;
+            if (assignmentChanged || body.confirmDuties) {
+              for (const store of before.nightStores) {
+                if (
+                  body.nightStoreId === undefined ||
+                  store.id === body.nightStoreId
+                )
+                  assertSameDutyBuilding(
+                    { dayDuty, buildingId },
+                    store.buildingId,
+                  );
+              }
+            }
+            if (
+              campusChanged ||
+              before.buildingId !== buildingId ||
+              !dayDuty ||
+              !manager
+            )
+              await this.assertDayHandover(tx, before);
+            let building = before.building;
+            if (assignmentChanged || body.buildingId !== undefined) {
+              building = buildingId
+                ? await this.staffBuilding(tx, target.id, buildingId, role, id)
+                : manager
+                  ? '待分配'
+                  : target.name;
+            }
+            const inventory = new NightInventoryService(this.db);
+            if (body.nightStoreId !== undefined) {
+              for (const old of before.nightStores) {
+                if (old.id !== body.nightStoreId)
+                  await setNightStoreManager(
+                    tx,
+                    inventory,
+                    old.id,
+                    before.campusId,
+                    null,
+                    false,
+                  );
+              }
+            }
+            const after = await tx.staff.update({
+              where: { id },
+              data: {
+                campusId: target.id,
+                role,
+                dayDuty,
+                buildingId,
+                building,
+                ...(body.confirmDuties ||
+                assignmentChanged ||
+                (body.nightStoreId !== undefined &&
+                  (before.nightStores[0]?.id ?? null) !== body.nightStoreId)
+                  ? { dutyReviewPending: false }
+                  : {}),
+                ...(assignmentChanged || body.buildingId !== undefined
+                  ? { roleText: this.staffRoleText(role, building, dayDuty) }
+                  : {}),
+                name: body.name,
+                staffNo: body.staffNo,
+                status: body.status,
+                ...(body.phone !== undefined
+                  ? { phone: body.phone ?? '' }
+                  : {}),
+              },
+            });
+            if (
+              body.nightStoreId &&
+              !before.nightStores.some((s) => s.id === body.nightStoreId)
+            )
+              await setNightStoreManager(
+                tx,
+                inventory,
+                body.nightStoreId,
+                target.id,
+                id,
+                false,
+              );
+            return { before, after };
+          },
+          { timeout: 20000 },
+        ),
+      this.nightOrders,
+    );
+    await this.audit(
+      operator,
+      'staff.update',
+      'staff',
+      id,
+      before,
+      { ...after, nightStoreId: body.nightStoreId },
+      after.campusId,
+    );
     return after;
   }
 
   async deleteStaff(id: string, operator: string, campusId?: string) {
     const { before, after } = await this.db.$transaction(async (tx) => {
       await lockManagerAssignments(tx);
-      const before = await tx.staff.findFirst({ where: { id, ...(campusId !== undefined ? { campusId } : {}), status: { not: 'deleted' } } });
+      const before = await tx.staff.findFirst({
+        where: {
+          id,
+          ...(campusId !== undefined ? { campusId } : {}),
+          status: { not: 'deleted' },
+        },
+      });
       if (!before) throw new NotFoundException('员工不存在');
       const boundStores = await staffNightStoreNames(tx, id);
-      if (boundStores.length) throw new BadRequestException(
-        `该楼长名下有 ${boundStores.length} 家夜宵店（${boundStores.join('、')}），请先在夜宵店铺中更换楼长或完成退出清算后再删除`);
+      if (boundStores.length)
+        throw new BadRequestException(
+          `该楼长名下有 ${boundStores.length} 家夜宵店（${boundStores.join('、')}），请先在夜宵店铺中更换楼长或完成退出清算后再删除`,
+        );
       await this.assertDayHandover(tx, before);
-      const after = await tx.staff.update({ where: { id }, data: { status: 'deleted' } });
+      const after = await tx.staff.update({
+        where: { id },
+        data: { status: 'deleted' },
+      });
       return { before, after };
     });
-    await this.audit(operator, 'staff.delete', 'staff', id, before, after, before.campusId);
+    await this.audit(
+      operator,
+      'staff.delete',
+      'staff',
+      id,
+      before,
+      after,
+      before.campusId,
+    );
     return { id, deleted: true };
   }
   /** IK9SO6：配送费/起送门槛按校园配置（business.cart/checkout 已按此生效）。
@@ -6179,7 +6597,9 @@ export class AdminService {
           : {}),
         // IKRSIY #195/#107/#91：企微客服链接/真实电话开关/到店前退配送费开关
         //（可选不传不动，同页读写）
-        ...(body.serviceKfUrl != null ? { serviceKfUrl: body.serviceKfUrl } : {}),
+        ...(body.serviceKfUrl != null
+          ? { serviceKfUrl: body.serviceKfUrl }
+          : {}),
         ...(body.serviceKfCorpId != null
           ? { serviceKfCorpId: body.serviceKfCorpId }
           : {}),
@@ -6190,7 +6610,9 @@ export class AdminService {
         ...(body.refundDeliveryFeeBeforeArrive === undefined ||
         body.refundDeliveryFeeBeforeArrive === null
           ? {}
-          : { refundDeliveryFeeBeforeArrive: body.refundDeliveryFeeBeforeArrive }),
+          : {
+              refundDeliveryFeeBeforeArrive: body.refundDeliveryFeeBeforeArrive,
+            }),
       },
       select: {
         deliveryFeeInstant: true,
@@ -6241,7 +6663,7 @@ export class AdminService {
       orderBy: { createdAt: 'asc' },
     });
     return xs.map((x) => {
-      const manager = x.staff.find(s => s.role === 'building-manager');
+      const manager = x.staff.find((s) => s.role === 'building-manager');
       return {
         id: x.id,
         name: x.name,
@@ -6641,9 +7063,9 @@ export class AdminService {
     const includeDeliveryFee =
       refund.source === AdminService.LATE_PAYMENT_SOURCE
         ? true
-        : refundDeliveryFee ??
+        : (refundDeliveryFee ??
           (orderArrived(refund.order.status) ||
-            !!campusRow?.refundDeliveryFeeBeforeArrive);
+            !!campusRow?.refundDeliveryFeeBeforeArrive));
     // 可退上限（含历史批次）：含配送费=实付全额；不含=实付−配送费（现状）
     const refundableTotal = refundCeiling(
       Number(refund.order.payableAmount),
@@ -6665,7 +7087,8 @@ export class AdminService {
             rejectCount: { increment: 1 },
           },
         });
-        if (!changed.count) throw new BadRequestException('申请状态已变化，请刷新');
+        if (!changed.count)
+          throw new BadRequestException('申请状态已变化，请刷新');
         const after = await tx.refund.findUniqueOrThrow({ where: { id } });
         await this.restoreOrderFromRefund(
           tx,
@@ -6787,7 +7210,10 @@ export class AdminService {
       // IKRSIY #110/#91：全局硬上限按放宽/收紧后的口径（refundableTotal）
       if (finalAmount < 1)
         throw new BadRequestException('退款金额必须至少为 0.01 元');
-      if (finalAmount + Number(refundedBefore._sum.amount ?? 0) > refundableTotal)
+      if (
+        finalAmount + Number(refundedBefore._sum.amount ?? 0) >
+        refundableTotal
+      )
         throw new BadRequestException(
           `超出可退上限：本单最多还可退 ¥${((refundableTotal - Number(refundedBefore._sum.amount ?? 0)) / 100).toFixed(2)}`,
         );
@@ -6862,7 +7288,7 @@ export class AdminService {
       // pre-delivery 存量申请无快照时兜底 paid（回「仓库正在接单」仍属
       // 未履约区间，比错滚「已送达寝室」安全）
       await this.restoreOrderFromRefund(
-        this.db as unknown as Prisma.TransactionClient,
+        this.db,
         refund.orderId,
         refund.source === 'pre-delivery' && !refund.beforeStatus
           ? 'paid'
@@ -7298,8 +7724,7 @@ export class AdminService {
       return this.db.$transaction(async (tx) => {
         // IKY6QE：晚到支付退款处理中——订单保持「已关闭」（货未出，无履约可锁定），
         // 不进售后态（售后态会把这笔已关闭的单计回有效销售）
-        const latePayment =
-          refund.source === AdminService.LATE_PAYMENT_SOURCE;
+        const latePayment = refund.source === AdminService.LATE_PAYMENT_SOURCE;
         await tx.order.updateMany({
           where: {
             id: refund.orderId,
@@ -7377,12 +7802,25 @@ export class AdminService {
    * 库存不自动回补（货已出库，追回走人工盘点）。
    */
   private async createUnshippedFullRefund(
-    order: { id: string; userId: string; campusId: string; status: string; statusText: string; productAmount: number; payableAmount: number; deliveryFee: number },
-    input: { productIds?: string[]; amounts?: Array<{ productId: string; amount: number }>; remark?: string; amount?: number },
+    order: {
+      id: string;
+      userId: string;
+      campusId: string;
+      status: string;
+      statusText: string;
+      productAmount: number;
+      payableAmount: number;
+      deliveryFee: number;
+    },
+    input: {
+      productIds?: string[];
+      amounts?: Array<{ productId: string; amount: number }>;
+      remark?: string;
+      amount?: number;
+    },
     operator: string,
   ) {
-    if (!input.remark?.trim())
-      throw new BadRequestException('请填写退款原因');
+    if (!input.remark?.trim()) throw new BadRequestException('请填写退款原因');
     const going = await this.db.refund.findFirst({
       where: {
         orderId: order.id,
@@ -7390,8 +7828,7 @@ export class AdminService {
       },
       select: { id: true },
     });
-    if (going)
-      throw new BadRequestException('该订单已有进行中的退款申请');
+    if (going) throw new BadRequestException('该订单已有进行中的退款申请');
     // IKUISI：锁定金额=弹窗显式值（按状态口径上限校验）或缺省「券后商品
     // 净实收」（实付−配送费）。此前写死 productAmount（未扣券）——券后单
     // 锁定额必超批准上限 refundCeiling（实付口径），结构性死锁无法批准。
@@ -7401,8 +7838,7 @@ export class AdminService {
       input.amount,
       orderArrived(order.status),
     );
-    if (amount < 1)
-      throw new BadRequestException('退款金额必须至少为 0.01 元');
+    if (amount < 1) throw new BadRequestException('退款金额必须至少为 0.01 元');
     if (amount > ceiling)
       throw new BadRequestException(
         `超出可退上限：本单最多可退 ¥${(ceiling / 100).toFixed(2)}`,
@@ -7574,8 +8010,7 @@ export class AdminService {
     // 整单申请可来自已出库未送达单，快照状态必须在映射内，否则未送达
     // 单被驳后会错滚成「已送达寝室」。文案统一取 ORDER_STATUS_TEXT。
     const target = refundRestoreTarget(beforeStatus);
-    const statusText =
-      ORDER_STATUS_TEXT[target as OrderStatus] ?? '已送达寝室';
+    const statusText = ORDER_STATUS_TEXT[target as OrderStatus] ?? '已送达寝室';
     await tx.order.updateMany({
       where: { id: orderId, status: 'after-sales' },
       data: { status: target, statusText },
@@ -7703,8 +8138,12 @@ export class AdminService {
       const existing = await this.db.bmBill.findUnique({
         where: { staffId_period: { staffId: s.id, period } },
       });
-      const baseSalary = !isCurrentPeriod && existing ? existing.baseSalary
-        : s.dayDuty && s.role === 'building-manager' ? managerBaseSalary : 0;
+      const baseSalary =
+        !isCurrentPeriod && existing
+          ? existing.baseSalary
+          : s.dayDuty && s.role === 'building-manager'
+            ? managerBaseSalary
+            : 0;
       const payable = baseSalary + commissionTotal + adjustment;
       if (
         (!isCurrentPeriod || !s.dayDuty) &&
@@ -7820,20 +8259,89 @@ export class AdminService {
       },
       orderBy: { createdAt: 'asc' },
     });
-    return Promise.all(
-      xs.map(async (x) => ({
-        ...x,
-        nightAccess: await nightAccess(this.db, x.id),
-        parcelAccess: await parcelAccess(this.db, x.id),
-        buildings: await this.db.building.count({
-          where: { campusId: x.id },
-        }),
-        rooms: await this.db.room.count({
-          where: { building: { campusId: x.id } },
-        }),
-        users: await this.db.user.count({ where: { campusId: x.id } }),
-      })),
+    if (!xs.length) return [];
+    const campusIds = xs.map((x) => x.id);
+    const orgIds = [
+      ...new Set(
+        xs
+          .map((x) => x.organizationId)
+          .filter((id): id is string => Boolean(id)),
+      ),
+    ];
+    // 批量聚合替代每校区 7 次 N+1 查询
+    const [orgs, buildings, roomGroups, userGroups] = await Promise.all([
+      orgIds.length
+        ? this.db.organization.findMany({
+            where: { id: { in: orgIds } },
+            select: {
+              id: true,
+              status: true,
+              nightEnabled: true,
+              parcelEnabled: true,
+            },
+          })
+        : Promise.resolve([]),
+      this.db.building.findMany({
+        where: { campusId: { in: campusIds } },
+        select: { id: true, campusId: true },
+      }),
+      this.db.room.groupBy({
+        by: ['buildingId'],
+        where: { building: { campusId: { in: campusIds } } },
+        _count: { _all: true },
+      }),
+      this.db.user.groupBy({
+        by: ['campusId'],
+        where: { campusId: { in: campusIds } },
+        _count: { _all: true },
+      }),
+    ]);
+    const orgMap = new Map(orgs.map((o) => [o.id, o]));
+    const buildingCountByCampus = new Map<string, number>();
+    const buildingToCampus = new Map<string, string>();
+    for (const b of buildings) {
+      buildingToCampus.set(b.id, b.campusId);
+      buildingCountByCampus.set(
+        b.campusId,
+        (buildingCountByCampus.get(b.campusId) ?? 0) + 1,
+      );
+    }
+    const roomCountByCampus = new Map<string, number>();
+    for (const rg of roomGroups) {
+      const cId = buildingToCampus.get(rg.buildingId);
+      if (cId)
+        roomCountByCampus.set(
+          cId,
+          (roomCountByCampus.get(cId) ?? 0) + rg._count._all,
+        );
+    }
+    const userCountByCampus = new Map(
+      userGroups.map((u) => [u.campusId, u._count._all]),
     );
+    return xs.map((x) => {
+      const org = x.organizationId ? orgMap.get(x.organizationId) : undefined;
+      const orgActive = org?.status === 'active';
+      const nightAuthorized = org?.nightEnabled === true && orgActive;
+      const nightEnrolled = x.nightEnabled === true;
+      const parcelAuthorized = org?.parcelEnabled === true && orgActive;
+      const parcelEnrolled = x.parcelEnabled === true;
+      return {
+        ...x,
+        nightAccess: {
+          authorized: nightAuthorized,
+          enrolled: nightEnrolled,
+          enabled: nightAuthorized && nightEnrolled,
+        },
+        parcelAccess: {
+          authorized: parcelAuthorized,
+          enrolled: parcelEnrolled,
+          enabled: parcelAuthorized && parcelEnrolled,
+        },
+        buildings: buildingCountByCampus.get(x.id) ?? 0,
+        rooms: roomCountByCampus.get(x.id) ?? 0,
+        users: userCountByCampus.get(x.id) ?? 0,
+      };
+    });
   }
 
   /* ---------- 多租户组织基线（IKKRMM，ADR-0001）：平台视角最小只读端点 ---------- */
@@ -7842,19 +8350,21 @@ export class AdminService {
 
   /** 组织列表：每组织聚合校区数（不含平台伪校区）与用户数（经校区归属汇总）。 */
   async organizations(organizationId?: string) {
-    const orgs = await this.db.organization.findMany({
-      where: organizationId ? { id: organizationId } : {},
-      orderBy: { createdAt: 'asc' },
-    });
-    // 校区归属快照（organizationId 可空=平台层，不进聚合）
-    const campusRows = await this.db.campus.findMany({
-      where: { organizationId: { not: null }, status: { not: 'official' } },
-      select: { id: true, organizationId: true },
-    });
-    const userAgg = await this.db.user.groupBy({
-      by: ['campusId'],
-      _count: { _all: true },
-    });
+    const [orgs, campusRows, userAgg] = await Promise.all([
+      this.db.organization.findMany({
+        where: organizationId ? { id: organizationId } : {},
+        orderBy: { createdAt: 'asc' },
+      }),
+      // 校区归属快照（organizationId 可空=平台层，不进聚合）
+      this.db.campus.findMany({
+        where: { organizationId: { not: null }, status: { not: 'official' } },
+        select: { id: true, organizationId: true },
+      }),
+      this.db.user.groupBy({
+        by: ['campusId'],
+        _count: { _all: true },
+      }),
+    ]);
     const usersByCampus = new Map(
       userAgg.map((u) => [u.campusId, u._count._all]),
     );
@@ -8090,7 +8600,9 @@ export class AdminService {
         ...(body.gzhTemplateId
           ? { gzhTemplateId: body.gzhTemplateId.trim() }
           : {}),
-        ...(body.gzhQrcodeUrl ? { gzhQrcodeUrl: body.gzhQrcodeUrl.trim() } : {}),
+        ...(body.gzhQrcodeUrl
+          ? { gzhQrcodeUrl: body.gzhQrcodeUrl.trim() }
+          : {}),
       },
     });
     await this.audit(
@@ -8149,78 +8661,108 @@ export class AdminService {
       ],
       id,
     );
-    const after = await this.db.$transaction(async tx => {
+    const after = await this.db.$transaction(async (tx) => {
       const updated = await tx.organization.update({
-      where: { id },
-      data: {
-        ...(body.nightEnabled !== undefined ? { nightEnabled: body.nightEnabled } : {}),
-        ...(body.parcelEnabled !== undefined ? { parcelEnabled: body.parcelEnabled } : {}),
-        ...(body.name !== undefined ? { name: body.name.trim() } : {}),
-        ...(body.shortName !== undefined
-          ? { shortName: body.shortName.trim() }
-          : {}),
-        ...(body.wxAppId !== undefined
-          ? { wxAppId: body.wxAppId?.trim() || null }
-          : {}),
-        ...(body.wxSecret !== undefined
-          ? { wxSecret: body.wxSecret || null }
-          : {}),
-        ...(body.deliveryWxAppId !== undefined
-          ? { deliveryWxAppId: body.deliveryWxAppId?.trim() || null }
-          : {}),
-        ...(body.deliveryWxSecret !== undefined
-          ? { deliveryWxSecret: body.deliveryWxSecret || null }
-          : {}),
-        ...(body.deliveryNotifyTemplateId !== undefined
-          ? {
-              deliveryNotifyTemplateId:
-                body.deliveryNotifyTemplateId?.trim() || null,
-            }
-          : {}),
-        ...(body.mchId !== undefined ? { mchId: body.mchId || null } : {}),
-        ...(body.mchApiV3Key !== undefined
-          ? { mchApiV3Key: body.mchApiV3Key || null }
-          : {}),
-        ...(body.serialNo !== undefined
-          ? { serialNo: body.serialNo || null }
-          : {}),
-        ...(body.privateKey !== undefined
-          ? { privateKey: body.privateKey || null }
-          : {}),
-        ...(body.notifyDomain !== undefined
-          ? { notifyDomain: body.notifyDomain?.trim() || null }
-          : {}),
-        // 微信支付公钥（非敏感，空串=清除）：2024+ 新商户回调验签信任锚
-        ...(body.wxPayPublicKey !== undefined
-          ? { wxPayPublicKey: body.wxPayPublicKey?.trim() || null }
-          : {}),
-        // IKP34J 服务号：Secret 同 wxSecret 口径（显式 null=清除），其余非敏感
-        ...(body.gzhAppId !== undefined
-          ? { gzhAppId: body.gzhAppId?.trim() || null }
-          : {}),
-        ...(body.gzhSecret !== undefined
-          ? { gzhSecret: body.gzhSecret || null }
-          : {}),
-        ...(body.gzhToken !== undefined
-          ? { gzhToken: body.gzhToken?.trim() || null }
-          : {}),
-        ...(body.gzhTemplateId !== undefined
-          ? { gzhTemplateId: body.gzhTemplateId?.trim() || null }
-          : {}),
-        ...(body.gzhQrcodeUrl !== undefined
-          ? { gzhQrcodeUrl: body.gzhQrcodeUrl?.trim() || null }
-          : {}),
-      },
+        where: { id },
+        data: {
+          ...(body.nightEnabled !== undefined
+            ? { nightEnabled: body.nightEnabled }
+            : {}),
+          ...(body.parcelEnabled !== undefined
+            ? { parcelEnabled: body.parcelEnabled }
+            : {}),
+          ...(body.name !== undefined ? { name: body.name.trim() } : {}),
+          ...(body.shortName !== undefined
+            ? { shortName: body.shortName.trim() }
+            : {}),
+          ...(body.wxAppId !== undefined
+            ? { wxAppId: body.wxAppId?.trim() || null }
+            : {}),
+          ...(body.wxSecret !== undefined
+            ? { wxSecret: body.wxSecret || null }
+            : {}),
+          ...(body.deliveryWxAppId !== undefined
+            ? { deliveryWxAppId: body.deliveryWxAppId?.trim() || null }
+            : {}),
+          ...(body.deliveryWxSecret !== undefined
+            ? { deliveryWxSecret: body.deliveryWxSecret || null }
+            : {}),
+          ...(body.deliveryNotifyTemplateId !== undefined
+            ? {
+                deliveryNotifyTemplateId:
+                  body.deliveryNotifyTemplateId?.trim() || null,
+              }
+            : {}),
+          ...(body.mchId !== undefined ? { mchId: body.mchId || null } : {}),
+          ...(body.mchApiV3Key !== undefined
+            ? { mchApiV3Key: body.mchApiV3Key || null }
+            : {}),
+          ...(body.serialNo !== undefined
+            ? { serialNo: body.serialNo || null }
+            : {}),
+          ...(body.privateKey !== undefined
+            ? { privateKey: body.privateKey || null }
+            : {}),
+          ...(body.notifyDomain !== undefined
+            ? { notifyDomain: body.notifyDomain?.trim() || null }
+            : {}),
+          // 微信支付公钥（非敏感，空串=清除）：2024+ 新商户回调验签信任锚
+          ...(body.wxPayPublicKey !== undefined
+            ? { wxPayPublicKey: body.wxPayPublicKey?.trim() || null }
+            : {}),
+          // IKP34J 服务号：Secret 同 wxSecret 口径（显式 null=清除），其余非敏感
+          ...(body.gzhAppId !== undefined
+            ? { gzhAppId: body.gzhAppId?.trim() || null }
+            : {}),
+          ...(body.gzhSecret !== undefined
+            ? { gzhSecret: body.gzhSecret || null }
+            : {}),
+          ...(body.gzhToken !== undefined
+            ? { gzhToken: body.gzhToken?.trim() || null }
+            : {}),
+          ...(body.gzhTemplateId !== undefined
+            ? { gzhTemplateId: body.gzhTemplateId?.trim() || null }
+            : {}),
+          ...(body.gzhQrcodeUrl !== undefined
+            ? { gzhQrcodeUrl: body.gzhQrcodeUrl?.trim() || null }
+            : {}),
+        },
       });
-      if (body.nightEnabled !== undefined && body.nightEnabled !== before.nightEnabled) {
-        const campuses = await tx.campus.findMany({ where: { organizationId: id }, select: { id: true } });
-        await tx.campus.updateMany({ where: { organizationId: id }, data: { nightEnabled: false } });
-        await closeNightStores(tx, campuses.map(c => c.id));
+      if (
+        body.nightEnabled !== undefined &&
+        body.nightEnabled !== before.nightEnabled
+      ) {
+        const campuses = await tx.campus.findMany({
+          where: { organizationId: id },
+          select: { id: true },
+        });
+        await tx.campus.updateMany({
+          where: { organizationId: id },
+          data: { nightEnabled: false },
+        });
+        await closeNightStores(
+          tx,
+          campuses.map((c) => c.id),
+        );
       }
-      if (body.parcelEnabled !== undefined && body.parcelEnabled !== before.parcelEnabled && !body.parcelEnabled) {
-        const campuses = await tx.campus.findMany({ where: { organizationId: id }, select: { id: true } });
-        await tx.campus.updateMany({ where: { organizationId: id }, data: { parcelEnabled: false } });
-        await syncParcelPlatformEnabled(tx, campuses.map(c => c.id), false);
+      if (
+        body.parcelEnabled !== undefined &&
+        body.parcelEnabled !== before.parcelEnabled &&
+        !body.parcelEnabled
+      ) {
+        const campuses = await tx.campus.findMany({
+          where: { organizationId: id },
+          select: { id: true },
+        });
+        await tx.campus.updateMany({
+          where: { organizationId: id },
+          data: { parcelEnabled: false },
+        });
+        await syncParcelPlatformEnabled(
+          tx,
+          campuses.map((c) => c.id),
+          false,
+        );
       }
       return updated;
     });
@@ -8233,6 +8775,7 @@ export class AdminService {
       this.organizationAuditView(after),
       '',
     );
+    invalidateOrganizationContext(id);
     return this.organizationView(after);
   }
 
@@ -8289,13 +8832,29 @@ export class AdminService {
   ) {
     const before = await this.db.organization.findUnique({ where: { id } });
     if (!before) throw new BadRequestException(`组织不存在: ${id}`);
-    const after = await this.db.$transaction(async tx => {
-      const updated = await tx.organization.update({ where: { id }, data: { status } });
+    const after = await this.db.$transaction(async (tx) => {
+      const updated = await tx.organization.update({
+        where: { id },
+        data: { status },
+      });
       if (status === 'disabled') {
-        const campuses = await tx.campus.findMany({ where: { organizationId: id }, select: { id: true } });
-        await tx.campus.updateMany({ where: { organizationId: id }, data: { nightEnabled: false, parcelEnabled: false } });
-        await closeNightStores(tx, campuses.map(c => c.id));
-        await syncParcelPlatformEnabled(tx, campuses.map(c => c.id), false);
+        const campuses = await tx.campus.findMany({
+          where: { organizationId: id },
+          select: { id: true },
+        });
+        await tx.campus.updateMany({
+          where: { organizationId: id },
+          data: { nightEnabled: false, parcelEnabled: false },
+        });
+        await closeNightStores(
+          tx,
+          campuses.map((c) => c.id),
+        );
+        await syncParcelPlatformEnabled(
+          tx,
+          campuses.map((c) => c.id),
+          false,
+        );
       }
       return updated;
     });
@@ -8308,6 +8867,7 @@ export class AdminService {
       { status },
       '',
     );
+    invalidateOrganizationContext(id);
     return this.organizationView(after);
   }
 
@@ -8377,7 +8937,7 @@ export class AdminService {
             passwordHash,
             nickname: body.adminNickname?.trim() ?? '',
             role: 'rbac',
-            campusId: campus!.id,
+            campusId: campus.id,
             rbacMigrated: true,
             orgLevel: 'org',
             organizationId: id,
@@ -8548,139 +9108,183 @@ export class AdminService {
     }
     if (body.nightEnabled === true) {
       const organizationId = body.organizationId ?? before.organizationId;
-      const org = organizationId ? await this.db.organization.findUnique({ where: { id: organizationId }, select: { nightEnabled: true, status: true } }) : null;
-      if (before.type === 'hq' || !org?.nightEnabled || org.status !== 'active') throw new ForbiddenException('所属组织尚未获授权开通夜宵服务');
+      const org = organizationId
+        ? await this.db.organization.findUnique({
+            where: { id: organizationId },
+            select: { nightEnabled: true, status: true },
+          })
+        : null;
+      if (before.type === 'hq' || !org?.nightEnabled || org.status !== 'active')
+        throw new ForbiddenException('所属组织尚未获授权开通夜宵服务');
     }
     if (body.parcelEnabled === true) {
       const organizationId = body.organizationId ?? before.organizationId;
-      const org = organizationId ? await this.db.organization.findUnique({ where: { id: organizationId }, select: { parcelEnabled: true, status: true } }) : null;
-      if (before.type === 'hq' || !org?.parcelEnabled || org.status !== 'active') throw new ForbiddenException('所属组织尚未获授权开通跑腿服务');
+      const org = organizationId
+        ? await this.db.organization.findUnique({
+            where: { id: organizationId },
+            select: { parcelEnabled: true, status: true },
+          })
+        : null;
+      if (
+        before.type === 'hq' ||
+        !org?.parcelEnabled ||
+        org.status !== 'active'
+      )
+        throw new ForbiddenException('所属组织尚未获授权开通跑腿服务');
     }
-    const after = await this.db.$transaction(async tx => {
+    const after = await this.db.$transaction(async (tx) => {
       const updated = await tx.campus.update({
-      where: { id },
-      data: {
-        ...(body.nightEnabled !== undefined ? { nightEnabled: body.nightEnabled } : body.organizationId && body.organizationId !== before.organizationId ? { nightEnabled: false } : {}),
-        ...(body.parcelEnabled !== undefined ? { parcelEnabled: body.parcelEnabled } : body.organizationId && body.organizationId !== before.organizationId ? { parcelEnabled: false } : {}),
-        ...(body.organizationId ? { organizationId: body.organizationId } : {}),
-        ...(body.name != null ? { name: body.name } : {}),
-        ...(body.shortName != null ? { shortName: body.shortName } : {}),
-        ...(body.warehouseName != null
-          ? { warehouseName: body.warehouseName }
-          : {}),
-        ...(body.address != null ? { address: body.address } : {}),
-        ...(body.status ? { status: body.status } : {}),
-        // IKDOIU：楼长月度底薪（分，0=无底薪）
-        ...(body.buildingManagerBaseSalary != null
-          ? { buildingManagerBaseSalary: body.buildingManagerBaseSalary }
-          : {}),
-        // IKHMF1：客服电话（校区自定义，小程序拨号展示）
-        ...(body.servicePhone != null
-          ? { servicePhone: body.servicePhone }
-          : {}),
-        ...(body.serviceQrcode != null
-          ? { serviceQrcode: body.serviceQrcode }
-          : {}),
-        // IKQXSD 售后福利群二维码：用户端售后页展示，空串=未配置
-        ...(body.afterSalesGroupQrcode != null
-          ? { afterSalesGroupQrcode: body.afterSalesGroupQrcode }
-          : {}),
-        // IKM55A 订单自动出库：平台/组织角色经 campuses/:id 全量更新
-        ...(body.autoOutboundEnabled === undefined ||
-        body.autoOutboundEnabled === null
-          ? {}
-          : { autoOutboundEnabled: body.autoOutboundEnabled }),
-        ...(body.autoOutboundDelaySeconds != null
-          ? { autoOutboundDelaySeconds: body.autoOutboundDelaySeconds }
-          : {}),
-        // IKRSJ2：小票库位打印开关（可选不传不动）
-        ...(body.receiptShowLocation === undefined ||
-        body.receiptShowLocation === null
-          ? {}
-          : { receiptShowLocation: body.receiptShowLocation }),
-        // 小票二维码打印开关（可选不传不动）
-        ...(body.receiptShowQrcode === undefined ||
-        body.receiptShowQrcode === null
-          ? {}
-          : { receiptShowQrcode: body.receiptShowQrcode }),
-        // IKHMKR：无楼长提示（校区自定义，空串=回落默认文案）
-        ...(body.noManagerTip != null
-          ? { noManagerTip: body.noManagerTip }
-          : {}),
-        // IKSN20：预约达营销文案 + 商品详情页「配送到寝」说明三段
-        ...(body.scheduledGiftText != null
-          ? { scheduledGiftText: body.scheduledGiftText }
-          : {}),
-        ...(body.deliveryStoryTitle != null
-          ? { deliveryStoryTitle: body.deliveryStoryTitle }
-          : {}),
-        ...(body.deliveryStoryMain != null
-          ? { deliveryStoryMain: body.deliveryStoryMain }
-          : {}),
-        ...(body.deliveryStoryDesc != null
-          ? { deliveryStoryDesc: body.deliveryStoryDesc }
-          : {}),
-        // IKRSJ3 #114：群二维码弹窗文案（校区自定义，空串=回落默认文案）
-        ...(body.groupQrcodeTip != null
-          ? { groupQrcodeTip: body.groupQrcodeTip }
-          : {}),
-        // IKS0W7：栏目标签文案（空串=前端回落默认文案；不传不动）
-        ...(body.seckillLabel != null ? { seckillLabel: body.seckillLabel } : {}),
-        ...(body.featuredLabel != null ? { featuredLabel: body.featuredLabel } : {}),
-        ...(body.homeFeaturedLabel != null
-          ? { homeFeaturedLabel: body.homeFeaturedLabel }
-          : {}),
-        ...(body.clearanceLabel != null
-          ? { clearanceLabel: body.clearanceLabel }
-          : {}),
-        // IKRSIZ #108：楼长销售额展示开关（关=配送端不下发销售额）
-        ...(body.managerSalesVisible === undefined ||
-        body.managerSalesVisible === null
-          ? {}
-          : { managerSalesVisible: body.managerSalesVisible }),
-        // IKRSIX #112：楼长提成模式/比例（可选不传不动）
-        ...(body.managerCommissionMode != null
-          ? { managerCommissionMode: body.managerCommissionMode }
-          : {}),
-        ...(body.managerCommissionRate != null
-          ? { managerCommissionRate: body.managerCommissionRate }
-          : {}),
-        // IKRSIY #195：企微微信客服链接（空串=未配置，走旧客服弹层）
-        ...(body.serviceKfUrl != null ? { serviceKfUrl: body.serviceKfUrl } : {}),
-        ...(body.serviceKfCorpId != null
-          ? { serviceKfCorpId: body.serviceKfCorpId }
-          : {}),
-        // IKRSIY #107：用户订单详情下发骑手/楼长真实电话开关
-        ...(body.showDeliveryContacts === undefined ||
-        body.showDeliveryContacts === null
-          ? {}
-          : { showDeliveryContacts: body.showDeliveryContacts }),
-        // IKRSIY #91：到店前退款是否退配送费的校区级覆盖（默认不退）
-        ...(body.refundDeliveryFeeBeforeArrive === undefined ||
-        body.refundDeliveryFeeBeforeArrive === null
-          ? {}
-          : { refundDeliveryFeeBeforeArrive: body.refundDeliveryFeeBeforeArrive }),
-        // 打烊窗/手动闭店（可选不传不动）：平台账号管理任意校区配送营业配置
-        ...(body.closeStart ? { closeStart: body.closeStart } : {}),
-        ...(body.closeEnd ? { closeEnd: body.closeEnd } : {}),
-        ...(body.manualClosed === undefined || body.manualClosed === null
-          ? {}
-          : { manualClosed: body.manualClosed }),
-        ...(body.deliveryFeeInstant != null
-          ? { deliveryFeeInstant: body.deliveryFeeInstant }
-          : {}),
-        ...(body.deliveryFeeScheduled != null
-          ? { deliveryFeeScheduled: body.deliveryFeeScheduled }
-          : {}),
-        ...(body.deliveryThreshold != null
-          ? { deliveryThreshold: body.deliveryThreshold }
-          : {}),
-      },
+        where: { id },
+        data: {
+          ...(body.nightEnabled !== undefined
+            ? { nightEnabled: body.nightEnabled }
+            : body.organizationId &&
+                body.organizationId !== before.organizationId
+              ? { nightEnabled: false }
+              : {}),
+          ...(body.parcelEnabled !== undefined
+            ? { parcelEnabled: body.parcelEnabled }
+            : body.organizationId &&
+                body.organizationId !== before.organizationId
+              ? { parcelEnabled: false }
+              : {}),
+          ...(body.organizationId
+            ? { organizationId: body.organizationId }
+            : {}),
+          ...(body.name != null ? { name: body.name } : {}),
+          ...(body.shortName != null ? { shortName: body.shortName } : {}),
+          ...(body.warehouseName != null
+            ? { warehouseName: body.warehouseName }
+            : {}),
+          ...(body.address != null ? { address: body.address } : {}),
+          ...(body.status ? { status: body.status } : {}),
+          // IKDOIU：楼长月度底薪（分，0=无底薪）
+          ...(body.buildingManagerBaseSalary != null
+            ? { buildingManagerBaseSalary: body.buildingManagerBaseSalary }
+            : {}),
+          // IKHMF1：客服电话（校区自定义，小程序拨号展示）
+          ...(body.servicePhone != null
+            ? { servicePhone: body.servicePhone }
+            : {}),
+          ...(body.serviceQrcode != null
+            ? { serviceQrcode: body.serviceQrcode }
+            : {}),
+          // IKQXSD 售后福利群二维码：用户端售后页展示，空串=未配置
+          ...(body.afterSalesGroupQrcode != null
+            ? { afterSalesGroupQrcode: body.afterSalesGroupQrcode }
+            : {}),
+          // IKM55A 订单自动出库：平台/组织角色经 campuses/:id 全量更新
+          ...(body.autoOutboundEnabled === undefined ||
+          body.autoOutboundEnabled === null
+            ? {}
+            : { autoOutboundEnabled: body.autoOutboundEnabled }),
+          ...(body.autoOutboundDelaySeconds != null
+            ? { autoOutboundDelaySeconds: body.autoOutboundDelaySeconds }
+            : {}),
+          // IKRSJ2：小票库位打印开关（可选不传不动）
+          ...(body.receiptShowLocation === undefined ||
+          body.receiptShowLocation === null
+            ? {}
+            : { receiptShowLocation: body.receiptShowLocation }),
+          // 小票二维码打印开关（可选不传不动）
+          ...(body.receiptShowQrcode === undefined ||
+          body.receiptShowQrcode === null
+            ? {}
+            : { receiptShowQrcode: body.receiptShowQrcode }),
+          // IKHMKR：无楼长提示（校区自定义，空串=回落默认文案）
+          ...(body.noManagerTip != null
+            ? { noManagerTip: body.noManagerTip }
+            : {}),
+          // IKSN20：预约达营销文案 + 商品详情页「配送到寝」说明三段
+          ...(body.scheduledGiftText != null
+            ? { scheduledGiftText: body.scheduledGiftText }
+            : {}),
+          ...(body.deliveryStoryTitle != null
+            ? { deliveryStoryTitle: body.deliveryStoryTitle }
+            : {}),
+          ...(body.deliveryStoryMain != null
+            ? { deliveryStoryMain: body.deliveryStoryMain }
+            : {}),
+          ...(body.deliveryStoryDesc != null
+            ? { deliveryStoryDesc: body.deliveryStoryDesc }
+            : {}),
+          // IKRSJ3 #114：群二维码弹窗文案（校区自定义，空串=回落默认文案）
+          ...(body.groupQrcodeTip != null
+            ? { groupQrcodeTip: body.groupQrcodeTip }
+            : {}),
+          // IKS0W7：栏目标签文案（空串=前端回落默认文案；不传不动）
+          ...(body.seckillLabel != null
+            ? { seckillLabel: body.seckillLabel }
+            : {}),
+          ...(body.featuredLabel != null
+            ? { featuredLabel: body.featuredLabel }
+            : {}),
+          ...(body.homeFeaturedLabel != null
+            ? { homeFeaturedLabel: body.homeFeaturedLabel }
+            : {}),
+          ...(body.clearanceLabel != null
+            ? { clearanceLabel: body.clearanceLabel }
+            : {}),
+          // IKRSIZ #108：楼长销售额展示开关（关=配送端不下发销售额）
+          ...(body.managerSalesVisible === undefined ||
+          body.managerSalesVisible === null
+            ? {}
+            : { managerSalesVisible: body.managerSalesVisible }),
+          // IKRSIX #112：楼长提成模式/比例（可选不传不动）
+          ...(body.managerCommissionMode != null
+            ? { managerCommissionMode: body.managerCommissionMode }
+            : {}),
+          ...(body.managerCommissionRate != null
+            ? { managerCommissionRate: body.managerCommissionRate }
+            : {}),
+          // IKRSIY #195：企微微信客服链接（空串=未配置，走旧客服弹层）
+          ...(body.serviceKfUrl != null
+            ? { serviceKfUrl: body.serviceKfUrl }
+            : {}),
+          ...(body.serviceKfCorpId != null
+            ? { serviceKfCorpId: body.serviceKfCorpId }
+            : {}),
+          // IKRSIY #107：用户订单详情下发骑手/楼长真实电话开关
+          ...(body.showDeliveryContacts === undefined ||
+          body.showDeliveryContacts === null
+            ? {}
+            : { showDeliveryContacts: body.showDeliveryContacts }),
+          // IKRSIY #91：到店前退款是否退配送费的校区级覆盖（默认不退）
+          ...(body.refundDeliveryFeeBeforeArrive === undefined ||
+          body.refundDeliveryFeeBeforeArrive === null
+            ? {}
+            : {
+                refundDeliveryFeeBeforeArrive:
+                  body.refundDeliveryFeeBeforeArrive,
+              }),
+          // 打烊窗/手动闭店（可选不传不动）：平台账号管理任意校区配送营业配置
+          ...(body.closeStart ? { closeStart: body.closeStart } : {}),
+          ...(body.closeEnd ? { closeEnd: body.closeEnd } : {}),
+          ...(body.manualClosed === undefined || body.manualClosed === null
+            ? {}
+            : { manualClosed: body.manualClosed }),
+          ...(body.deliveryFeeInstant != null
+            ? { deliveryFeeInstant: body.deliveryFeeInstant }
+            : {}),
+          ...(body.deliveryFeeScheduled != null
+            ? { deliveryFeeScheduled: body.deliveryFeeScheduled }
+            : {}),
+          ...(body.deliveryThreshold != null
+            ? { deliveryThreshold: body.deliveryThreshold }
+            : {}),
+        },
       });
-      if (body.nightEnabled === false || (body.organizationId && body.organizationId !== before.organizationId)) await closeNightStores(tx, [id]);
+      if (
+        body.nightEnabled === false ||
+        (body.organizationId && body.organizationId !== before.organizationId)
+      )
+        await closeNightStores(tx, [id]);
       if (body.parcelEnabled !== undefined) {
         await syncParcelPlatformEnabled(tx, [id], body.parcelEnabled);
-      } else if (body.organizationId && body.organizationId !== before.organizationId) {
+      } else if (
+        body.organizationId &&
+        body.organizationId !== before.organizationId
+      ) {
         await syncParcelPlatformEnabled(tx, [id], false);
       }
       return updated;
@@ -8706,6 +9310,7 @@ export class AdminService {
       },
       id,
     );
+    invalidateCampusContext(id);
     return after;
   }
   /** 请假列表（IK8W5Y）：含请假人角色与所属楼栋（楼长调配决策依据）。
@@ -8879,7 +9484,9 @@ export class AdminService {
     // used 已核销|released 已释放），不是字面的 active/expired
     const status = opts.status?.trim();
     if (status && !['claimed', 'locked', 'used', 'released'].includes(status))
-      throw new BadRequestException('状态取值须为 claimed/locked/used/released');
+      throw new BadRequestException(
+        '状态取值须为 claimed/locked/used/released',
+      );
     let claimedFrom: Date | undefined;
     let claimedTo: Date | undefined;
     if (opts.start?.trim()) {
@@ -8901,7 +9508,12 @@ export class AdminService {
         ...(opts.couponId?.trim() ? { couponId: opts.couponId.trim() } : {}),
         ...(status ? { status } : {}),
         ...(claimedFrom || claimedTo
-          ? { claimedAt: { ...(claimedFrom ? { gte: claimedFrom } : {}), ...(claimedTo ? { lte: claimedTo } : {}) } }
+          ? {
+              claimedAt: {
+                ...(claimedFrom ? { gte: claimedFrom } : {}),
+                ...(claimedTo ? { lte: claimedTo } : {}),
+              },
+            }
           : {}),
         ...(keyword
           ? {
@@ -8929,8 +9541,16 @@ export class AdminService {
           orderBy: { paidAt: 'desc' },
         })
       : [];
-    const nightUsedOrders = usedIds.length ? await this.db.nightOrder.findMany({ where: { couponId: { in: usedIds } }, select: { couponId: true, orderNo: true, paidAt: true }, orderBy: { paidAt: 'desc' } }) : [];
-    const usedBy = new Map([...usedOrders, ...nightUsedOrders].map((o) => [o.couponId, o]));
+    const nightUsedOrders = usedIds.length
+      ? await this.db.nightOrder.findMany({
+          where: { couponId: { in: usedIds } },
+          select: { couponId: true, orderNo: true, paidAt: true },
+          orderBy: { paidAt: 'desc' },
+        })
+      : [];
+    const usedBy = new Map(
+      [...usedOrders, ...nightUsedOrders].map((o) => [o.couponId, o]),
+    );
     return rows.map((r) => {
       const used = usedBy.get(r.id);
       return {
@@ -8954,7 +9574,15 @@ export class AdminService {
     campusId: string,
   ) {
     const nightProductIds = [...new Set(body.nightProductIds ?? [])];
-    if (nightProductIds.length && (body.businessType !== 'night' || body.kind === 'partner' || await this.db.product.count({ where: { id: { in: nightProductIds }, campusId, nightCatalog: true } }) !== nightProductIds.length)) throw new BadRequestException('适用商品必须来自本校区夜宵商品库');
+    if (
+      nightProductIds.length &&
+      (body.businessType !== 'night' ||
+        body.kind === 'partner' ||
+        (await this.db.product.count({
+          where: { id: { in: nightProductIds }, campusId, nightCatalog: true },
+        })) !== nightProductIds.length)
+    )
+      throw new BadRequestException('适用商品必须来自本校区夜宵商品库');
     // IKDCVO：长期券不传 expiresAt（null=长期有效）；传了则须合法且晚于当前。
     let expiresAt: Date | null = null;
     if (body.expiresAt) {
@@ -9051,9 +9679,25 @@ export class AdminService {
       where: { id, campusId },
     });
     if (!before) throw new NotFoundException('优惠券不存在');
-    const nightProductIds = body.nightProductIds ? [...new Set(body.nightProductIds)] : undefined;
-    if (nightProductIds?.length && (before.businessType !== 'night' || before.kind === 'partner' || await this.db.product.count({ where: { id: { in: nightProductIds }, campusId, nightCatalog: true } }) !== nightProductIds.length)) throw new BadRequestException('适用商品必须来自本校区夜宵商品库');
-    if (nightProductIds && before.claimed > 0 && JSON.stringify([...before.nightProductIds].sort()) !== JSON.stringify([...nightProductIds].sort())) throw new BadRequestException('已发放优惠券的适用商品不可修改');
+    const nightProductIds = body.nightProductIds
+      ? [...new Set(body.nightProductIds)]
+      : undefined;
+    if (
+      nightProductIds?.length &&
+      (before.businessType !== 'night' ||
+        before.kind === 'partner' ||
+        (await this.db.product.count({
+          where: { id: { in: nightProductIds }, campusId, nightCatalog: true },
+        })) !== nightProductIds.length)
+    )
+      throw new BadRequestException('适用商品必须来自本校区夜宵商品库');
+    if (
+      nightProductIds &&
+      before.claimed > 0 &&
+      JSON.stringify([...before.nightProductIds].sort()) !==
+        JSON.stringify([...nightProductIds].sort())
+    )
+      throw new BadRequestException('已发放优惠券的适用商品不可修改');
     // 编辑语义：amount/threshold 不存在「清空」，null 一律视为未传
     const amount = body.amount ?? undefined;
     const threshold = body.threshold ?? undefined;
@@ -9096,11 +9740,22 @@ export class AdminService {
       data.expiresAt = body.expiresAt ? new Date(body.expiresAt) : null;
     if (!Object.keys(data).length)
       throw new BadRequestException('没有要修改的字段');
-    const after = await this.db.$transaction(async tx => {
+    const after = await this.db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "Coupon" WHERE id = ${id} FOR UPDATE`;
       const fresh = await tx.coupon.findUniqueOrThrow({ where: { id } });
-      if (fresh.claimed > 0 && (amount !== undefined || threshold !== undefined || (nightProductIds && JSON.stringify([...fresh.nightProductIds].sort()) !== JSON.stringify([...nightProductIds].sort())))) throw new BadRequestException('该券已发放，面额、门槛和适用商品不可修改');
-      if (body.total != null && body.total < fresh.claimed) throw new BadRequestException('发放总量不能小于已发放数');
+      if (
+        fresh.claimed > 0 &&
+        (amount !== undefined ||
+          threshold !== undefined ||
+          (nightProductIds &&
+            JSON.stringify([...fresh.nightProductIds].sort()) !==
+              JSON.stringify([...nightProductIds].sort())))
+      )
+        throw new BadRequestException(
+          '该券已发放，面额、门槛和适用商品不可修改',
+        );
+      if (body.total != null && body.total < fresh.claimed)
+        throw new BadRequestException('发放总量不能小于已发放数');
       return tx.coupon.update({ where: { id }, data });
     });
     await this.audit(
@@ -9347,18 +10002,9 @@ export class AdminService {
       floors,
     };
   }
-  /** 审计日志：IKAJSL campusId 空 = 总部跨校区视角。 */
-  /** IKB5P8：审计列表同样人话化——附操作人昵称/中文动作/中文对象，原始代码只留 entityId 备查。 */
-  async auditLogs(campusId: string) {
-    const rows = await this.db.auditLog.findMany({
-      // Permission snapshots may contain grants in other campuses. They belong only
-      // to the separately authorized, platform-only RBAC audit endpoint.
-      where: {
-        ...(campusId ? { campusId } : {}),
-        NOT: { action: { startsWith: 'rbac.' } },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+  private async formatAuditLogs(
+    rows: Array<Prisma.AuditLogGetPayload<Record<string, never>>>,
+  ) {
     const names = await this.operatorNames(rows.map((x) => x.operator));
     const safeRecruitSnapshot = (value: Prisma.JsonValue | null) => {
       if (!value || typeof value !== 'object' || Array.isArray(value))
@@ -9386,6 +10032,45 @@ export class AdminService {
       actionText: AdminService.AUDIT_ACTION_TEXTS[x.action] ?? '后台操作',
       entityText: AdminService.AUDIT_ENTITY_TEXTS[x.entityType] ?? '后台数据',
     }));
+  }
+
+  /** 审计日志：IKAJSL campusId 空 = 总部跨校区视角。 */
+  /** IKB5P8：审计列表同样人话化——附操作人昵称/中文动作/中文对象，原始代码只留 entityId 备查。 */
+  async auditLogs(campusId: string) {
+    const rows = await this.db.auditLog.findMany({
+      // Permission snapshots may contain grants in other campuses. They belong only
+      // to the separately authorized, platform-only RBAC audit endpoint.
+      where: {
+        ...(campusId ? { campusId } : {}),
+        NOT: { action: { startsWith: 'rbac.' } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    return this.formatAuditLogs(rows);
+  }
+
+  /** DB 层分页审计日志（无 keyword 时直接 skip/take，避免全表加载 AuditLog）。 */
+  async auditLogsPage(campusId: string, page?: string, pageSize?: string) {
+    const { page: p, pageSize: size } = parsePagination(page, pageSize);
+    const where: Prisma.AuditLogWhereInput = {
+      ...(campusId ? { campusId } : {}),
+      NOT: { action: { startsWith: 'rbac.' } },
+    };
+    const [rows, total] = await Promise.all([
+      this.db.auditLog.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip: (p - 1) * size,
+        take: size,
+      }),
+      this.db.auditLog.count({ where }),
+    ]);
+    return {
+      items: await this.formatAuditLogs(rows),
+      page: p,
+      pageSize: size,
+      total,
+    };
   }
 
   /* ---------- 后台账号管理（IK9KWO → RBAC V1 2026-09-19）：仅超管（rbac.accounts.*） ---------- */
@@ -10232,7 +10917,7 @@ export class AdminService {
           noManagerTip: true,
           // IKRSJ2 小票库位打印开关：聚合页配送 Tab 编辑（写通读漏会回显旧值）
           receiptShowLocation: true,
-        receiptShowQrcode: true,
+          receiptShowQrcode: true,
           // IKSN20 预约达营销文案+商品页配送说明三段：写通读漏会回显空
           scheduledGiftText: true,
           deliveryStoryTitle: true,
@@ -10250,7 +10935,14 @@ export class AdminService {
       }),
     ]);
     const access = await nightAccess(this.db, campusId);
-    return { campus, slots, notices: notices.filter(n => n.businessType !== 'night' || access.enabled), nightAccess: access };
+    return {
+      campus,
+      slots,
+      notices: notices.filter(
+        (n) => n.businessType !== 'night' || access.enabled,
+      ),
+      nightAccess: access,
+    };
   }
 
   /* ---------- 送达时段管理（IKHM1O 补窟窿：原无后台入口） ---------- */
@@ -10325,7 +11017,8 @@ export class AdminService {
   /* ---------- 公告（IKHM1P）：校区多条 + 生效窗 + 启停 ---------- */
 
   async notices(campusId: string, businessType = 'day') {
-    if (!['day', 'night'].includes(businessType)) throw new BadRequestException('业务类型不正确');
+    if (!['day', 'night'].includes(businessType))
+      throw new BadRequestException('业务类型不正确');
     return this.db.notice.findMany({
       where: { campusId, businessType },
       orderBy: { createdAt: 'asc' },
@@ -10340,7 +11033,13 @@ export class AdminService {
     if (endsAt <= startsAt)
       throw new BadRequestException('结束时间必须晚于开始时间');
     const notice = await this.db.notice.create({
-      data: { campusId, businessType: body.businessType ?? 'day', content: body.content, startsAt, endsAt },
+      data: {
+        campusId,
+        businessType: body.businessType ?? 'day',
+        content: body.content,
+        startsAt,
+        endsAt,
+      },
     });
     await this.audit(
       operator,

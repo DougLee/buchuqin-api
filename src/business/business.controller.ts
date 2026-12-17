@@ -30,7 +30,8 @@ import {
   CreateOrderDto,
   DrawWheelDto,
   UpdateAddressDto,
-  UpdateCartDto, RecruitApplyDto,
+  UpdateCartDto,
+  RecruitApplyDto,
 } from './dto';
 @ApiTags('用户端')
 @ApiBearerAuth()
@@ -39,8 +40,14 @@ import {
 @UseGuards(JwtAuthGuard, UserRoleGuard)
 @Controller()
 export class BusinessController {
-  constructor(private readonly service: BusinessService, @Optional() private readonly userOrders?: UserOrdersService) {}
-  @Get('home') async home(@Req() req: AuthRequest, @Query('businessType') businessType?: string) {
+  constructor(
+    private readonly service: BusinessService,
+    @Optional() private readonly userOrders?: UserOrdersService,
+  ) {}
+  @Get('home') async home(
+    @Req() req: AuthRequest,
+    @Query('businessType') businessType?: string,
+  ) {
     return ok(await this.service.home(req.user.campusId, businessType));
   }
   /** 支付成功页广告位（IKA57F→IKB87P）：?placement=pay-success，
@@ -92,7 +99,12 @@ export class BusinessController {
     // 平铺），未显式翻页时返回全量信封——走 paginate 会吃 DEFAULT_PAGE_SIZE=20
     // 把大校区目录截断（湖工大 267 在售只回 20，冰镇特饮 123 只剩 4）。
     if (!page && !pageSize) {
-      return ok({ items, page: 1, pageSize: items.length, total: items.length });
+      return ok({
+        items,
+        page: 1,
+        pageSize: items.length,
+        total: items.length,
+      });
     }
     return ok(paginate(items, page, pageSize));
   }
@@ -104,7 +116,9 @@ export class BusinessController {
   }
   /** 推荐专区商品（道哥 2026-09-24）：运营勾选的 featured 商品，分类页「推荐」分类用。 */
   @Get('featured-products')
-  @ApiOperation({ summary: '推荐专区商品列表（运营勾选的 featured 商品，手动排序）' })
+  @ApiOperation({
+    summary: '推荐专区商品列表（运营勾选的 featured 商品，手动排序）',
+  })
   async featured(@Req() req: AuthRequest) {
     return ok(await this.service.listFeatured(req.user.campusId));
   }
@@ -112,10 +126,7 @@ export class BusinessController {
    *  命中返回 productView（价格/促销按本校区）；未命中 product=null，
    *  sourceName/sourceCampusName 供前端弹窗/占位页展示来源。 */
   @Get('products/:id/local-match')
-  async localMatch(
-    @Req() req: AuthRequest,
-    @Param('id') id: string,
-  ) {
+  async localMatch(@Req() req: AuthRequest, @Param('id') id: string) {
     return ok(
       await this.service.localMatchProduct(id, req.user.campusId, req.user.id),
     );
@@ -218,7 +229,7 @@ export class BusinessController {
       );
     }
     return ok(
-      paginate(await this.service.orders(req.user.id, status), page, pageSize),
+      await this.service.ordersPage(req.user.id, status, page, pageSize),
     );
   }
   @Get('orders/:id/share') async sharedOrder(
@@ -393,7 +404,12 @@ export class BusinessController {
     @Query('businessType') businessType?: string,
   ) {
     return ok(
-      paginate(await this.service.notifications(req.user.id, businessType), page, pageSize),
+      await this.service.notificationsPage(
+        req.user.id,
+        businessType,
+        page,
+        pageSize,
+      ),
     );
   }
   @Post('notifications/:id/read') async readNotification(
@@ -406,10 +422,21 @@ export class BusinessController {
     @Req() req: AuthRequest,
     @Body() body: { type?: string; businessType?: string } = {},
   ) {
-    return ok(await this.service.readAllNotifications(req.user.id, body.type, body.businessType));
+    return ok(
+      await this.service.readAllNotifications(
+        req.user.id,
+        body.type,
+        body.businessType,
+      ),
+    );
   }
-  @Get('notifications/unread-count') async unread(@Req() req: AuthRequest, @Query('businessType') businessType?: string) {
-    return ok(await this.service.unreadNotificationCount(req.user.id, businessType));
+  @Get('notifications/unread-count') async unread(
+    @Req() req: AuthRequest,
+    @Query('businessType') businessType?: string,
+  ) {
+    return ok(
+      await this.service.unreadNotificationCount(req.user.id, businessType),
+    );
   }
   /** 进群二维码（IKAJSZ）：当前地址楼栋群（?buildingId= 覆盖，缺省默认地址）
    *  → 校级大群 → null（前端隐藏入口）。 */
@@ -417,7 +444,9 @@ export class BusinessController {
     @Req() req: AuthRequest,
     @Query('buildingId') buildingId?: string,
   ) {
-    return ok(await this.service.wechatGroup(req.user.id, buildingId || undefined));
+    return ok(
+      await this.service.wechatGroup(req.user.id, buildingId || undefined),
+    );
   }
 
   /** 转盘信息（IKD6FB）：首页入口显隐 + 转盘页奖位/今日已抽，两处共用。 */
@@ -441,19 +470,13 @@ export class BusinessController {
   }
   @Post('recruit/applications')
   @ApiOperation({ summary: '楼长报名（IKEAGE）' })
-  async recruitApply(
-    @Req() req: AuthRequest,
-    @Body() dto: RecruitApplyDto,
-  ) {
+  async recruitApply(@Req() req: AuthRequest, @Body() dto: RecruitApplyDto) {
     return ok(await this.service.recruitApply(req.user.id, dto));
   }
   /** 审核前修改报名（IKEAGE）：仅待联系/面试中可改，body 同报名 */
   @Patch('recruit/application')
   @ApiOperation({ summary: '修改楼长报名（IKEAGE，审核前）' })
-  async recruitUpdate(
-    @Req() req: AuthRequest,
-    @Body() dto: RecruitApplyDto,
-  ) {
+  async recruitUpdate(@Req() req: AuthRequest, @Body() dto: RecruitApplyDto) {
     return ok(await this.service.recruitUpdate(req.user.id, dto));
   }
 }

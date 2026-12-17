@@ -1,4 +1,5 @@
 import { PrismaService } from '../database/prisma.service';
+import { getCampusContext } from './campus-context';
 
 /**
  * IKKRMO（ADR-0001）：AppID → 组织身份解析工具。
@@ -82,11 +83,7 @@ export async function campusOrganizationId(
   campusId?: string | null,
 ): Promise<string | null> {
   if (!campusId) return null;
-  const campus = await db.campus.findUnique({
-    where: { id: campusId },
-    select: { organizationId: true },
-  });
-  return campus?.organizationId ?? null;
+  return (await getCampusContext(db, campusId)).organizationId;
 }
 
 /** IKKRMV：组织配送履约模式（Organization.deliveryMode 值域）。 */
@@ -103,11 +100,6 @@ export async function campusStaffDelivery(
   db: PrismaService,
   campusId?: string | null,
 ): Promise<boolean> {
-  const organizationId = await campusOrganizationId(db, campusId);
-  if (!organizationId) return false;
-  const org = await db.organization.findUnique({
-    where: { id: organizationId },
-    select: { deliveryMode: true },
-  });
-  return org?.deliveryMode === 'staff_delivery';
+  if (!campusId) return false;
+  return (await getCampusContext(db, campusId)).staffDelivery;
 }

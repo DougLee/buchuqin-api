@@ -11,7 +11,7 @@ import { campusWechatConfig } from '../common/wechat-org';
 
 /** 订单最小形态（渠道推送只需这些字段，避免服务间循环依赖具体类型）。 */
 export interface OrderPushContext {
-  businessType?: "day" | "night" | "parcel";
+  businessType?: 'day' | 'night' | 'parcel';
   id: string;
   userId: string;
   orderNo: string;
@@ -74,7 +74,8 @@ export class NotificationsService {
     const event = NotificationsService.STATUS_EVENT[order.status];
     if (!event) return; // 非通知节点（如 cancelled/exception 由其他入口处理）
     await this.sendSubscribeMessage(order, event);
-    if (order.status === 'delivered' && order.businessType !== 'parcel') await this.sendSms(order, '已送达');
+    if (order.status === 'delivered' && order.businessType !== 'parcel')
+      await this.sendSms(order, '已送达');
   }
 
   /** 退款结果推送：订阅消息 + 短信兜底（PRD §15.1）。 */
@@ -243,7 +244,13 @@ export class NotificationsService {
     if (!corpId || !secret || !agentId || !mapping) return;
     try {
       const receiver: unknown = JSON.parse(mapping)?.[staffId];
-      if (typeof receiver !== 'string' || !receiver.trim() || receiver.includes('|') || receiver.toLowerCase() === '@all') return;
+      if (
+        typeof receiver !== 'string' ||
+        !receiver.trim() ||
+        receiver.includes('|') ||
+        receiver.toLowerCase() === '@all'
+      )
+        return;
       const tokenRes = await fetch(
         `https://qyapi.weixin.qq.com/cgi-bin/gettoken?corpid=${corpId}&corpsecret=${secret}`,
       );
@@ -281,24 +288,47 @@ export class NotificationsService {
   private async orderWxCredentials(order: {
     id: string;
     orderNo: string;
-    businessType?: "day" | "night" | "parcel";
+    businessType?: 'day' | 'night' | 'parcel';
   }): Promise<{ appId: string; secret: string } | null> {
     try {
-      const row = order.businessType === 'parcel'
-        ? await this.db.parcelOrder.findUnique({where:{id:order.id},select:{campusId:true}})
-        : order.businessType === 'night'
-        ? await this.db.nightOrder.findFirst({ where: order.id ? { id: order.id } : { orderNo: order.orderNo }, select: { store: { select: { campusId: true } } } }).then(value => value ? { campusId: value.store.campusId } : null)
-        : await this.db.order.findFirst({ where: order.id ? { id: order.id } : { orderNo: order.orderNo }, select: { campusId: true } });
+      const row =
+        order.businessType === 'parcel'
+          ? await this.db.parcelOrder.findUnique({
+              where: { id: order.id },
+              select: { campusId: true },
+            })
+          : order.businessType === 'night'
+            ? await this.db.nightOrder
+                .findFirst({
+                  where: order.id
+                    ? { id: order.id }
+                    : { orderNo: order.orderNo },
+                  select: { store: { select: { campusId: true } } },
+                })
+                .then((value) =>
+                  value ? { campusId: value.store.campusId } : null,
+                )
+            : await this.db.order.findFirst({
+                where: order.id ? { id: order.id } : { orderNo: order.orderNo },
+                select: { campusId: true },
+              });
       const organizationId = await campusOrganizationId(this.db, row?.campusId);
       if (!organizationId) return null;
       const org = await this.db.organization.findUnique({
         where: { id: organizationId },
         select: { wxAppId: true, wxSecret: true },
       });
-      if (!org?.wxAppId || !org.wxSecret) return (order.businessType === 'night' || order.businessType === 'parcel') && organizationId !== 'org-a' ? { appId: '', secret: '' } : null;
+      if (!org?.wxAppId || !org.wxSecret)
+        return (order.businessType === 'night' ||
+          order.businessType === 'parcel') &&
+          organizationId !== 'org-a'
+          ? { appId: '', secret: '' }
+          : null;
       return { appId: org.wxAppId, secret: org.wxSecret };
     } catch {
-      return order.businessType === 'night' || order.businessType === 'parcel' ? { appId: '', secret: '' } : null;
+      return order.businessType === 'night' || order.businessType === 'parcel'
+        ? { appId: '', secret: '' }
+        : null;
     }
   }
 
@@ -358,9 +388,33 @@ export class NotificationsService {
       // 付款成功：thing11 商品名称 / date3 付款时间 / amount2 付款金额 / time13 订单时间
       // 配送完成：character_string2 订单编号 / thing3 配送地址 / time6 送达时间 / thing7 商品名称
       // （此前 thing1/phrase2 占位与模板不匹配，线上 47003 data.thing11.value is empty）
-      const query = { where: { id: order.id }, select: { items: true, address: true, createdAt: true, paidAt: true } } as const;
-      const parcel = order.businessType === 'parcel' && order.id ? await this.db.parcelOrder.findUnique({where:{id:order.id},select:{buildingName:true,createdAt:true,effectiveAt:true}}) : null;
-      const row = parcel ? {items:[{name:'跑腿服务'}],address:{buildingName:parcel.buildingName},createdAt:parcel.createdAt,paidAt:parcel.effectiveAt} : order.id && order.businessType !== 'parcel' ? order.businessType === 'night' ? await this.db.nightOrder.findUnique(query) : await this.db.order.findUnique(query) : null;
+      const query = {
+        where: { id: order.id },
+        select: { items: true, address: true, createdAt: true, paidAt: true },
+      } as const;
+      const parcel =
+        order.businessType === 'parcel' && order.id
+          ? await this.db.parcelOrder.findUnique({
+              where: { id: order.id },
+              select: {
+                buildingName: true,
+                createdAt: true,
+                effectiveAt: true,
+              },
+            })
+          : null;
+      const row = parcel
+        ? {
+            items: [{ name: '跑腿服务' }],
+            address: { buildingName: parcel.buildingName },
+            createdAt: parcel.createdAt,
+            paidAt: parcel.effectiveAt,
+          }
+        : order.id && order.businessType !== 'parcel'
+          ? order.businessType === 'night'
+            ? await this.db.nightOrder.findUnique(query)
+            : await this.db.order.findUnique(query)
+          : null;
       const items = Array.isArray(row?.items)
         ? (row.items as Array<{ name?: string; product?: { name?: string } }>)
         : [];
@@ -528,10 +582,12 @@ export class NotificationsService {
    * 凭证路由（deliveryWechatConfig），调 getuserphonenumber。微信对该接口
    * 按次计费且需认证小程序，失败抛业务错由前端引导手输兜底。
    */
-  async fetchDeliveryPhoneNumber(campusId: string, code: string): Promise<string> {
+  async fetchDeliveryPhoneNumber(
+    campusId: string,
+    code: string,
+  ): Promise<string> {
     const config = await this.deliveryWechatConfig(campusId);
-    if (!config)
-      throw new Error('履约端微信凭证未配置，无法获取手机号');
+    if (!config) throw new Error('履约端微信凭证未配置，无法获取手机号');
     const token = await this.deliveryAccessToken(config);
     const res = await fetch(
       `https://api.weixin.qq.com/wxa/business/getuserphonenumber?access_token=${token}`,
@@ -547,9 +603,12 @@ export class NotificationsService {
       errmsg?: string;
       phone_info?: { phoneNumber?: string; purePhoneNumber?: string };
     };
-    const phone = result.phone_info?.purePhoneNumber || result.phone_info?.phoneNumber;
+    const phone =
+      result.phone_info?.purePhoneNumber || result.phone_info?.phoneNumber;
     if (!res.ok || result.errcode !== 0 || !phone)
-      throw new Error(result.errmsg || `获取手机号失败（${result.errcode ?? res.status}）`);
+      throw new Error(
+        result.errmsg || `获取手机号失败（${result.errcode ?? res.status}）`,
+      );
     return phone;
   }
 
@@ -752,8 +811,15 @@ export class NotificationsService {
       if (!deliveryConfig) return;
       const staff = await this.db.staff.findUnique({
         where: {
-          id: payload.staffId, campusId: payload.campusId, role: 'building-manager',
-          nightStores: { some: { campusId: payload.campusId, orders: { some: { id: payload.orderId } } } },
+          id: payload.staffId,
+          campusId: payload.campusId,
+          role: 'building-manager',
+          nightStores: {
+            some: {
+              campusId: payload.campusId,
+              orders: { some: { id: payload.orderId } },
+            },
+          },
         },
         select: { id: true, openid: true, status: true, gzhOpenid: true },
       });
@@ -798,7 +864,9 @@ export class NotificationsService {
           staff.id,
           staff.openid,
           {
-            thing6: { value: `${payload.buildingName}夜宵新单 ¥${yuan}`.slice(0, 20) },
+            thing6: {
+              value: `${payload.buildingName}夜宵新单 ¥${yuan}`.slice(0, 20),
+            },
             thing5: { value: '夜宵订单待接单' },
             thing9: { value: payload.buildingName.slice(0, 20) },
             name7: { value: deliveryConfig.brandName.slice(0, 20) },
@@ -842,7 +910,11 @@ export class NotificationsService {
       const buildingId = String(addr.buildingId ?? '');
       const buildingName = String(addr.buildingName ?? '');
       const room = String(addr.room ?? '');
-      const where = dayManagerForBuilding(order.campusId, buildingId, buildingName);
+      const where = dayManagerForBuilding(
+        order.campusId,
+        buildingId,
+        buildingName,
+      );
       if (!where) return;
       const managers = await this.db.staff.findMany({
         where,
@@ -859,7 +931,9 @@ export class NotificationsService {
       const gzhData = {
         character_string2: { value: order.orderNo },
         amount3: { value: `¥${((order.payableAmount ?? 0) / 100).toFixed(2)}` },
-        thing4: { value: `${buildingName} ${room}`.trim().slice(0, 20) || '校园订单' },
+        thing4: {
+          value: `${buildingName} ${room}`.trim().slice(0, 20) || '校园订单',
+        },
         time5: { value: NotificationsService.fmtCn(new Date(), true) },
       };
       await Promise.all(
@@ -882,7 +956,10 @@ export class NotificationsService {
                   deliveryConfig.appId,
                   page,
                   {
-                    scene: subText === '骑手已到楼下' ? 'manager-arrive' : 'manager-depart',
+                    scene:
+                      subText === '骑手已到楼下'
+                        ? 'manager-arrive'
+                        : 'manager-depart',
                     staffId: m.id,
                     orderId,
                   },
@@ -966,11 +1043,18 @@ export class NotificationsService {
         );
         if (bound) {
           try {
-            await this.sendGzhTemplate(bound, gzhData, gzhCfg, deliveryConfig.appId, page, {
-              scene: 'night-after-sale',
-              staffId: manager.id,
-              orderId,
-            });
+            await this.sendGzhTemplate(
+              bound,
+              gzhData,
+              gzhCfg,
+              deliveryConfig.appId,
+              page,
+              {
+                scene: 'night-after-sale',
+                staffId: manager.id,
+                orderId,
+              },
+            );
             return; // 服务号成功即触达，不发订阅消息
           } catch (error) {
             this.logger.warn(
@@ -988,7 +1072,9 @@ export class NotificationsService {
         page,
       );
     } catch (error) {
-      this.logger.warn(`售后申请楼长通知失败（已忽略）: ${(error as Error).message}`);
+      this.logger.warn(
+        `售后申请楼长通知失败（已忽略）: ${(error as Error).message}`,
+      );
     }
   }
 
@@ -1263,12 +1349,16 @@ export class NotificationsService {
         const appId =
           org?.wxAppId?.trim() ||
           (!organizationId || organizationId === 'org-a'
-            ? process.env.WX_APPID_USER?.trim() || process.env.WX_APPID?.trim() || ''
+            ? process.env.WX_APPID_USER?.trim() ||
+              process.env.WX_APPID?.trim() ||
+              ''
             : '');
         const secret =
           org?.wxSecret?.trim() ||
           (!organizationId || organizationId === 'org-a'
-            ? process.env.WX_SECRET_USER?.trim() || process.env.WX_SECRET?.trim() || ''
+            ? process.env.WX_SECRET_USER?.trim() ||
+              process.env.WX_SECRET?.trim() ||
+              ''
             : '');
         if (appId && secret) {
           const res = await fetch(
@@ -1286,7 +1376,10 @@ export class NotificationsService {
             (!user?.openid || !session.openid || session.openid === user.openid)
           ) {
             await this.db.user
-              .update({ where: { id: userId }, data: { unionId: session.unionid } })
+              .update({
+                where: { id: userId },
+                data: { unionId: session.unionid },
+              })
               .catch(() => undefined);
             unionId = session.unionid;
           }
@@ -1485,7 +1578,9 @@ export class NotificationsService {
       if (this.db.userGzhBinding) {
         const ub = await this.db.userGzhBinding
           .findUnique({
-            where: { userId_gzhAppId: { userId: runnerId, gzhAppId: cfg.appId } },
+            where: {
+              userId_gzhAppId: { userId: runnerId, gzhAppId: cfg.appId },
+            },
             select: { gzhOpenid: true },
           })
           .catch(() => null);
@@ -1512,7 +1607,10 @@ export class NotificationsService {
         );
         return;
       }
-      const organizationId = await campusOrganizationId(this.db, order.campusId);
+      const organizationId = await campusOrganizationId(
+        this.db,
+        order.campusId,
+      );
       const org = organizationId
         ? await this.db.organization.findUnique({
             where: { id: organizationId },
@@ -1536,7 +1634,11 @@ export class NotificationsService {
       const attempts: Array<{ label: string; appId: string; page: string }> = [
         ...(userAppId
           ? [
-              { label: 'detail', appId: userAppId, page: `pages/parcel/detail?id=${encodeURIComponent(order.id)}` },
+              {
+                label: 'detail',
+                appId: userAppId,
+                page: `pages/parcel/detail?id=${encodeURIComponent(order.id)}`,
+              },
               { label: 'orders', appId: userAppId, page: 'pages/orders/index' },
             ]
           : []),
@@ -1716,9 +1818,7 @@ export class NotificationsService {
               .findMany({
                 where: {
                   unionId: info.unionid,
-                  ...(organizationId
-                    ? { campus: { organizationId } }
-                    : {}),
+                  ...(organizationId ? { campus: { organizationId } } : {}),
                 },
                 select: { id: true },
               })
@@ -1841,9 +1941,11 @@ export class NotificationsService {
     const last = this.lastGzhSyncByOrg.get(scopeKey) ?? 0;
     if (Date.now() - last < cooldown) return;
     this.lastGzhSyncByOrg.set(scopeKey, Date.now());
-    const task = this.runSyncGzhBindings(options?.organizationId).finally(() => {
-      this.gzhSyncPromises.delete(scopeKey);
-    });
+    const task = this.runSyncGzhBindings(options?.organizationId).finally(
+      () => {
+        this.gzhSyncPromises.delete(scopeKey);
+      },
+    );
     this.gzhSyncPromises.set(scopeKey, task);
     return task;
   }
@@ -1865,7 +1967,12 @@ export class NotificationsService {
           gzhToken: { not: null },
           gzhTemplateId: { not: null },
         },
-        select: { id: true, gzhAppId: true, gzhSecret: true, parcelEnabled: true },
+        select: {
+          id: true,
+          gzhAppId: true,
+          gzhSecret: true,
+          parcelEnabled: true,
+        },
       });
       for (const o of orgs) {
         if (o.gzhAppId && o.gzhSecret && !seenAppIds.has(o.gzhAppId)) {
@@ -1925,80 +2032,86 @@ export class NotificationsService {
           if (!body.next_openid || !body.count) break;
           next = body.next_openid;
         }
-        for (const openid of openids) {
-          const [knownStaff, knownUser] = await Promise.all([
-            this.db.staffGzhBinding.findUnique({
-              where: {
-                gzhAppId_gzhOpenid: { gzhAppId: cfg.appId, gzhOpenid: openid },
-              },
-              select: { id: true, unionId: true },
+        // 按 500 条分批预取已绑定记录，消除逐 openid 双 findUnique N+1
+        const CHUNK_SIZE = 500;
+        for (let offset = 0; offset < openids.length; offset += CHUNK_SIZE) {
+          const chunk = openids.slice(offset, offset + CHUNK_SIZE);
+          const [staffBindings, userBindings] = await Promise.all([
+            this.db.staffGzhBinding.findMany({
+              where: { gzhAppId: cfg.appId, gzhOpenid: { in: chunk } },
+              select: { id: true, gzhOpenid: true, unionId: true },
             }),
             cfg.parcelEnabled && this.db.userGzhBinding
               ? this.db.userGzhBinding
-                  .findUnique({
-                    where: {
-                      gzhAppId_gzhOpenid: {
-                        gzhAppId: cfg.appId,
-                        gzhOpenid: openid,
-                      },
-                    },
-                    select: { id: true, unionId: true },
+                  .findMany({
+                    where: { gzhAppId: cfg.appId, gzhOpenid: { in: chunk } },
+                    select: { id: true, gzhOpenid: true, unionId: true },
                   })
-                  .catch(() => null)
-              : Promise.resolve(null),
+                  .catch(() => [])
+              : Promise.resolve([]),
           ]);
-          // 未开启跑腿的组织保持原策略：员工已绑即跳过；已开启跑腿的组织任一侧已绑即用本地 unionId 补绑，不再重复调微信 user/info
-          if (!cfg.parcelEnabled && knownStaff) continue;
-          if (knownStaff && knownUser) continue;
-          let unionId = knownStaff?.unionId || knownUser?.unionId || '';
-          if (!unionId) {
-            const res = await fetch(
-              `https://api.weixin.qq.com/cgi-bin/user/info?access_token=${token}&openid=${openid}&lang=zh_CN`,
-              { signal: AbortSignal.timeout(5000) },
-            );
-            const info = (await res.json()) as {
-              unionid?: string;
-              subscribe?: number;
-            };
-            if (!info.unionid || info.subscribe !== 1) continue;
-            unionId = info.unionid;
-          }
-          if (!knownStaff) {
-            const staff = await this.db.staff.findFirst({
-              where: {
-                unionId,
-                campus: { organizationId: cfg.organizationId },
-              },
-              select: { id: true },
-            });
-            if (staff) {
-              await this.upsertStaffGzhBinding(
-                staff.id,
-                cfg.appId,
-                openid,
-                unionId,
+          const staffByOpenid = new Map(
+            staffBindings.map((b) => [b.gzhOpenid, b]),
+          );
+          const userByOpenid = new Map(
+            userBindings.map((b) => [b.gzhOpenid, b]),
+          );
+          for (const openid of chunk) {
+            const knownStaff = staffByOpenid.get(openid) ?? null;
+            const knownUser = userByOpenid.get(openid) ?? null;
+            // 未开启跑腿的组织保持原策略：员工已绑即跳过；已开启跑腿的组织任一侧已绑即用本地 unionId 补绑，不再重复调微信 user/info
+            if (!cfg.parcelEnabled && knownStaff) continue;
+            if (knownStaff && knownUser) continue;
+            let unionId = knownStaff?.unionId || knownUser?.unionId || '';
+            if (!unionId) {
+              const res = await fetch(
+                `https://api.weixin.qq.com/cgi-bin/user/info?access_token=${token}&openid=${openid}&lang=zh_CN`,
+                { signal: AbortSignal.timeout(5000) },
               );
-              bound++;
+              const info = (await res.json()) as {
+                unionid?: string;
+                subscribe?: number;
+              };
+              if (!info.unionid || info.subscribe !== 1) continue;
+              unionId = info.unionid;
             }
-          }
-          if (cfg.parcelEnabled && !knownUser && this.db.userGzhBinding) {
-            const matchedUsers = await this.db.user
-              .findMany({
+            if (!knownStaff) {
+              const staff = await this.db.staff.findFirst({
                 where: {
                   unionId,
                   campus: { organizationId: cfg.organizationId },
                 },
                 select: { id: true },
-              })
-              .catch(() => []);
-            for (const u of matchedUsers) {
-              await this.upsertUserGzhBinding(
-                u.id,
-                cfg.appId,
-                openid,
-                unionId,
-              ).catch(() => undefined);
-              bound++;
+              });
+              if (staff) {
+                await this.upsertStaffGzhBinding(
+                  staff.id,
+                  cfg.appId,
+                  openid,
+                  unionId,
+                );
+                bound++;
+              }
+            }
+            if (cfg.parcelEnabled && !knownUser && this.db.userGzhBinding) {
+              const matchedUsers = await this.db.user
+                .findMany({
+                  where: {
+                    unionId,
+                    campus: { organizationId: cfg.organizationId },
+                  },
+                  select: { id: true },
+                })
+                .catch(() => []);
+              for (const u of matchedUsers) {
+                await this.upsertUserGzhBinding(
+                  u.id,
+                  cfg.appId,
+                  openid,
+                  unionId,
+                ).catch(() => undefined);
+                bound++;
+              }
             }
           }
         }

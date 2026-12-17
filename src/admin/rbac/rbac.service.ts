@@ -13,7 +13,10 @@ import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../../database/prisma.service';
 import { HQ_CAMPUS_ID } from '../../common/campus';
 import { nightAccess, hasCampusNightHistory } from '../../common/night-access';
-import { parcelAccess, hasCampusParcelHistory } from '../../common/parcel-access';
+import {
+  parcelAccess,
+  hasCampusParcelHistory,
+} from '../../common/parcel-access';
 import { isSuperOnlyOperation, PLATFORM_PATTERNS } from './access-policy';
 import {
   ALL_PERM_PATTERNS,
@@ -155,17 +158,14 @@ export function matchUrl(
   return false;
 }
 
-interface CacheEntry {
-  ctx: RbacContext;
-  expiresAt: number;
-}
+import { TtlCache } from '../../common/ttl-cache';
 
 const SUPER_GUARD_LOCK = 728281001;
 
 @Injectable()
 export class RbacService {
   private readonly logger = new Logger(RbacService.name);
-  private readonly cache = new Map<string, CacheEntry>();
+  private readonly cache = new TtlCache<RbacContext>(1000);
   private static readonly TTL_MS = 15_000;
 
   constructor(private readonly db: PrismaService) {}
@@ -459,7 +459,7 @@ export class RbacService {
     const version = await this.currentVersion();
     const key = `${account.id}|${account.sessionVersion}|${version}|${account.campusId}`;
     const hit = this.cache.get(key);
-    if (hit && hit.expiresAt > Date.now()) return hit.ctx;
+    if (hit) return hit;
 
     const grants = await this.db.adminAccountRole.findMany({
       where: { accountId: account.id },
@@ -542,7 +542,7 @@ export class RbacService {
       // 既有分支，仅 org 级新增边界）。
       orgLevel: normalizeOrgLevel(account.orgLevel, account.campusId),
     };
-    this.cache.set(key, { ctx, expiresAt: Date.now() + RbacService.TTL_MS });
+    this.cache.set(key, ctx, RbacService.TTL_MS);
     return ctx;
   }
 
@@ -645,12 +645,15 @@ export class RbacService {
 
   async buildMeResponse(account: AdminAccount, selectedCampus?: string) {
     const ctx = await this.getEffective(account);
-    const campusId = selectedCampus === undefined ? account.campusId : selectedCampus;
+    const campusId =
+      selectedCampus === undefined ? account.campusId : selectedCampus;
     if (campusId) await this.assertCampusInScope(ctx, campusId);
     const access = await nightAccess(this.db, campusId);
-    const history = !access.enabled && await hasCampusNightHistory(this.db, campusId);
+    const history =
+      !access.enabled && (await hasCampusNightHistory(this.db, campusId));
     const pAccess = await parcelAccess(this.db, campusId);
-    const pHistory = !pAccess.enabled && await hasCampusParcelHistory(this.db, campusId);
+    const pHistory =
+      !pAccess.enabled && (await hasCampusParcelHistory(this.db, campusId));
     const grants = await this.db.adminAccountRole.findMany({
       where: { accountId: account.id },
       include: { role: true },
@@ -735,8 +738,31 @@ export class RbacService {
       nightAccess: { ...access, history },
       parcelAccess: { ...pAccess, history: pHistory },
       menus: [...expanded.values()]
-        .filter(m => access.enabled || (history && ['g.night', 'night-stores', 'night-orders', 'night-settlements'].includes(m.code)) || (m.code !== 'g.night' && !m.code.startsWith('night-')))
-        .filter(m => pAccess.enabled || (pHistory && ['g.parcel', 'parcel-orders', 'parcel-settings', 'parcel-coupons', 'parcel-finance'].includes(m.code)) || (m.code !== 'g.parcel' && !m.code.startsWith('parcel-')))
+        .filter(
+          (m) =>
+            access.enabled ||
+            (history &&
+              [
+                'g.night',
+                'night-stores',
+                'night-orders',
+                'night-settlements',
+              ].includes(m.code)) ||
+            (m.code !== 'g.night' && !m.code.startsWith('night-')),
+        )
+        .filter(
+          (m) =>
+            pAccess.enabled ||
+            (pHistory &&
+              [
+                'g.parcel',
+                'parcel-orders',
+                'parcel-settings',
+                'parcel-coupons',
+                'parcel-finance',
+              ].includes(m.code)) ||
+            (m.code !== 'g.parcel' && !m.code.startsWith('parcel-')),
+        )
         .sort((a, b) => a.orderNum - b.orderNum || a.code.localeCompare(b.code))
         .map((m) => ({
           id: m.id,
@@ -797,9 +823,8 @@ export class RbacService {
         action: entry.action,
         entityType: entry.entityType,
         entityId: entry.entityId,
-        before: (entry.before ?? undefined) as
-          Prisma.InputJsonValue | undefined,
-        after: (entry.after ?? undefined) as Prisma.InputJsonValue | undefined,
+        before: entry.before ?? undefined,
+        after: entry.after ?? undefined,
       },
     });
   }

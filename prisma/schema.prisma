@@ -506,6 +506,8 @@ model User {
   gzhBindings         UserGzhBinding[]
 
   @@index([unionId])
+  @@index([campusId, createdAt])
+  @@index([phone])
 }
 
 /// C 端用户 × 服务号 绑定表：与 StaffGzhBinding 同构，用于跑腿取件等节点向已关注服务号的下单人推送模板消息
@@ -678,6 +680,11 @@ model Product {
   nightCatalogProducts NightProduct[]
   @@unique([campusId, barcode])
   @@index([warehouseProductId])
+  @@index([campusId, nightCatalog, status, categoryId])
+  @@index([campusId, nightCatalog, status, featured, featuredSort])
+  @@index([campusId, sourceProductId])
+  @@index([organizationId, catalogScope])
+  @@index([categoryId])
 }
 
 /**
@@ -919,6 +926,9 @@ model InventoryTxn {
   reason    String
   operator  String
   createdAt DateTime @default(now())
+
+  @@index([productId, createdAt])
+  @@index([type, createdAt])
 }
 
 model Banner {
@@ -944,6 +954,8 @@ model Banner {
   linkUrl     String  @default("")
   sort        Int     @default(0)
   status      String  @default("active")
+
+  @@index([campusId, businessType, placement, status, sort])
 }
 
 model Building {
@@ -960,6 +972,8 @@ model Building {
   rooms       Room[]
   staff       Staff[]
   nightStore  NightStore?
+
+  @@index([campusId, status])
 }
 
 model Room {
@@ -988,6 +1002,9 @@ model Address {
   contactName  String
   phone        String
   isDefault    Boolean @default(false)
+
+  @@index([userId, isDefault])
+  @@index([buildingId])
 }
 
 model CartItem {
@@ -1035,6 +1052,8 @@ model Coupon {
   claimed          Int          @default(0)
   used             Int          @default(0)
   userCoupons      UserCoupon[]
+
+  @@index([campusId, businessType, status])
 }
 
 model UserCoupon {
@@ -1045,6 +1064,10 @@ model UserCoupon {
   coupon    Coupon   @relation(fields: [couponId], references: [id])
   status    String   @default("claimed")
   claimedAt DateTime @default(now())
+
+  @@index([userId, status])
+  @@index([couponId, status])
+  @@index([userId, couponId])
 }
 
 model DeliverySlot {
@@ -1053,6 +1076,8 @@ model DeliverySlot {
   label     String
   available Boolean @default(true)
   capacity  Int     @default(100)
+
+  @@index([campusId, available])
 }
 
 model Order {
@@ -1097,6 +1122,13 @@ model Order {
   refunds           Refund[]
   commissions       Commission[]
   transferLogs      TransferLog[]
+
+  @@index([campusId, status, createdAt])
+  @@index([campusId, status, paidAt])
+  @@index([userId, createdAt])
+  @@index([riderId, status])
+  @@index([status, createdAt])
+  @@index([couponId])
 }
 
 model Notification {
@@ -1110,6 +1142,8 @@ model Notification {
   content   String
   read      Boolean  @default(false)
   createdAt DateTime @default(now())
+
+  @@index([userId, businessType, read, createdAt])
 }
 
 model AfterSale {
@@ -1123,6 +1157,9 @@ model AfterSale {
   images      Json
   status      String
   createdAt   DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([orderId])
 }
 
 model Refund {
@@ -1166,6 +1203,7 @@ model Refund {
   items RefundItem[]
 
   @@index([orderId])
+  @@index([userId, createdAt])
   @@index([status, refundedAt])
 }
 
@@ -1249,6 +1287,10 @@ model Staff {
   bills               BmBill[]
   transferLogs        TransferLog[]
   nightStores         NightStore[]
+
+  @@index([campusId, dayDuty, status])
+  @@index([campusId, buildingId])
+  @@index([unionId])
 }
 
 model LeaveRequest {
@@ -1270,6 +1312,8 @@ model LeaveRequest {
   status            String
   statusText        String
   createdAt         DateTime @default(now())
+
+  @@index([staffId, status])
 }
 
 /**
@@ -1309,6 +1353,8 @@ model DispatchInvitation {
   status     String
   statusText String
   createdAt  DateTime @default(now())
+
+  @@index([staffId, status])
 }
 
 model AuditLog {
@@ -1321,6 +1367,10 @@ model AuditLog {
   before     Json?
   after      Json?
   createdAt  DateTime @default(now())
+
+  @@index([campusId, createdAt])
+  @@index([action, createdAt])
+  @@index([entityType, entityId])
 }
 
 /**
@@ -1364,6 +1414,9 @@ model Commission {
   createdAt   DateTime        @default(now())
 
   @@unique([orderId, staffId, kind])
+  @@index([staffId, period])
+  @@index([staffId, createdAt])
+  @@index([campusId, period])
 }
 
 /**
@@ -1385,6 +1438,7 @@ model BmBill {
   paidAt          DateTime?
 
   @@unique([staffId, period])
+  @@index([campusId, period])
 }
 
 /**
@@ -1594,6 +1648,9 @@ model NightStore {
   commissionTxns NightCommissionTxn[]
   refunds        NightRefund[]
   openingRequests NightOpeningRequest[]
+
+  @@index([campusId, status])
+  @@index([managerStaffId])
 }
 
 /// 窗口外临时营业申请，一层校区审核；授权仅在申请时段内且同一楼长生效。
@@ -1723,6 +1780,9 @@ model NightOrder {
   @@index([managerStaffId, status])
   @@index([businessDate])
   @@index([userId, status])
+  @@index([status, timeoutAt])
+  @@index([afterSaleStatus, createdAt])
+  @@index([couponId])
   @@unique([userId, requestId])
 }
 
@@ -2000,6 +2060,9 @@ model ParcelOrder {
   @@index([buyerId,createdAt])
   @@index([handoffTo])
   @@index([status,payBy])
+  @@index([status,pickupBy])
+  @@index([status,deliveredAt])
+  @@index([campusId,status,effectiveAt])
 }
 
 model ParcelEvent {

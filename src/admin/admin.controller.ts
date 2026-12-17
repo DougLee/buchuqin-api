@@ -1241,11 +1241,7 @@ export class AdminController {
     // 发货=平台动作（restock.manage）
     this.requirePlatformDataScope(req);
     return ok(
-      await this.service.shipRestockOrder(
-        id,
-        body ?? ({} as ShipRestockOrderDto),
-        req.user.id,
-      ),
+      await this.service.shipRestockOrder(id, body ?? {}, req.user.id),
       '已发货，等待校区确认到货',
     );
   }
@@ -1344,8 +1340,7 @@ export class AdminController {
     @Query('end') end?: string,
   ) {
     const ctx = this.ctx(req);
-    if (!ctx.super)
-      throw new ForbiddenException('仅超级管理员可查看行为分析');
+    if (!ctx.super) throw new ForbiddenException('仅超级管理员可查看行为分析');
     const today = new Date(Date.now() + 8 * 3600 * 1000)
       .toISOString()
       .slice(0, 10);
@@ -1368,8 +1363,7 @@ export class AdminController {
     @Query('pageSize') pageSize?: string,
   ) {
     const ctx = this.ctx(req);
-    if (!ctx.super)
-      throw new ForbiddenException('仅超级管理员可查看转单管理');
+    if (!ctx.super) throw new ForbiddenException('仅超级管理员可查看转单管理');
     return ok(
       await this.service.transferLogs(
         {
@@ -1426,8 +1420,7 @@ export class AdminController {
     @Query('campus') campus?: string,
   ) {
     const campusId = await this.campusScope(req, campus);
-    if (!campusId)
-      throw new BadRequestException('请先选择采购校区');
+    if (!campusId) throw new BadRequestException('请先选择采购校区');
     return ok(
       await this.service.createPurchaseRecord(body, req.user.id, campusId),
       '采购记录已保存',
@@ -1444,8 +1437,7 @@ export class AdminController {
     @Query('pageSize') pageSize?: string,
   ) {
     const campusId = await this.campusScope(req, campus);
-    if (!campusId)
-      throw new BadRequestException('请先选择采购校区');
+    if (!campusId) throw new BadRequestException('请先选择采购校区');
     // IKRSIV #86：paginate 把 items 列为噪声字段排除——本列表无 items 字段
     return ok(
       paginate(
@@ -1526,12 +1518,19 @@ export class AdminController {
     );
   }
   @Get('inventory/txns')
-  @ApiOperation({ summary: '出入库流水（按商品名称、操作类型、操作人及北京时间日期范围筛选）' })
+  @ApiOperation({
+    summary: '出入库流水（按商品名称、操作类型、操作人及北京时间日期范围筛选）',
+  })
   async inventoryTxns(
     @Req() req: AuthRequest,
     @Query() query: InventoryTxnQueryDto,
   ) {
-    return ok(await this.service.inventoryTxns(await this.campusScope(req, query.campus), query));
+    return ok(
+      await this.service.inventoryTxns(
+        await this.campusScope(req, query.campus),
+        query,
+      ),
+    );
   }
   @Get('orders')
   @ApiOperation({
@@ -1550,9 +1549,26 @@ export class AdminController {
   ) {
     // IKRSIV #86：通用 paginate 把 items 列为噪声字段排除（pagination.ts:46），
     // 「搜索商品」恒空。订单端点改专用过滤：单号/状态/手机号 + 商品行品名。
+    // 无 keyword 时走 DB 层 skip/take，避免全表扫描与全量商品回查。
+    const kw = (keyword ?? '').trim().toLowerCase();
+    const scopedCampus = await this.campusScope(req, campus);
+    if (!kw) {
+      return ok(
+        await this.service.ordersPage(
+          status,
+          scopedCampus,
+          deliveryMode || undefined,
+          start || undefined,
+          end || undefined,
+          this.costRead(req),
+          page,
+          pageSize,
+        ),
+      );
+    }
     const rows = await this.service.orders(
       status,
-      await this.campusScope(req, campus),
+      scopedCampus,
       // IKD6FG：配送方式筛选（instant/scheduled）
       deliveryMode || undefined,
       // IKJ9XQ 对账：创建时间范围（YYYY-MM-DD）
@@ -1561,17 +1577,16 @@ export class AdminController {
       // IKKRMY：订单行成本快照按 cost.read 裁剪（列表毛利列口径来源）
       this.costRead(req),
     );
-    const kw = (keyword ?? '').trim().toLowerCase();
-    const hit = kw
-      ? rows.filter((o) => {
-          const goods = (Array.isArray(o.items) ? o.items : [])
-            .map((l) => String((l as { product?: { name?: string } })?.product?.name ?? ''))
-            .join(' ');
-          return `${o.orderNo ?? ''} ${o.statusText ?? ''} ${o.userPhone ?? ''} ${goods}`
-            .toLowerCase()
-            .includes(kw);
-        })
-      : rows;
+    const hit = rows.filter((o) => {
+      const goods = (Array.isArray(o.items) ? o.items : [])
+        .map((l) =>
+          String((l as { product?: { name?: string } })?.product?.name ?? ''),
+        )
+        .join(' ');
+      return `${o.orderNo ?? ''} ${o.statusText ?? ''} ${o.userPhone ?? ''} ${goods}`
+        .toLowerCase()
+        .includes(kw);
+    });
     return ok(paginate(hit, page, pageSize));
   }
   // 路由顺序：必须声明在 orders/:id 之前，否则 status-counts 会被当成订单 id
@@ -1961,7 +1976,8 @@ export class AdminController {
     const path = '/admin/night/stores/:id';
     this.requireUrl(req, 'PATCH', path);
     const ctx = this.ctx(req);
-    if (ctx.super || matchUrl(ctx.platformPatterns ?? [], 'PATCH', path)) return undefined;
+    if (ctx.super || matchUrl(ctx.platformPatterns ?? [], 'PATCH', path))
+      return undefined;
     if (!ctx.campusId || (target && target !== ctx.campusId))
       throw new ForbiddenException('无该校区夜店负责人管理权限');
     return ctx.campusId;
@@ -1987,11 +2003,25 @@ export class AdminController {
     const ctx = this.ctx(req);
     if (body.campusId !== undefined)
       body.campusId = await this.assertCampusAllowed(req, body.campusId);
-    const sourceCampus = this.orgBounded(ctx) ? await this.scopedCampus(req) : ctx.platform ? undefined : ctx.campusId;
-    const nightCampus = body.nightStoreId !== undefined ? this.nightAssignmentCampus(req, body.campusId) : undefined;
+    const sourceCampus = this.orgBounded(ctx)
+      ? await this.scopedCampus(req)
+      : ctx.platform
+        ? undefined
+        : ctx.campusId;
+    const nightCampus =
+      body.nightStoreId !== undefined
+        ? this.nightAssignmentCampus(req, body.campusId)
+        : undefined;
     if (nightCampus && sourceCampus && nightCampus !== sourceCampus)
       throw new ForbiddenException('无该校区夜店负责人管理权限');
-    return ok(await this.service.updateStaff(id, body, req.user.id, sourceCampus ?? nightCampus));
+    return ok(
+      await this.service.updateStaff(
+        id,
+        body,
+        req.user.id,
+        sourceCampus ?? nightCampus,
+      ),
+    );
   }
   @Delete('staff/:id') async deleteStaff(
     @Req() req: AuthRequest,
@@ -2438,9 +2468,13 @@ export class AdminController {
     const ctx = this.ctx(req);
     await this.rbac.assertCampusInScope(ctx, id);
     if (body.nightEnabled !== undefined && !ctx.super && !this.orgBounded(ctx))
-      throw new ForbiddenException('仅超管或本组织管理员可以开通或关闭夜宵服务');
+      throw new ForbiddenException(
+        '仅超管或本组织管理员可以开通或关闭夜宵服务',
+      );
     if (body.parcelEnabled !== undefined && !ctx.super && !this.orgBounded(ctx))
-      throw new ForbiddenException('仅超管或本组织管理员可以开通或关闭跑腿服务');
+      throw new ForbiddenException(
+        '仅超管或本组织管理员可以开通或关闭跑腿服务',
+      );
     // 校区级账号只能维护本校区基础档案。校区启停、组织归属、配送配置和
     // 楼长底薪仍由对应的组织/平台操作或专用配置接口负责。
     const campusProfileUpdate =
@@ -2801,9 +2835,15 @@ export class AdminController {
     @Query('pageSize') pageSize?: string,
     @Query('keyword') keyword?: string,
   ) {
+    const scopedCampus = await this.campusScope(req, campus);
+    if (!(keyword ?? '').trim()) {
+      return ok(
+        await this.service.auditLogsPage(scopedCampus, page, pageSize),
+      );
+    }
     return ok(
       paginate(
-        await this.service.auditLogs(await this.campusScope(req, campus)),
+        await this.service.auditLogs(scopedCampus),
         page,
         pageSize,
         keyword,
@@ -2882,7 +2922,12 @@ export class AdminController {
     const ctx = this.ctx(req);
     const account = await this.service.findAccount(ctx.accountId);
     if (!account) throw new ForbiddenException('账号不存在');
-    return ok(await this.rbac.buildMeResponse(account, req.query?.campus as string | undefined));
+    return ok(
+      await this.rbac.buildMeResponse(
+        account,
+        req.query?.campus as string | undefined,
+      ),
+    );
   }
   @Get('rbac/catalog')
   rbacCatalog() {

@@ -1,7 +1,6 @@
 import { ForbiddenException } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
-import { campusOrganizationId } from './organization';
+import { getCampusContext } from './campus-context';
 
 /**
  * IKKRMU（ADR-0001 多租户）：组织授权与校区功能开关——营销切片。
@@ -20,14 +19,6 @@ import { campusOrganizationId } from './organization';
 /** 能力标识（本切片仅 marketing；后续切片在此追加）。 */
 export type Capability = 'marketing';
 
-/** JSON 值 → 字符串数组白名单；形态不合法（非字符串数组）视同未配置。 */
-function allowlist(
-  value: Prisma.JsonValue | null | undefined,
-): string[] | null {
-  if (!Array.isArray(value)) return null;
-  return value.every((x) => typeof x === 'string') ? (value as string[]) : null;
-}
-
 /**
  * 营销能力开关（全链唯一入口）：
  * 组织 capabilities 不含 marketing 或校区 features 显式关 → false。
@@ -37,22 +28,7 @@ export async function marketingEnabled(
   campusId?: string | null,
 ): Promise<boolean> {
   if (!campusId) return true;
-  const organizationId = await campusOrganizationId(db, campusId);
-  if (!organizationId) return true;
-  const org = await db.organization.findUnique({
-    where: { id: organizationId },
-    select: { capabilities: true },
-  });
-  if (!org) return true;
-  const caps = allowlist(org.capabilities);
-  if (caps && !caps.includes('marketing')) return false; // 组织关：校区不可覆盖
-  const campus = await db.campus.findUnique({
-    where: { id: campusId },
-    select: { features: true },
-  });
-  const feats = allowlist(campus?.features);
-  if (feats && !feats.includes('marketing')) return false; // 校区显式关
-  return true;
+  return (await getCampusContext(db, campusId)).marketingEnabled;
 }
 
 /** 写端点前置校验：营销能力关闭 → 403「营销能力未开通」（admin 写端点用）。 */
