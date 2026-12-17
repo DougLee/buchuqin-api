@@ -13,7 +13,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { purchaseWindowStart } from '../common/purchase-window';
 import type { Banner, Order, Product, Promotion } from '@prisma/client';
-import { jsonRecord, jsonStr } from '../common/order-types';
+import { jsonStr } from '../common/order-types';
 import { createHash, randomUUID } from 'node:crypto';
 import { PrismaService } from '../database/prisma.service';
 import { parsePagination } from '../common/pagination';
@@ -34,12 +34,23 @@ import {
   buildOrderTimeline,
   DELIVERING_STATUSES,
   markTimelineStep,
-  restoreOrderFromRefund,
   statusPhase,
 } from '../common/order-state';
 import { advisoryLock } from '../common/db-lock';
 import { formatYuan } from '../common/money';
 import { beijingDate, beijingMinutes, hhmmToMinutes } from '../common/time';
+import {
+  BusinessMarketingService,
+  type WheelPrize,
+} from './services/business-marketing.service';
+import { BusinessAccountService } from './services/business-account.service';
+import {
+  BusinessRefundService,
+  REFUND_STATUS_TEXT,
+} from './services/business-refund.service';
+
+export type { WheelPrize };
+export { REFUND_STATUS_TEXT };
 
 /** @deprecated Seed/test compatibility only; production services use Prisma. */
 import {
@@ -50,35 +61,6 @@ import {
   UpdateAddressDto,
   UpdateCartDto,
 } from './dto';
-
-/* ---------- 抽奖大转盘（IKD6FA/FB/FC） ---------- */
-
-/** 8 奖位单项（LotteryWheel.prizes JSON 数组元素）。 */
-export interface WheelPrize {
-  /** coupon=平台券（自动入账）；partner=异业券（弹图文）；none=谢谢参与。 */
-  type: 'coupon' | 'partner' | 'none';
-  /** 转盘扇区主文案（如「5元券」「谢谢参与」）。 */
-  label: string;
-  /** type=coupon：Coupon.id，抽中自动入账；发完/过期自动降级谢谢参与。 */
-  couponId?: string;
-  /** type=partner：图文配置（图片必填，可带商家二维码供长按识别）。 */
-  bizTitle?: string;
-  bizImage?: string;
-  bizNote?: string;
-  /** 权重正整数（0=该位永不命中），不必凑 100。 */
-  weight: number;
-}
-
-const WHEEL_SLOTS = 8;
-
-function parsePrizes(raw: string): WheelPrize[] {
-  try {
-    const xs = JSON.parse(raw) as WheelPrize[];
-    return Array.isArray(xs) ? xs : [];
-  } catch {
-    return [];
-  }
-}
 
 export interface ProductSnapshot {
   id: string;
@@ -127,28 +109,30 @@ const json = (value: unknown) =>
   JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
 const number = (value: Prisma.Decimal | number) => Number(value);
 
-/** Refund 状态中文文案（IKHZKA；cancelled=用户撤销、failed=微信退款失败可重试）。 */
-export const REFUND_STATUS_TEXT: Record<string, string> = {
-  pending: '待审核',
-  approved: '已批准，退款中',
-  refunding: '退款处理中',
-  refunded: '已退款',
-  rejected: '已拒绝',
-  failed: '退款失败，可重试',
-  cancelled: '已撤销',
-};
-
 @Injectable()
 export class BusinessService {
   /** IKA0BI：赠券额度/模板异常只记日志，不阻断支付主流程 */
   private static readonly logger = new Logger(BusinessService.name);
+  private readonly marketingSvc: BusinessMarketingService;
+  private readonly accountSvc: BusinessAccountService;
+  private readonly refundSvc: BusinessRefundService;
   constructor(
     private readonly db: PrismaService,
     // 渠道推送（IK8W5M）：可选注入——测试直接 new BusinessService(db) 时不传，跳过推送。
     @Optional() private readonly push?: NotificationsService,
     // 小票打印（IKBT6N）：可选注入——出库自动出票，未注入/未配置时静默跳过。
     @Optional() private readonly printer?: PrinterService,
-  ) {}
+  ) {
+    this.marketingSvc = new BusinessMarketingService(db, {
+      validateQuote: (userId, campusId, dto) =>
+        this.validateQuote(userId, campusId, dto),
+      deliveryFeeFor: (campusId, mode) => this.deliveryFeeFor(campusId, mode),
+    });
+    this.accountSvc = new BusinessAccountService(db, {
+      getCampus: (campusId) => this.campus(campusId),
+    });
+    this.refundSvc = new BusinessRefundService(db);
+  }
   /** 金额单位:分（IK8W5K）。IK9SO6：生效值存 Campus 表（后台可配置），
    *  以下常量仅在 Campus 行缺失/字段为空时的兜底默认。 */
   static readonly DELIVERY_THRESHOLD_CENTS = 1000;
@@ -555,174 +539,19 @@ export class BusinessService {
       orderBy: { sort: 'asc' },
     });
   }
-  private couponView(coupon: {
-    id: string;
-    name: string;
-    // IKDCVO：kind/trigger/remark 见 schema 注释；expiresAt 可空=长期有效。
-    kind: string;
-    trigger: string;
-    remark: string;
-    amount: number;
-    threshold: number;
-    /** IKDEN2：null = 不限量 */
-    total: number | null;
-    claimed: number;
-    status: string;
-    expiresAt: Date | null;
-    /** 支付后推荐（道哥 2026-09-08）：支付成功页领券卡筛选用 */
-    featuredAfterPay: boolean;
-  }) {
-    return {
-      id: coupon.id,
-      name: coupon.name,
-      kind: coupon.kind,
-      trigger: coupon.trigger,
-      remark: coupon.remark,
-      amount: coupon.amount,
-      threshold: coupon.threshold,
-      total: coupon.total,
-      // IKDEN2：不限量券 remain=null（C 端/后台据此显示「不限量/充足」）
-      remain:
-        coupon.total === null
-          ? null
-          : Math.max(0, coupon.total - coupon.claimed),
-      status: coupon.status,
-      expiresAt: coupon.expiresAt ? coupon.expiresAt.toISOString() : null,
-      featuredAfterPay: coupon.featuredAfterPay,
-    };
+  coupons(userId: string, campusId: string) {
+    return this.marketingSvc.coupons(userId, campusId);
   }
-  async coupons(userId: string, campusId: string) {
-    // IKKRMU：营销关闭 → 领券中心可领列表置空（已持有券不受影响，静默降级）
-    const marketing = await marketingEnabled(this.db, campusId);
-    const [items, mine] = await Promise.all([
-      this.db.coupon.findMany({
-        // IKSW1F 券双向隔离（T52）：白天领券中心不下发夜宵券
-        where: { campusId, businessType: 'day' },
-        orderBy: { expiresAt: 'asc' },
-      }),
-      // IKRSIX #77：跨校区券直接不显示（此前仅下单时拦截，列表照显置灰误导）
-      this.db.userCoupon.findMany({
-        where: { userId, coupon: { campusId, businessType: 'day' } },
-        include: { coupon: true },
-        orderBy: { claimedAt: 'desc' },
-      }),
-    ]);
-    const now = new Date();
-    return {
-      // IKDCVO：公开可领列表只出 manual 券（lottery/signup 券靠发放入账）。
-      // IKKEWS：定向券不进公开列表；perUserLimit>1 时按「限领−已持有」允许多领。
-      claimable: marketing
-        ? items
-            .filter(
-              (c) =>
-                c.trigger === 'manual' &&
-                !c.targetedOnly &&
-                c.status === 'active' &&
-                (!c.expiresAt || c.expiresAt > now) &&
-                // IKDEN2：不限量券恒可领
-                (c.total === null || c.claimed < c.total) &&
-                // IKKEWS：0=不限领恒可领；>0 时按「限领−未使用持有」
-                ((c.perUserLimit ?? 1) === 0 ||
-                  mine.filter((x) => x.couponId === c.id && x.status !== 'used')
-                    .length < (c.perUserLimit ?? 1)),
-            )
-            .map((c) => this.couponView(c))
-        : [],
-      mine: mine.map((x) => ({
-        id: x.id,
-        couponId: x.couponId,
-        status: x.status,
-        claimedAt: x.claimedAt.toISOString(),
-        coupon: this.couponView(x.coupon),
-      })),
-    };
-  }
-  async claimCoupon(userId: string, couponId: string, campusId: string) {
-    // IKKRMU：营销关闭校区不开放手动领券（写侧拒绝；列表侧已置空）
-    if (!(await marketingEnabled(this.db, campusId)))
-      throw new ForbiddenException('营销能力未开通');
-    return this.db.$transaction(async (tx) => {
-      const coupon = await tx.coupon.findUnique({ where: { id: couponId } });
-      if (!coupon) throw new NotFoundException('优惠券不存在');
-      // 券跨校园隔离：只能领取本校发放的券。
-      if (coupon.campusId !== campusId)
-        throw new BadRequestException('该优惠券不属于当前校园');
-      // IKSW1F 券双向隔离（T52）：夜宵券只能走夜宵店领券入口
-      if (coupon.businessType === 'night')
-        throw new BadRequestException('该券仅限夜宵店使用，请在夜宵店领取');
-      if (coupon.status !== 'active')
-        throw new BadRequestException('优惠券暂不可领取');
-      // IKDCVO：lottery/signup/定向 券只走发放通道，不开放手动领取。
-      if (coupon.trigger !== 'manual' || coupon.targetedOnly)
-        throw new BadRequestException('该优惠券不支持手动领取');
-      if (coupon.expiresAt && coupon.expiresAt.getTime() <= Date.now())
-        throw new BadRequestException('优惠券已过期');
-      // IKKEWS：perUserLimit 限领（0=不限；1=默认同券一张；>1 多张）
-      const limit = coupon.perUserLimit ?? 1;
-      if (limit === 0) {
-        // 不限领：不受持有数约束（总量条件更新兜底并发）
-      } else {
-        const holdings = await tx.userCoupon.findMany({
-          where: { userId, couponId },
-        });
-        const holding = holdings.find((x) => x.status !== 'used');
-        if (holdings.length >= limit) {
-          // 达到限领：幂等返回已有记录（used 单独提示）。
-          if (holding) return holding;
-          throw new BadRequestException('该优惠券已使用');
-        }
-        if (holding) {
-          // 未达限领：幂等返回已有未使用记录（重复点击不重复入账）。
-          return holding;
-        }
-      }
-      // 并发不超发：条件更新占用名额，抢不到名额即已领完。
-      // IKDEN2：不限量券（total=null）不设 claimed 上限条件。
-      const won = await tx.coupon.updateMany({
-        where: {
-          id: couponId,
-          ...(coupon.total === null ? {} : { claimed: { lt: coupon.total } }),
-        },
-        data: { claimed: { increment: 1 }, issued: { increment: 1 } },
-      });
-      if (!won.count) throw new BadRequestException('优惠券已被领完');
-      return tx.userCoupon.create({
-        data: { userId, couponId, status: 'claimed' },
-      });
-    });
+  claimCoupon(userId: string, couponId: string, campusId: string) {
+    return this.marketingSvc.claimCoupon(userId, couponId, campusId);
   }
   /** 校验用于下单的 UserCoupon（couponId 语义为 UserCoupon id）。 */
-  private async validateUserCoupon(
+  private validateUserCoupon(
     userId: string,
     userCouponId: string,
     campusId: string,
   ) {
-    const record = await this.db.userCoupon.findUnique({
-      where: { id: userCouponId },
-      include: { coupon: true },
-    });
-    if (!record || record.userId !== userId)
-      throw new BadRequestException('优惠券不存在或无权使用');
-    // 券跨校园隔离：只能使用本校发放的券。
-    if (record.coupon.campusId !== campusId)
-      throw new BadRequestException('该优惠券不属于当前校园');
-    // IKSW1F 券双向隔离（T52）：白天订单不可使用夜宵券
-    if (record.coupon.businessType === 'night')
-      throw new BadRequestException('夜宵券仅限夜宵店订单使用');
-    if (!['claimed', 'released'].includes(record.status))
-      throw new BadRequestException('优惠券当前状态不可使用');
-    // IKA0BI：bonus 为 2 小时送达专属赠券模板状态——不进公开可领列表、
-    // 领取接口拒收，但已发放到账的券正常可用（active=常规券）。
-    // IKKEWS：券关闭（disabled）只停发放/领取，已领未到期的券继续可用（过期独立拦截）。
-    // IKDCVO：异业券只做到店展示，不参与下单抵扣。
-    if (record.coupon.kind === 'partner')
-      throw new BadRequestException('异业券请在到店时出示，不参与下单抵扣');
-    if (
-      record.coupon.expiresAt &&
-      record.coupon.expiresAt.getTime() <= Date.now()
-    )
-      throw new BadRequestException('优惠券已过期');
-    return record;
+    return this.marketingSvc.validateUserCoupon(userId, userCouponId, campusId);
   }
   /** 校区选项（IKAJT2 选校区流程）：仅开放中的普通校区，官方库伪校区
    *  （status=official）与总部仓（type=hq，IKFOPY）均排除。
@@ -2654,903 +2483,98 @@ export class BusinessService {
       .catch(() => undefined);
     return result.view;
   }
-  async addresses(userId: string, campusId: string) {
-    return this.db.address.findMany({
-      where: { userId, campusId },
-      orderBy: { isDefault: 'desc' },
-    });
+  addresses(userId: string, campusId: string) {
+    return this.accountSvc.addresses(userId, campusId);
   }
-  /** IKVDHS：按名字解析楼栋——创建/编辑地址共用，id 与名字必须同源。
-   *  查不到直接拒绝，不再把名字字符串当 buildingId 落库（隐形脏数据）。 */
-  private async resolveBuildingByName(campusId: string, name: string) {
-    const building = await this.db.building.findFirst({
-      where: { campusId, name },
-    });
-    if (!building) throw new BadRequestException('楼栋不存在，请重新选择');
-    return building;
+  addAddress(userId: string, campusId: string, dto: CreateAddressDto) {
+    return this.accountSvc.addAddress(userId, campusId, dto);
   }
-  async addAddress(userId: string, campusId: string, dto: CreateAddressDto) {
-    if (dto.isDefault)
-      await this.db.address.updateMany({
-        where: { userId, campusId },
-        data: { isDefault: false },
-      });
-    const campus = await this.campus(campusId);
-    const building = await this.resolveBuildingByName(
-      campusId,
-      dto.buildingName,
-    );
-    return this.db.address.create({
-      data: {
-        userId,
-        campusId,
-        campusName: campus.name,
-        buildingId: building.id,
-        ...dto,
-        isDefault: dto.isDefault ?? false,
-      },
-    });
-  }
-  async updateAddress(
+  updateAddress(
     userId: string,
     campusId: string,
     id: string,
     dto: UpdateAddressDto,
   ) {
-    const found = await this.db.address.findFirst({
-      where: { id, userId, campusId },
-    });
-    if (!found) throw new NotFoundException('地址不存在');
-    // IKVDHS：编辑换楼栋必须重绑 buildingId——此前只写名字快照，id 停在
-    // 原楼栋，夜宵店按 id 定楼即「显示东五、实指西5」。同名重存也重绑，
-    // 历史错位行重新保存一次即自愈。
-    if (dto.buildingName !== undefined) {
-      const building = await this.resolveBuildingByName(
-        campusId,
-        dto.buildingName,
-      );
-      return this.db.address.update({
-        where: { id },
-        data: { ...dto, buildingId: building.id },
-      });
-    }
-    return this.db.address.update({ where: { id }, data: dto });
+    return this.accountSvc.updateAddress(userId, campusId, id, dto);
   }
-  async deleteAddress(userId: string, campusId: string, id: string) {
-    const found = await this.db.address.findFirst({
-      where: { id, userId, campusId },
-    });
-    if (!found) throw new NotFoundException('地址不存在');
-    await this.db.$transaction(async (tx) => {
-      await tx.address.delete({ where: { id } });
-      if (found.isDefault) {
-        const next = await tx.address.findFirst({
-          where: { userId, campusId },
-          orderBy: { id: 'asc' },
-        });
-        if (next)
-          await tx.address.update({
-            where: { id: next.id },
-            data: { isDefault: true },
-          });
-      }
-    });
-    return { id, deleted: true };
+  deleteAddress(userId: string, campusId: string, id: string) {
+    return this.accountSvc.deleteAddress(userId, campusId, id);
   }
-  async setDefaultAddress(userId: string, campusId: string, id: string) {
-    const found = await this.db.address.findFirst({
-      where: { id, userId, campusId },
-    });
-    if (!found) throw new NotFoundException('地址不存在');
-    await this.db.$transaction([
-      this.db.address.updateMany({
-        where: { userId, campusId },
-        data: { isDefault: false },
-      }),
-      this.db.address.update({ where: { id }, data: { isDefault: true } }),
-    ]);
-    return { ...found, isDefault: true };
+  setDefaultAddress(userId: string, campusId: string, id: string) {
+    return this.accountSvc.setDefaultAddress(userId, campusId, id);
   }
-  async availableCoupons(
-    userId: string,
-    campusId: string,
-    dto: CreateOrderDto,
-  ) {
-    const { cart } = await this.validateQuote(userId, campusId, {
-      ...dto,
-      couponId: undefined,
-    });
-    // IKB3K1：券列表就标出「抵扣超过订单金额」的不可用券（口径同 checkout）
-    const fee = await this.deliveryFeeFor(campusId, dto.deliveryMode);
-    const rows = await this.db.userCoupon.findMany({
-      // 只看本校发放的金额券（跨校园券/异业券不参与下单，IKDCVO）。
-      where: {
-        userId,
-        status: { in: ['claimed', 'released'] },
-        coupon: { campusId, kind: 'platform', businessType: 'day' },
-      },
-      include: { coupon: true },
-      orderBy: { claimedAt: 'desc' },
-    });
-    const now = new Date();
-    return rows.map((row) => {
-      const amount = row.coupon.amount,
-        threshold = row.coupon.threshold;
-      let reason: string | undefined;
-      // IKKEWS：券关闭不再拦已领券使用，过期仍拦
-      if (row.coupon.expiresAt && row.coupon.expiresAt <= now)
-        reason = '优惠券已过期';
-      else if (cart.productAmount < threshold)
-        reason = `还差${formatYuan(threshold - cart.productAmount)}元可用`;
-      else if (amount > cart.productAmount + fee)
-        reason = '该单无法使用此优惠券';
-      return {
-        id: row.id,
-        couponId: row.couponId,
-        name: row.coupon.name,
-        remark: row.coupon.remark,
-        amount,
-        threshold,
-        status: row.status,
-        expiresAt: row.coupon.expiresAt
-          ? row.coupon.expiresAt.toISOString()
-          : null,
-        available: !reason,
-        unavailableReason: reason,
-      };
-    });
+  availableCoupons(userId: string, campusId: string, dto: CreateOrderDto) {
+    return this.marketingSvc.availableCoupons(userId, campusId, dto);
   }
-  /** 退款金额（IKHZKA）：实付 − 配送费（配送费不退），券抵扣全部算商品侧；负数钳 0。 */
-  private refundAmountFor(order: {
-    payableAmount: number;
-    deliveryFee: number;
-  }) {
-    const payable = Number(order.payableAmount),
-      fee = Number(order.deliveryFee);
-    return Math.max(0, Math.min(payable - fee, payable));
+  createAfterSales(userId: string, orderId: string, dto: CreateAfterSalesDto) {
+    return this.refundSvc.createAfterSales(userId, orderId, dto);
   }
-
-  /** 退款记录 C 端视图：金额 number 化、日期 ISO、图片还原数组、商品行。 */
-  private refundView(record: {
-    id: string;
-    orderId: string;
-    source: string;
-    type: string | null;
-    description: string;
-    images: unknown;
-    amount: number;
-    reason: string;
-    status: string;
-    auditRemark: string;
-    wxRefundId: string | null;
-    refundedAt?: Date | null;
-    createdAt: Date;
-    updatedAt: Date;
-    items?: Array<{
-      id: string;
-      productId: string;
-      productName: string;
-      unitPrice: number;
-      quantity: number;
-      amount: number;
-    }>;
-  }) {
-    return {
-      id: record.id,
-      orderId: record.orderId,
-      source: record.source,
-      type: record.type,
-      description: record.description,
-      images: (record.images as string[] | null) ?? [],
-      amount: Number(record.amount),
-      reason: record.reason,
-      status: record.status,
-      statusText: REFUND_STATUS_TEXT[record.status] ?? record.status,
-      auditRemark: record.auditRemark,
-      wxRefundId: record.wxRefundId,
-      refundedAt: record.refundedAt?.toISOString() ?? null,
-      /** v2 部分退款：商品行（整单退为空数组） */
-      items: (record.items ?? []).map((i) => ({
-        id: i.id,
-        productId: i.productId,
-        productName: i.productName,
-        unitPrice: Number(i.unitPrice),
-        quantity: i.quantity,
-        amount: Number(i.amount),
-      })),
-      createdAt: record.createdAt.toISOString(),
-      updatedAt: record.updatedAt.toISOString(),
-    };
+  parseRefundItems(order: { items: unknown }, productIds: string[]) {
+    return this.refundSvc.parseRefundItems(order, productIds);
   }
-
-  /** 售后申请（IKHZKA v2：productIds 勾选=部分退款，缺省=整单退）。 */
-  async createAfterSales(
-    userId: string,
-    orderId: string,
-    dto: CreateAfterSalesDto,
-  ) {
-    const order = await this.db.order.findFirst({
-      where: { id: orderId, userId },
-    });
-    if (!order) throw new NotFoundException('订单不存在');
-    // delivered（已送达待确认）即可申请售后，不必等用户确认收货。
-    if (!['delivered', 'completed'].includes(order.status))
-      throw new BadRequestException('订单送达后才能申请售后');
-    // 送达时间回退链（2026-10-24 道哥实锤补录单 bug）：送达凭证时间 →
-    // timeline 末节点时间 → paidAt。补录送达（改状态弹窗）的单可能两个
-    // 来源都没有——无楼长链 timeline 无 last-mile 节点，markTimelineStep
-    // 找不到节点不写时间——此前误入「超 24h」拒绝分支，补录单永远申请不了
-    // 售后。回退 paidAt：补录单窗口从支付时刻起算 24h（Order 表无 updatedAt）。
-    const pkg = jsonRecord(order.package);
-    const proof = jsonRecord(pkg.proof);
-    const timeline = order.timeline as unknown as TimelineStep[];
-    const deliveredTimeStr = jsonStr(proof.time ?? timeline.at(-1)?.time);
-    const deliveredAt = deliveredTimeStr
-      ? new Date(deliveredTimeStr)
-      : order.paidAt;
-    if (
-      !deliveredAt ||
-      Date.now() - deliveredAt.getTime() > 24 * 60 * 60 * 1000
-    )
-      throw new BadRequestException('已超过送达后 24 小时售后期限');
-    // v2 部分退款：按商品行快照解析勾选行（金额=行原价小计，Q3 定稿 B——审核可改）
-    const items = this.parseRefundItems(order, dto.productIds ?? []);
-    return this.createRefund(order, {
-      source: 'after-sale',
-      type: dto.type,
-      description: dto.description,
-      images: json(dto.images),
-      reason: '',
-      statusText: '售后审核中',
-      items,
-    });
-  }
-
-  /**
-   * 解析勾选商品行（IKHZKA v2）：productId 匹配订单 items 快照，
-   * 金额=行原价小计（price×quantity）。空勾选=整单退（items 空）。
-   */
-  /** 行解析（供客服通道复用）：productId 匹配订单快照行，金额=行原价小计。 */
-  parseRefundItems(
-    order: { items: unknown },
-    productIds: string[],
-  ): Array<{
-    productId: string;
-    productName: string;
-    unitPrice: number;
-    quantity: number;
-    amount: number;
-  }> {
-    if (!productIds.length) return [];
-    const lines =
-      (order.items as Array<{
-        product?: { id?: string; name?: string; price?: number };
-        quantity: number;
-      }>) ?? [];
-    const picked: Array<{
-      productId: string;
-      productName: string;
-      unitPrice: number;
-      quantity: number;
-      amount: number;
-    }> = [];
-    for (const pid of productIds) {
-      const line = lines.find((l) => l.product?.id === pid);
-      if (!line?.product) throw new BadRequestException('退款商品与订单不符');
-      if (picked.some((p) => p.productId === pid))
-        throw new BadRequestException('退款商品重复');
-      picked.push({
-        productId: pid,
-        productName: line.product.name ?? '商品',
-        unitPrice: Number(line.product.price ?? 0),
-        quantity: line.quantity,
-        amount: Math.round(Number(line.product.price ?? 0) * line.quantity),
-      });
-    }
-    return picked;
-  }
-
-  /**
-   * 创建退款申请（v2 重构）：一单可多条（orderId 唯一约束已解除）——
-   * 存在 pending 申请时拦截；拒绝/撤销的旧申请保留历史，重新申请新建一条。
-   */
-  private async createRefund(
-    order: {
-      id: string;
-      userId: string;
-      status: string;
-      payableAmount: number;
-      deliveryFee: number;
-    },
-    input: {
-      source: 'after-sale' | 'pre-delivery';
-      type: string | null;
-      description: string;
-      images: Prisma.InputJsonValue;
-      reason: string;
-      statusText: string;
-      items: Array<{
-        productId: string;
-        productName: string;
-        unitPrice: number;
-        quantity: number;
-        amount: number;
-      }>;
-    },
-  ) {
-    const amount = input.items.length
-      ? input.items.reduce((s, i) => s + i.amount, 0)
-      : this.refundAmountFor(order);
-    if (amount < 1)
-      throw new BadRequestException('可退金额不足 0.01 元，无法提交退款');
-    const record = await this.db.$transaction(async (tx) => {
-      // 先条件锁定订单：同一订单并发申请只有一笔能从原状态
-      // 进入 after-sales；退款创建失败则整个事务回滚。
-      const locked = await tx.order.updateMany({
-        where: { id: order.id, status: order.status },
-        data: { status: 'after-sales', statusText: input.statusText },
-      });
-      if (!locked.count)
-        throw new BadRequestException('该订单已有退款申请或状态已变化');
-      const reserved = await tx.refund.aggregate({
-        where: {
-          orderId: order.id,
-          status: { in: ['pending', 'approved', 'refunding', 'refunded'] },
-        },
-        _sum: { amount: true },
-      });
-      const available =
-        this.refundAmountFor(order) - Number(reserved._sum.amount ?? 0);
-      if (amount > available)
-        throw new BadRequestException(
-          `超出可退上限：本单最多还可退 ¥${formatYuan(Math.max(0, available))}`,
-        );
-      const created = await tx.refund.create({
-        data: {
-          userId: order.userId,
-          orderId: order.id,
-          source: input.source,
-          type: input.type,
-          description: input.description,
-          images: input.images,
-          reason: input.reason,
-          amount,
-          beforeStatus: order.status,
-          status: 'pending',
-          ...(input.items.length
-            ? {
-                items: {
-                  create: input.items.map((i) => ({
-                    productId: i.productId,
-                    productName: i.productName,
-                    unitPrice: i.unitPrice,
-                    quantity: i.quantity,
-                    amount: i.amount,
-                  })),
-                },
-              }
-            : {}),
-        },
-        include: { items: true },
-      });
-      return created;
-    });
-    return this.refundView(record);
-  }
-
-  /**
-   * 未发货退款（IKHZKA）：已支付未出库（paid）可申请，人工审核通过后原路退回。
-   * 出库即不可申请（货已离仓），引导联系客服。
-   */
-  async applyPreDeliveryRefund(
+  applyPreDeliveryRefund(
     userId: string,
     orderId: string,
     dto: ApplyPreDeliveryRefundDto,
   ) {
-    const order = await this.db.order.findFirst({
-      where: { id: orderId, userId },
-    });
-    if (!order) throw new NotFoundException('订单不存在');
-    if (order.status === 'after-sales')
-      throw new BadRequestException('该订单已有退款申请在审核中');
-    if (order.status !== 'paid')
-      throw new BadRequestException('订单已出库，无法申请退款，请联系客服处理');
-    const reason = (dto.reason ?? '').trim();
-    if (!reason)
-      // DTO MinLength 拦不住纯空白；服务端兜底（道哥 2026-09-23：原因必填）
-      throw new BadRequestException('请填写退款原因');
-    return this.createRefund(order, {
-      source: 'pre-delivery',
-      type: null,
-      description: '',
-      images: json([]),
-      reason: reason.slice(0, 120),
-      statusText: '退款审核中',
-      items: [], // 悔单维持整单退（IKHZKA v2 定稿）
-    });
+    return this.refundSvc.applyPreDeliveryRefund(userId, orderId, dto);
   }
-  async afterSales(userId: string) {
-    const items = await this.db.afterSale.findMany({
-      where: { userId },
-      orderBy: { createdAt: 'desc' },
-    });
-    return items.map((i) => ({
-      ...i,
-      images: i.images as string[],
-      createdAt: i.createdAt.toISOString(),
-    }));
+  afterSales(userId: string) {
+    return this.refundSvc.afterSales(userId);
   }
-  async afterSale(userId: string, id: string) {
-    const item = await this.db.afterSale.findFirst({ where: { id, userId } });
-    if (!item) throw new NotFoundException('售后单不存在');
-    return {
-      ...item,
-      images: item.images as string[],
-      createdAt: item.createdAt.toISOString(),
-    };
+  afterSale(userId: string, id: string) {
+    return this.refundSvc.afterSale(userId, id);
   }
-  async cancelAfterSale(userId: string, id: string) {
-    // IKHZKA：新申请走 Refund 表——撤销同时把订单回滚到申请前状态
-    const refund = await this.db.refund.findFirst({ where: { id, userId } });
-    if (refund) {
-      if (refund.status !== 'pending')
-        throw new BadRequestException('当前退款申请状态不可撤销');
-      return this.db.$transaction(async (tx) => {
-        const changed = await tx.refund.updateMany({
-          where: { id, userId, status: 'pending' },
-          data: { status: 'cancelled' },
-        });
-        if (!changed.count)
-          throw new BadRequestException('退款状态已变化，请刷新');
-        const record = await tx.refund.findUniqueOrThrow({ where: { id } });
-        await restoreOrderFromRefund(tx, record.orderId, record.beforeStatus);
-        return this.refundView(record);
-      });
-    }
-    // 遗留 AfterSale 只读兼容历史查询；新状态变更必须只写 Refund。
-    const item = await this.db.afterSale.findFirst({ where: { id, userId } });
-    if (!item) throw new NotFoundException('售后单不存在');
-    throw new BadRequestException('历史售后记录仅供查看，无法修改');
+  cancelAfterSale(userId: string, id: string) {
+    return this.refundSvc.cancelAfterSale(userId, id);
   }
-  async refunds(userId: string) {
-    const items = await this.db.refund.findMany({
-      where: { userId },
-      orderBy: { createdAt: 'desc' },
-      include: { items: true },
-    });
-    return items.map((i) => this.refundView(i));
+  refunds(userId: string) {
+    return this.refundSvc.refunds(userId);
   }
-  async refund(userId: string, id: string) {
-    const item = await this.db.refund.findFirst({
-      where: { id, userId },
-      include: { items: true },
-    });
-    if (!item) throw new NotFoundException('退款记录不存在');
-    return this.refundView(item);
+  refund(userId: string, id: string) {
+    return this.refundSvc.refund(userId, id);
   }
-  private notificationChannel(value?: string): 'day' | 'night' | 'parcel' {
-    if (value === undefined || value === '') return 'day';
-    if (value !== 'day' && value !== 'night' && value !== 'parcel')
-      throw new BadRequestException('业务类型不正确');
-    return value;
+  notifications(userId: string, businessType?: string) {
+    return this.accountSvc.notifications(userId, businessType);
   }
-  async notifications(userId: string, businessType?: string) {
-    const items = await this.db.notification.findMany({
-      where: { userId, businessType: this.notificationChannel(businessType) },
-      orderBy: { createdAt: 'desc' },
-    });
-    return items.map((i) => ({ ...i, createdAt: i.createdAt.toISOString() }));
-  }
-  async notificationsPage(
+  notificationsPage(
     userId: string,
     businessType?: string,
     page?: string,
     pageSize?: string,
   ) {
-    const { page: p, pageSize: size } = parsePagination(page, pageSize);
-    const where = {
+    return this.accountSvc.notificationsPage(
       userId,
-      businessType: this.notificationChannel(businessType),
-    };
-    const [items, total] = await Promise.all([
-      this.db.notification.findMany({
-        where,
-        orderBy: { createdAt: 'desc' },
-        skip: (p - 1) * size,
-        take: size,
-      }),
-      this.db.notification.count({ where }),
-    ]);
-    return {
-      items: items.map((i) => ({ ...i, createdAt: i.createdAt.toISOString() })),
-      page: p,
-      pageSize: size,
-      total,
-    };
-  }
-  async readNotification(userId: string, id: string) {
-    const item = await this.db.notification.findFirst({
-      where: { id, userId },
-    });
-    if (!item) throw new NotFoundException('消息不存在');
-    return this.db.notification.update({ where: { id }, data: { read: true } });
-  }
-  async readAllNotifications(
-    userId: string,
-    type?: string,
-    businessType?: string,
-  ) {
-    await this.db.notification.updateMany({
-      where: {
-        userId,
-        businessType: this.notificationChannel(businessType),
-        ...(type ? { type } : {}),
-      },
-      data: { read: true },
-    });
-    return this.unreadNotificationCount(userId, businessType);
-  }
-  async unreadNotificationCount(userId: string, businessType?: string) {
-    const rows = await this.db.notification.groupBy({
-      by: ['type'],
-      where: {
-        userId,
-        businessType: this.notificationChannel(businessType),
-        read: false,
-      },
-      _count: { _all: true },
-    });
-    return {
-      total: rows.reduce((n, r) => n + r._count._all, 0),
-      byType: Object.fromEntries(rows.map((r) => [r.type, r._count._all])),
-    };
-  }
-  /**
-   * 进群二维码（IKAJSZ）：三级回落——默认地址的楼栋群 → 校级大群 → null。
-   * Address 无 createdAt，默认地址按 isDefault 优先取。
-   */
-  async wechatGroup(userId: string, buildingIdOverride?: string) {
-    const user = await this.db.user.findUnique({
-      where: { id: userId },
-      select: { campusId: true },
-    });
-    if (!user) return null;
-    // 道哥 2026-09-09：群码跟随「当前收货地址」——前端显式传 buildingId
-    // （selectedAddressId 对应地址）优先；缺省回退默认地址原逻辑。
-    const address = buildingIdOverride
-      ? { buildingId: buildingIdOverride }
-      : await this.db.address.findFirst({
-          where: { userId },
-          orderBy: { isDefault: 'desc' },
-        });
-    const group = address
-      ? await this.db.wechatGroup.findUnique({
-          where: {
-            campusId_buildingId: {
-              campusId: user.campusId,
-              buildingId: address.buildingId,
-            },
-          },
-        })
-      : null;
-    const resolved =
-      group ??
-      (await this.db.wechatGroup.findUnique({
-        where: {
-          campusId_buildingId: { campusId: user.campusId, buildingId: '' },
-        },
-      }));
-    if (!resolved) return null;
-    return {
-      image: resolved.image,
-      // scope 供前端展示「楼栋群/校园群」标签
-      scope: resolved.buildingId ? 'building' : 'campus',
-    };
-  }
-
-  /**
-   * 转盘信息（IKD6FB）：首页入口与转盘页共用。
-   * 未配置/未开启 → active=false（前端隐藏入口）；奖位不下发权重，
-   * 概率只存在于服务端。drawnToday 供转盘页置灰中心钮。
-   */
-  async wheel(userId: string, campusId: string) {
-    // IKKRMU：营销关闭 → 转盘整体关闭（active=false 前端隐藏入口，静默降级）
-    if (!(await marketingEnabled(this.db, campusId)))
-      return { active: false, prizes: [], drawnToday: false };
-    const row = await this.db.lotteryWheel.findUnique({
-      where: { campusId },
-    });
-    const prizes = row?.active ? parsePrizes(row.prizes) : [];
-    const today = beijingDate();
-    const drawn = await this.db.lotteryDraw.findUnique({
-      where: { userId_drawDate: { userId, drawDate: today } },
-    });
-    return {
-      active: prizes.length === WHEEL_SLOTS,
-      prizes: prizes.map((p) => ({
-        type: p.type,
-        label: p.label,
-        bizTitle: p.bizTitle ?? '',
-        bizImage: p.bizImage ?? '',
-        bizNote: p.bizNote ?? '',
-      })),
-      drawnToday: Boolean(drawn),
-    };
-  }
-
-  /**
-   * 抽奖（IKD6FB）：权重随机（与历史无关），事务内「占限抽数 + 发券」。
-   * 平台券发完/过期/停用 → 该次自动降级谢谢参与（grilling 拍板：绝不超发）。
-   * 并发双击靠 LotteryDraw(userId, drawDate) 唯一键兜底。
-   */
-  async drawWheel(userId: string, campusId: string) {
-    // IKKRMU：营销关闭 → 抽奖入口拒绝（读侧 wheel 已隐藏，防直调）
-    if (!(await marketingEnabled(this.db, campusId)))
-      throw new BadRequestException('抽奖活动未开启');
-    const wheel = await this.db.lotteryWheel.findUnique({
-      where: { campusId },
-    });
-    if (!wheel || !wheel.active)
-      throw new BadRequestException('抽奖活动未开启');
-    const prizes = parsePrizes(wheel.prizes);
-    if (prizes.length !== WHEEL_SLOTS)
-      throw new BadRequestException('转盘配置不完整');
-
-    const today = beijingDate();
-    const hit = this.pickPrize(prizes);
-    if (!hit) throw new BadRequestException('转盘配置不完整');
-    try {
-      return await this.db.$transaction(async (tx) => {
-        // 先占限抽数：并发第二笔在此撞唯一键 → 视为今日已抽。
-        const draw = await tx.lotteryDraw.create({
-          data: {
-            userId,
-            wheelId: wheel.id,
-            drawDate: today,
-            prizeIndex: hit.index,
-            prizeType: hit.prize.type,
-          },
-        });
-        let userCouponId: string | null = null;
-        let prizeType = hit.prize.type;
-        let couponLabel = '';
-        let couponRemark = '';
-        if (hit.prize.type === 'coupon') {
-          const issued = await this.issueWheelCoupon(
-            tx,
-            userId,
-            campusId,
-            hit.prize.couponId,
-          );
-          if (issued) {
-            userCouponId = issued.id;
-            couponRemark = issued.remark;
-          } else {
-            // 券发完/过期/停用：降级谢谢参与并落库真实结果。
-            prizeType = 'none';
-            await tx.lotteryDraw.update({
-              where: { id: draw.id },
-              data: { prizeType },
-            });
-          }
-        } else if (hit.prize.type === 'partner' && hit.prize.couponId) {
-          // IKDCVO：partner 行配了异业券 → 抽中发券入账（我的优惠券可见，
-          // 暂不核销）；发不出去回落旧图文展示——异业券无资金成本不降谢谢参与。
-          const issued = await this.issueWheelCoupon(
-            tx,
-            userId,
-            campusId,
-            hit.prize.couponId,
-          );
-          if (issued) {
-            userCouponId = issued.id;
-            couponLabel = issued.name;
-            couponRemark = issued.remark;
-          }
-        }
-        return {
-          index: hit.index,
-          type: prizeType,
-          userCouponId,
-          prize: {
-            type: prizeType,
-            label: prizeType === 'none' ? '谢谢参与' : hit.prize.label,
-            // 发成异业券时优先展示券信息；存量无 couponId 保留旧图文。
-            bizTitle:
-              prizeType === 'partner'
-                ? couponLabel || (hit.prize.bizTitle ?? '')
-                : '',
-            bizImage:
-              prizeType === 'partner' && !userCouponId
-                ? (hit.prize.bizImage ?? '')
-                : '',
-            bizNote:
-              prizeType === 'partner'
-                ? couponRemark || (hit.prize.bizNote ?? '')
-                : '',
-          },
-        };
-      });
-    } catch (e) {
-      if (
-        e instanceof Prisma.PrismaClientKnownRequestError &&
-        e.code === 'P2002'
-      )
-        throw new BadRequestException('今日已抽过，明天再来');
-      throw e;
-    }
-  }
-
-  /** 权重随机：weight=0 的奖位不参与；全 0 兜底返回 null → 外层报配置错误。 */
-  private pickPrize(
-    prizes: WheelPrize[],
-  ): { index: number; prize: WheelPrize } | null {
-    const pool = prizes
-      .map((prize, index) => ({ prize, index }))
-      .filter((x) => x.prize.weight > 0);
-    const total = pool.reduce((s, x) => s + x.prize.weight, 0);
-    if (!total) return null;
-    let roll = Math.random() * total;
-    for (const x of pool) {
-      roll -= x.prize.weight;
-      if (roll < 0) return x;
-    }
-    return pool[pool.length - 1];
-  }
-
-  /**
-   * IKDCVO 统一发券内核（事务内调用）：占名额条件更新防超发 +
-   * 幂等查重（status≠used 持有中不重发不占名额；opts.repeat=true 跳过——
-   * 转盘每日可重复中同款）。券不存在/停用/过期/已领完返回 null 不抛错，
-   * 调用方自行降级。campusId 校验留给调用方（报错文案各不相同）。
-   */
-  private async grantCouponInner(
-    tx: Prisma.TransactionClient,
-    userId: string,
-    couponId: string,
-    opts?: { repeat?: boolean },
-  ): Promise<{
-    id: string;
-    name: string;
-    remark: string;
-    existing?: boolean;
-  } | null> {
-    const coupon = await tx.coupon.findUnique({ where: { id: couponId } });
-    if (!coupon || coupon.status !== 'active') return null;
-    if (coupon.expiresAt && coupon.expiresAt.getTime() <= Date.now())
-      return null;
-    if (!opts?.repeat) {
-      // IKSN19（道哥 2026-11-03 定稿）：signup 券「同券终身一次」——历史
-      // 持有含 used 也算数，堵「券用掉后切换往返重领」的薅口子（原幂等
-      // 只查未使用防不住 used）；切换补发（switchUserCampus）与注册发放
-      // 共用本规则。粒度按券不按校区：同校区多张 signup 券并存发放的
-      // 运营能力保持不变。抽奖券走 repeat 模式、手动领取走 claimCoupon
-      // 路径，均不受影响。
-      const holding = await tx.userCoupon.findFirst({
-        where: {
-          userId,
-          couponId,
-          ...(coupon.trigger === 'signup' ? {} : { status: { not: 'used' } }),
-        },
-      });
-      // 幂等命中：返回已有持有记录并带 existing 标记（不计新增发放）。
-      if (holding)
-        return {
-          id: holding.id,
-          name: coupon.name,
-          remark: coupon.remark,
-          existing: true,
-        };
-    }
-    const won = await tx.coupon.updateMany({
-      // IKDEN2：不限量券（total=null）不设 claimed 上限条件
-      where: {
-        id: couponId,
-        ...(coupon.total === null ? {} : { claimed: { lt: coupon.total } }),
-      },
-      data: { claimed: { increment: 1 }, issued: { increment: 1 } },
-    });
-    if (!won.count) return null;
-    const uc = await tx.userCoupon.create({
-      data: { userId, couponId, status: 'claimed' },
-    });
-    return { id: uc.id, name: coupon.name, remark: coupon.remark };
-  }
-
-  /** 发券外壳版（注册 hook 等非事务场景用）。 */
-  private grantCoupon(userId: string, couponId: string) {
-    return this.db.$transaction((tx) =>
-      this.grantCouponInner(tx, userId, couponId),
+      businessType,
+      page,
+      pageSize,
     );
   }
-
-  /**
-   * IKDCVO 注册发券：发本校区 trigger=signup 且在架/未过期的券（通常一张
-   * 新人红包券）。幂等——已持有不重发；整批逐张尽力发，单张失败不影响其余。
-   */
-  async grantSignupCoupons(userId: string, campusId: string) {
-    // IKKRMU：营销关闭校区注册不发新人券（静默降级 granted=0，登录不受阻）
-    if (!(await marketingEnabled(this.db, campusId))) return { granted: 0 };
-    const candidates = await this.db.coupon.findMany({
-      where: {
-        campusId,
-        trigger: 'signup',
-        status: 'active',
-        OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
-      },
-    });
-    let granted = 0;
-    for (const c of candidates) {
-      const issued = await this.grantCoupon(userId, c.id);
-      if (issued && !issued.existing) granted += 1;
-      else if (!issued)
-        // IKSN19：额度发完（updateMany 不命中）此前同样静默，运营对
-        // 「券配置着但发不出」无感知（2026-11-03 湖工大 1000 张发完实锤）
-        BusinessService.logger.warn(
-          `signup coupon grant skipped: coupon exhausted campus=${campusId} coupon=${c.id} userId=${userId}`,
-        );
-    }
-    // IKRSIX #74：无候选券（未配置 signup 券/全部停用过期）此前完全静默，
-    // 配置缺口长期无感知（2026-10-30 对账实锤：生物工程学院漏发即此因）——
-    // 留 warn 便于从日志发现「校区忘了配新人券」
-    if (!candidates.length)
-      BusinessService.logger.warn(
-        `signup coupon grant skipped: no active signup coupon for campus=${campusId} userId=${userId}`,
-      );
-    return { granted };
+  readNotification(userId: string, id: string) {
+    return this.accountSvc.readNotification(userId, id);
   }
-
-  /**
-   * 抽奖发券：走 grantCouponInner 的 repeat 模式（每日可重复中同款），
-   * 外加跨校园校验；发不出一律返回 null → 调用方降级。
-   */
-  private async issueWheelCoupon(
-    tx: Prisma.TransactionClient,
-    userId: string,
-    campusId: string,
-    couponId?: string,
-  ): Promise<{ id: string; name: string; remark: string } | null> {
-    if (!couponId) return null;
-    const coupon = await tx.coupon.findUnique({
-      where: { id: couponId },
-      select: { campusId: true },
-    });
-    if (!coupon || coupon.campusId !== campusId) return null;
-    return this.grantCouponInner(tx, userId, couponId, { repeat: true });
+  readAllNotifications(userId: string, type?: string, businessType?: string) {
+    return this.accountSvc.readAllNotifications(userId, type, businessType);
   }
-
-  /* ---------- 楼长招募（IKEAGE，2026-09-09）：C 端报名，一人一条在途 ---------- */
-  /** 我的报名（最新一条，任意状态）：C 端报名页即进度页；approved 附工号 */
-  async recruitApplication(userId: string) {
-    const app = await this.db.recruitingApplication.findFirst({
-      where: { userId },
-      orderBy: { createdAt: 'desc' },
-    });
-    if (!app) return null;
-    let staffNo = '';
-    if (app.status === 'approved' && app.staffId) {
-      const staff = await this.db.staff.findUnique({
-        where: { id: app.staffId },
-        select: { staffNo: true },
-      });
-      staffNo = staff?.staffNo ?? '';
-    }
-    // RBAC V1（2026-09-19 goal）：后台补录的证件与运营备注不回 C 端——
-    // 候选人只需进度（状态/拒绝原因/工号），身份证照片更是私有附件
-    const {
-      idCardNo: _idCardNo,
-      idCardImages: _idCardImages,
-      staffRemark: _staffRemark,
-      ...safe
-    } = app;
-    void _idCardNo;
-    void _idCardImages;
-    void _staffRemark;
-    return { ...safe, staffNo };
+  unreadNotificationCount(userId: string, businessType?: string) {
+    return this.accountSvc.unreadNotificationCount(userId, businessType);
   }
-
-  /** 报名：在途（待联系/面试中/已通过）拦截；校区开放中；楼栋属该校区 */
-  async recruitApply(
+  wechatGroup(userId: string, buildingIdOverride?: string) {
+    return this.marketingSvc.wechatGroup(userId, buildingIdOverride);
+  }
+  wheel(userId: string, campusId: string) {
+    return this.marketingSvc.wheel(userId, campusId);
+  }
+  drawWheel(userId: string, campusId: string) {
+    return this.marketingSvc.drawWheel(userId, campusId);
+  }
+  grantSignupCoupons(userId: string, campusId: string) {
+    return this.marketingSvc.grantSignupCoupons(userId, campusId);
+  }
+  recruitApplication(userId: string) {
+    return this.accountSvc.recruitApplication(userId);
+  }
+  recruitApply(
     userId: string,
     body: {
       campusId: string;
@@ -3560,45 +2584,9 @@ export class BusinessService {
       note?: string;
     },
   ) {
-    const active = await this.db.recruitingApplication.findFirst({
-      where: {
-        userId,
-        status: { in: ['pending', 'interviewing', 'approved'] },
-      },
-      select: { status: true },
-    });
-    if (active)
-      throw new BadRequestException(
-        active.status === 'approved'
-          ? '你已是楼长，无需重复报名'
-          : '已有报名在审核中，请耐心等待',
-      );
-    const campus = await this.db.campus.findFirst({
-      where: { id: body.campusId, status: 'active' },
-    });
-    if (!campus) throw new BadRequestException('校区不存在或未开放');
-    const building = await this.db.building.findFirst({
-      where: { id: body.buildingId, campusId: body.campusId, status: 'active' },
-    });
-    if (!building) throw new BadRequestException('楼栋不存在，请重新选择');
-    const name = body.name?.trim() ?? '';
-    const phone = body.phone?.trim() ?? '';
-    if (!name) throw new BadRequestException('请填写姓名');
-    return this.db.recruitingApplication.create({
-      data: {
-        userId,
-        campusId: body.campusId,
-        buildingId: building.id,
-        buildingName: building.name,
-        name,
-        phone,
-        note: (body.note ?? '').trim().slice(0, 200),
-      },
-    });
+    return this.accountSvc.recruitApply(userId, body);
   }
-
-  /** 审核前修改报名（IKEAGE）：仅 pending/interviewing 可改；校验同新建 */
-  async recruitUpdate(
+  recruitUpdate(
     userId: string,
     body: {
       campusId: string;
@@ -3608,32 +2596,6 @@ export class BusinessService {
       note?: string;
     },
   ) {
-    const app = await this.db.recruitingApplication.findFirst({
-      where: { userId },
-      orderBy: { createdAt: 'desc' },
-    });
-    if (!app || !['pending', 'interviewing'].includes(app.status))
-      throw new BadRequestException('当前状态不可修改报名信息');
-    const campus = await this.db.campus.findFirst({
-      where: { id: body.campusId, status: 'active' },
-    });
-    if (!campus) throw new BadRequestException('校区不存在或未开放');
-    const building = await this.db.building.findFirst({
-      where: { id: body.buildingId, campusId: body.campusId, status: 'active' },
-    });
-    if (!building) throw new BadRequestException('楼栋不存在，请重新选择');
-    const name = body.name?.trim() ?? '';
-    if (!name) throw new BadRequestException('请填写姓名');
-    return this.db.recruitingApplication.update({
-      where: { id: app.id },
-      data: {
-        campusId: body.campusId,
-        buildingId: building.id,
-        buildingName: building.name,
-        name,
-        phone: body.phone?.trim() ?? app.phone,
-        note: (body.note ?? '').trim().slice(0, 200),
-      },
-    });
+    return this.accountSvc.recruitUpdate(userId, body);
   }
 }

@@ -1,27 +1,14 @@
-import {
-  nightAccess,
-  assertNightEnabled,
-  closeNightStores,
-} from '../common/night-access';
-import { syncParcelPlatformEnabled } from '../common/parcel-access';
-import {
-  invalidateCampusContext,
-  invalidateOrganizationContext,
-} from '../common/campus-context';
 import { RbacService } from './rbac/rbac.service';
 import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
-  HttpException,
   Injectable,
   Logger,
   NotFoundException,
   Optional,
-  ServiceUnavailableException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { hash } from 'bcryptjs';
 import ExcelJS from 'exceljs';
 import { PrismaService } from '../database/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -31,21 +18,15 @@ import {
 } from '../printer/printer.service';
 import {
   jsonNonEmptyStr,
-  jsonRecord,
   jsonStr,
   type OrderPackageSnapshot,
 } from '../common/order-types';
 import { BusinessService } from '../business/business.service';
 import { perRetailUnitCostFen } from '../common/product-units';
-import { paginate, parsePagination } from '../common/pagination';
+import { parsePagination } from '../common/pagination';
 import { maskIdCard } from '../common/sensitive';
-import { presignCosUrl } from '../files/cos-presign';
 import { CommissionService } from '../commission/commission.service';
-import { REFUND_STATUS_TEXT } from '../business/business.service';
-import {
-  PaymentsService,
-  WechatRefundOutcomeUnknownError,
-} from '../payments/payments.service';
+import { PaymentsService } from '../payments/payments.service';
 import type {
   AdjustStockDto,
   CreateAccountDto,
@@ -102,21 +83,11 @@ import {
   ORDER_STATUSES,
   ORDER_STATUS_TEXT,
   markTimelineStep,
-  restoreOrderFromRefund,
   type OrderStatus,
 } from '../common/order-state';
-import { advisoryLock } from '../common/db-lock';
-import { formatYuan } from '../common/money';
-import {
-  beijingDate,
-  parseBeijingDateEnd,
-  parseBeijingDateStart,
-  requireBeijingDateRange,
-} from '../common/time';
-import { HQ_CAMPUS_ID, OFFICIAL_CAMPUS_ID } from '../common/campus';
-import { assertMarketingEnabled } from '../common/capability';
+import { parseBeijingDateEnd, parseBeijingDateStart } from '../common/time';
+import { OFFICIAL_CAMPUS_ID } from '../common/campus';
 import { campusStaffDelivery } from '../common/organization';
-// IKX2Z7 删除楼长前校验夜宵店绑定（人员删除不再静默断链夜宵店）
 import { staffNightStoreNames } from '../night/night.helpers';
 import { NightOrderService } from '../night/night-order.service';
 import {
@@ -127,103 +98,44 @@ import {
 } from '../night/night-store-assignment';
 import { NightInventoryService } from '../night/night-inventory.service';
 import {
-  approvedRefundAmount,
-  orderArrived,
-  PRE_DELIVERY_REFUNDABLE_STATUSES,
-  refundCeiling,
-  refundRestoreTarget,
-  unshippedRefundAmount,
-} from './refund-amount';
+  AdminSharedContext,
+  AUDIT_ACTION_TEXTS,
+  AUDIT_ENTITY_TEXTS,
+  LATE_PAYMENT_SOURCE,
+  ORDER_ITEM_COST_FIELDS,
+  PRODUCT_COST_FIELDS,
+  REPORT_COST_FIELDS,
+  trimOrderCost,
+  trimProductCost,
+  trimReportCost,
+} from './services/admin-shared';
+import { AdminDashboardService } from './services/admin-dashboard.service';
+import { AdminAnalyticsService } from './services/admin-analytics.service';
+import { AdminMarketingService } from './services/admin-marketing.service';
+import { AdminSupplyChainService } from './services/admin-supply-chain.service';
+import { AdminRefundService } from './services/admin-refund.service';
+import { AdminTenantService } from './services/admin-tenant.service';
 
-/* ==================== 成本 capability 输出裁剪（IKKRMY，2026-10-10） ====================
- * allowCapability(ctx,'cost.read')=false 的账号，商品/订单/报表响应统一剔除
- * 成本与毛利字段（admin 前端 CSV 导出同源列，服务端裁剪=导出同口径）。
- * - 判权锚点=capability 字典（IKKRMR）：持任一毛利口径端点（dashboard/
- *   campus-daily/hq-daily）即视为可读成本——控制器计算布尔后透传 service；
- * - 语义=字段缺席（delete）而非置 null：null 会被误读为「未填成本」，
- *   缺席即「不可见」，与 C 端 productView/stripCostSnapshot 的既有手法一致；
- * - 三张成本口径端点（dashboard/两张日报）本身就是 cost.read 的授权锚点：
- *   能调用的账号必持 cost.read，裁剪分支结构上不可达——保留是为把「报表
- *   无毛利泄露」做成局部不变量（capability 模式集将来调整也不破防）。
- * 导出（CSV）由 admin 前端按同一响应列生成，服务端裁剪即同口径。 */
-/** 商品行成本字段：进货价/批发价/本地采购价/采购来源（校区行与组织行共用）。 */
-export const PRODUCT_COST_FIELDS = [
-  'costPrice',
-  'wholesalePrice',
-  'localPurchasePrice',
-  'procurementMode',
-  'supplyMode',
-] as const;
-/** 订单行内成本快照字段（支付时写入）+ 列表回查的当前进货价估算。 */
-export const ORDER_ITEM_COST_FIELDS = [
-  'unitGrossCost',
-  'unitWholesaleCost',
-  'unitPurchaseCost',
-  'costSource',
-  'unitsPerCase',
-  'currentUnitPurchaseCost',
-] as const;
-/** 报表/看板毛利口径字段：成本合计、毛利额与毛利率（含看板 margin/profit）。 */
-export const REPORT_COST_FIELDS = [
-  'costTotal',
-  'marginTotal',
-  'gross',
-  'marginRate',
-  'marginRawRate',
-  'margin',
-  'profit',
-] as const;
-
-/** 浅拷贝并删除指定键（裁剪统一原语；缺省不拷贝场景仅用于本地构造对象）。 */
-function omitCostKeys<T>(row: T, keys: readonly string[]): T {
-  const rest = { ...(row as Record<string, unknown>) };
-  for (const k of keys) delete rest[k];
-  return rest as T;
-}
-
-/** 商品行裁剪：剔除 PRODUCT_COST_FIELDS（含组织目录行 supplyMode 口径）。 */
-export function trimProductCost<T extends object>(row: T): T {
-  return omitCostKeys(row, PRODUCT_COST_FIELDS);
-}
-
-/** 订单行裁剪：剔除 items[].product 上的成本快照字段（快照属内部数据，
- *  与 C 端 stripCostSnapshot 同一黑名单再加列表估算字段）。 */
-export function trimOrderCost<T extends { items?: unknown }>(row: T): T {
-  const items = row.items as Array<
-    { product?: object } | null | undefined
-  > | null;
-  if (!Array.isArray(items)) return row;
-  return {
-    ...row,
-    items: items.map((line) =>
-      line?.product && typeof line.product === 'object'
-        ? {
-            ...line,
-            product: omitCostKeys(line.product, ORDER_ITEM_COST_FIELDS),
-          }
-        : line,
-    ),
-  };
-}
-
-/** 报表/看板裁剪：totals/kpis/campusRows/caliber/rows 容器内剔除毛利口径字段。 */
-export function trimReportCost<T extends object>(report: T): T {
-  const out = { ...(report as Record<string, unknown>) };
-  for (const key of ['totals', 'kpis', 'campusRows', 'caliber', 'rows']) {
-    const v = out[key];
-    if (Array.isArray(v))
-      out[key] = (v as unknown[]).map((r) =>
-        r && typeof r === 'object' ? omitCostKeys(r, REPORT_COST_FIELDS) : r,
-      );
-    else if (v && typeof v === 'object')
-      out[key] = omitCostKeys(v, REPORT_COST_FIELDS);
-  }
-  return out as T;
-}
+export {
+  ORDER_ITEM_COST_FIELDS,
+  PRODUCT_COST_FIELDS,
+  REPORT_COST_FIELDS,
+  trimOrderCost,
+  trimProductCost,
+  trimReportCost,
+};
 
 @Injectable()
 export class AdminService {
   private readonly logger = new Logger(AdminService.name);
+  private readonly shared: AdminSharedContext;
+  private readonly dashboardSvc: AdminDashboardService;
+  private readonly analyticsSvc: AdminAnalyticsService;
+  private readonly marketingSvc: AdminMarketingService;
+  private readonly supplyChainSvc: AdminSupplyChainService;
+  private readonly refundSvc: AdminRefundService;
+  private readonly tenantSvc: AdminTenantService;
+
   constructor(
     private readonly db: PrismaService,
     private readonly business: BusinessService,
@@ -237,824 +149,67 @@ export class AdminService {
     private readonly rbac: RbacService = new RbacService(db),
     @Optional() private readonly nightOrders?: NightOrderService,
   ) {
+    this.shared = new AdminSharedContext(db);
+    this.dashboardSvc = new AdminDashboardService(this.shared);
+    this.analyticsSvc = new AdminAnalyticsService(this.shared);
+    this.marketingSvc = new AdminMarketingService(this.shared);
+    this.supplyChainSvc = new AdminSupplyChainService(this.shared);
+    this.refundSvc = new AdminRefundService(
+      this.shared,
+      business,
+      commissions,
+      push,
+      payments,
+    );
+    this.tenantSvc = new AdminTenantService(this.shared);
     // IKY6QE：向 PaymentsService 注册晚到支付处理器（setter 注入，避免 admin ↔
     // payments 循环依赖）；单测里 payments 为桩时静默跳过。
     payments?.registerLatePaymentHandler?.(this);
   }
-  /**
-   * 晚到支付退款来源（Refund.source，IKY6QE）：订单已关闭（超时/用户取消）后
-   * 微信才收款成功，系统自动全额原路退回。区别于 pre-delivery（货未出仓的
-   * 悔单退款，会回补库存）与 after-sale（送达后售后，按比例冲佣金）。
-   */
-  static readonly LATE_PAYMENT_SOURCE = 'late-payment';
+
+  static readonly LATE_PAYMENT_SOURCE = LATE_PAYMENT_SOURCE;
+
   private num(x: unknown) {
-    return Number(x);
+    return this.shared.num(x);
   }
-  /** 履约超时阈值：支付后 90 分钟仍未送达视为超时（MVP 口径，正式 SLA 见规则快照 IK8W5L）。 */
-  private static readonly FULFILLMENT_TIMEOUT_MS = 90 * 60 * 1000;
-  /**
-   * 跨校区汇总看板（IKAJSL 总部工作台）：每校区今日营业概览 + 总部合计。
-   * 口径：营业额/订单 = 今日支付的有效单；新用户 = 今日注册；异常 = 状态
-   * exception 的未结单（不限当日，代表当前待处理）。轻量 groupBy，不复用
-   * 单校区 dashboard 的重查询。
-   */
-  private async hqDashboard(organizationId?: string) {
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
-    // 组织级汇总必须先解析本组织校区集合，随后所有聚合查询都用同一集合
-    // 收口，不能先查全平台再在内存中过滤，否则既浪费资源也容易泄漏汇总值。
-    const campuses = await this.db.campus.findMany({
-      where: {
-        status: { not: 'official' },
-        ...(organizationId ? { organizationId } : {}),
-      },
-      orderBy: { createdAt: 'asc' },
-    });
-    const campusIds = campuses.map((campus) => campus.id);
-    const campusWhere = organizationId ? { campusId: { in: campusIds } } : {};
-    const [
-      paidAgg,
-      userAgg,
-      exceptionAgg,
-      buildingAgg,
-      profitRows,
-      refundRows,
-    ] = await Promise.all([
-      this.db.order.groupBy({
-        by: ['campusId'],
-        where: {
-          ...campusWhere,
-          paidAt: { gte: startOfToday },
-          status: { notIn: ['pending-payment', 'cancelled'] },
-        },
-        _count: { _all: true },
-        _sum: { payableAmount: true },
-      }),
-      this.db.user.groupBy({
-        by: ['campusId'],
-        where: { ...campusWhere, createdAt: { gte: startOfToday } },
-        _count: { _all: true },
-      }),
-      this.db.order.groupBy({
-        by: ['campusId'],
-        where: { ...campusWhere, status: 'exception' },
-        _count: { _all: true },
-      }),
-      this.db.building.groupBy({
-        by: ['campusId'],
-        where: campusWhere,
-        _count: { _all: true },
-      }),
-      // 校区概览毛利（2026-09-18 道哥）：口径与校区经营日报一致——
-      // 综合毛利=实付−配送费 − 行级 unitWholesaleCost 快照×数量（IKJ92S：
-      // 配送费交付配送员属配送成本，不进毛利；快照前历史单按 0 成本计）；
-      // IKISZ2 增毛利（未扣券）=商品金额 − 同口径成本
-      this.db.order.findMany({
-        where: {
-          ...campusWhere,
-          paidAt: { gte: startOfToday },
-          status: { notIn: ['pending-payment', 'cancelled'] },
-        },
-        select: {
-          campusId: true,
-          payableAmount: true,
-          productAmount: true,
-          deliveryFee: true,
-          discount: true,
-          items: true,
-        },
-      }),
-      this.db.refund.findMany({
-        where: {
-          status: 'refunded',
-          refundedAt: { gte: startOfToday },
-          order: campusWhere,
-        },
-        select: {
-          amount: true,
-          order: { select: { campusId: true } },
-        },
-      }),
-    ]);
-    const paidByCampus = new Map(paidAgg.map((r) => [r.campusId, r]));
-    const usersByCampus = new Map(
-      userAgg.map((r) => [r.campusId, r._count._all]),
-    );
-    const exceptionByCampus = new Map(
-      exceptionAgg.map((r) => [r.campusId, r._count._all]),
-    );
-    const buildingsByCampus = new Map(
-      buildingAgg.map((r) => [r.campusId, r._count._all]),
-    );
-    const profitByCampus = new Map<string, number>();
-    const marginByCampus = new Map<string, number>();
-    const couponByCampus = new Map<string, number>();
-    const refundsByCampus = new Map<string, number>();
-    for (const refund of refundRows)
-      refundsByCampus.set(
-        refund.order.campusId,
-        (refundsByCampus.get(refund.order.campusId) ?? 0) + refund.amount,
-      );
-    for (const o of profitRows) {
-      const lines =
-        (o.items as unknown as Array<{
-          quantity: number;
-          product?: { unitGrossCost?: number; unitWholesaleCost?: number };
-        }>) ?? [];
-      const cost = lines.reduce(
-        (sum, line) =>
-          sum +
-          line.quantity *
-            (line.product?.unitGrossCost ??
-              line.product?.unitWholesaleCost ??
-              0),
-        0,
-      );
-      profitByCampus.set(
-        o.campusId,
-        (profitByCampus.get(o.campusId) ?? 0) +
-          (o.payableAmount - o.deliveryFee - cost),
-      );
-      marginByCampus.set(
-        o.campusId,
-        (marginByCampus.get(o.campusId) ?? 0) + (o.productAmount - cost),
-      );
-      couponByCampus.set(
-        o.campusId,
-        (couponByCampus.get(o.campusId) ?? 0) + o.discount,
-      );
-    }
-    const campusRows = campuses.map((c) => {
-      const paid = paidByCampus.get(c.id);
-      const refunded = refundsByCampus.get(c.id) ?? 0;
-      return {
-        campusId: c.id,
-        name: c.name,
-        shortName: c.shortName,
-        status: c.status,
-        buildings: buildingsByCampus.get(c.id) ?? 0,
-        revenue: this.num(paid?._sum.payableAmount ?? 0) - refunded,
-        refundedAmount: refunded,
-        // IKISZ2 双口径：margin=毛利（未扣券） / profit=综合毛利（实付−成本）
-        margin: this.num(marginByCampus.get(c.id) ?? 0) - refunded,
-        // 今日优惠券消耗（订单优惠抵扣，IKJ9YP）
-        coupon: this.num(couponByCampus.get(c.id) ?? 0),
-        profit: this.num(profitByCampus.get(c.id) ?? 0) - refunded,
-        orders: paid?._count._all ?? 0,
-        newUsers: usersByCampus.get(c.id) ?? 0,
-        exceptions: exceptionByCampus.get(c.id) ?? 0,
-      };
-    });
-    return {
-      campusRows,
-      kpis: {
-        revenue: campusRows.reduce((sum, r) => sum + r.revenue, 0),
-        refundedAmount: campusRows.reduce(
-          (sum, r) => sum + r.refundedAmount,
-          0,
-        ),
-        margin: campusRows.reduce((sum, r) => sum + r.margin, 0),
-        coupon: campusRows.reduce((sum, r) => sum + r.coupon, 0),
-        profit: campusRows.reduce((sum, r) => sum + r.profit, 0),
-        orders: campusRows.reduce((sum, r) => sum + r.orders, 0),
-        newUsers: campusRows.reduce((sum, r) => sum + r.newUsers, 0),
-        exceptions: campusRows.reduce((sum, r) => sum + r.exceptions, 0),
-        campuses: campusRows.length,
-      },
-      caliber: {
-        revenue: '全部校区今日实付减今日实际退款金额后的净额（分）',
-        refundedAmount:
-          '全部校区今日确认成功的 Refund.amount 实际退款金额合计（分）',
-        margin:
-          '全部校区今日支付的有效单毛利合计（商品金额−行级批发成本快照，未扣券，分）',
-        coupon:
-          '全部校区今日支付的有效单优惠券抵扣合计（订单 discount 字段，分）',
-        profit:
-          '全部校区今日净综合毛利（实付−当日实际退款−配送费−行级批发成本快照，分）',
-        orders: '全部校区今日支付的有效单合计',
-        newUsers: '全部校区今日新增用户',
-        exceptions: '状态为异常的未结订单（不限当日）',
-      },
-    };
+  private operatorNames(ids: string[]) {
+    return this.shared.operatorNames(ids);
   }
-  async dashboard(campusId: string, costRead = true, organizationId?: string) {
-    // IKAJSL：总部账号 campusId 空 → 跨校区汇总；带 ?campus= 可看单校区明细
-    // IKKRMY：总部汇总含校区毛利/综合毛利，无 cost.read 时裁剪（单校区看板
-    // 无成本字段，天然干净）
-    if (!campusId) {
-      const report = await this.hqDashboard(organizationId);
-      return costRead ? report : trimReportCost(report);
-    }
-    const [
-      campus,
-      orders,
-      buildings,
-      trend,
-      activities,
-      staffRows,
-      stageRows,
-      refundsToday,
-      totalRefundedAgg,
-      stockRows,
-      stocktakeAgg,
-    ] = await Promise.all([
-      this.db.campus.findFirstOrThrow({ where: { id: campusId } }),
-      // 仅拉取有效订单的看板所需列（排除 pending-payment/cancelled 及大 JSON items 列）
-      this.db.order.findMany({
-        where: {
-          campusId,
-          status: { notIn: ['pending-payment', 'cancelled'] },
-        },
-        select: {
-          id: true,
-          orderNo: true,
-          userId: true,
-          status: true,
-          createdAt: true,
-          paidAt: true,
-          payableAmount: true,
-          deliveryFee: true,
-          discount: true,
-          address: true,
-          package: true,
-          timeline: true,
-        },
-      }),
-      this.db.building.findMany({ where: { campusId } }),
-      this.trend(campusId),
-      this.activities(campusId),
-      // IKAJSS 水位下钻：在职履约人员按角色计数
-      this.db.staff.groupBy({
-        by: ['role'],
-        where: { campusId, dayDuty: true, status: { not: 'deleted' } },
-        _count: { _all: true },
-      }),
-      // IKAJSS 水位下钻：各节点平均停留（自支付起算的分钟数；paid+picking 并入待拣货）
-      this.db.$queryRaw<Array<{ node: string; minutes: number | null }>>`
-          SELECT CASE
-                   WHEN status IN ('paid','picking') THEN 'waitingPick'
-                   -- IKRSIY #109：arrived（已到店）归入待取货节点同口径
-                   WHEN status = 'arrived' THEN 'waiting-first-mile'
-                   ELSE status END AS node,
-                 (AVG(EXTRACT(EPOCH FROM (now() - "paidAt")) / 60))::int AS minutes
-          FROM "Order"
-          WHERE "campusId" = ${campusId} AND "paidAt" IS NOT NULL
-            AND status IN ('paid','picking','waiting-first-mile','arrived','first-mile','waiting-handover','last-mile')
-          GROUP BY 1`,
-      this.db.refund.findMany({
-        where: {
-          status: 'refunded',
-          refundedAt: { gte: new Date(new Date().setHours(0, 0, 0, 0)) },
-          order: { campusId },
-        },
-        select: { amount: true },
-      }),
-      // IKRSIX #82/#116：历史总销售额的退款合计（Refund.amount 口径同多校区汇总）
-      this.db.refund.aggregate({
-        where: { status: 'refunded', order: { campusId } },
-        _sum: { amount: true },
-      }),
-      // IKRSIX #82/#116：存货成本/预计销售额底表（可售=stock，库存页 availableStock
-      // 同口径；lockedStock 全链路只读恒 0，不另扣减）
-      this.db.product.findMany({
-        where: { campusId },
-        select: {
-          id: true,
-          price: true,
-          procurementMode: true,
-          wholesalePrice: true,
-          localPurchasePrice: true,
-          unitsPerCase: true,
-          stock: true,
-        },
-      }),
-      // IKRSIX #82/#116：库存核减流水（adjust 负向，含盘点校准与人工核减）按商品聚合
-      this.db.inventoryTxn.groupBy({
-        by: ['productId'],
-        where: { type: 'adjust', delta: { lt: 0 }, product: { campusId } },
-        _sum: { delta: true },
-      }),
-    ]);
-    // 有效单：排除待支付/已取消，后续所有口径基于有效单计算。
-    const effective = orders.filter(
-      (x) => !['pending-payment', 'cancelled'].includes(x.status),
-    );
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
-    // 今日订单口径：createdAt >= 今日 0 点的有效单。
-    const todayOrders = effective.filter(
-      (x) => x.createdAt.getTime() >= startOfToday.getTime(),
-    );
-    // 支付金额口径：paidAt 落在今日（今日支付后退款的单计入支付额，退款额单独统计）。
-    const paidToday = effective.filter(
-      (x) => x.paidAt && x.paidAt.getTime() >= startOfToday.getTime(),
-    );
-    const refundedAmountToday = refundsToday.reduce(
-      (sum, refund) => sum + refund.amount,
-      0,
-    );
-    // IKRSIX #82/#116（道哥 2026-10-30）：看板根级经营 KPI——
-    // totalSales=历史总销售额（有效单排除 pending-payment/cancelled/refunded，
-    // 实付合计 − Refund.amount 已退款合计）；todayDeliveryFee=今日 paidAt 有效单
-    // 配送费合计；stockCost/forecastSales=存货成本/预计销售额（可售=stock，
-    // 单位成本与订单行成本快照同口径）；stocktakeCost=库存核减流水数量×当前
-    // 成本价估算（InventoryTxn 无成本快照，用商品当前成本口径，见字段注释）。
-    const validSalesOrders = orders.filter(
-      (x) => !['pending-payment', 'cancelled', 'refunded'].includes(x.status),
-    );
-    const totalRefunded = this.num(totalRefundedAgg._sum.amount ?? 0);
-    const unitCost = (p: (typeof stockRows)[number]) =>
-      p.procurementMode === 'LOCAL'
-        ? (p.localPurchasePrice ?? 0)
-        : p.procurementMode === 'HQ'
-          ? p.wholesalePrice
-          : perRetailUnitCostFen(p.wholesalePrice, p.unitsPerCase);
-    const stockCost = stockRows.reduce(
-      (sum, p) => sum + p.stock * unitCost(p),
-      0,
-    );
-    const forecastSales = stockRows.reduce(
-      (sum, p) => sum + p.stock * p.price,
-      0,
-    );
-    const stockQtyByProduct = new Map(
-      stocktakeAgg.map((r) => [r.productId, -this.num(r._sum.delta ?? 0)]),
-    );
-    const stocktakeCost = stockRows.reduce(
-      (sum, p) => sum + (stockQtyByProduct.get(p.id) ?? 0) * unitCost(p),
-      0,
-    );
-    // 送达时间优先取送达凭证时间（delivered 动作写入），历史单回退 timeline 末节点。
-    const deliveredAt = (order: (typeof orders)[number]) => {
-      const pkg = jsonRecord(order.package);
-      const proof = jsonRecord(pkg.proof);
-      const steps = Array.isArray(order.timeline)
-        ? (order.timeline as Array<Record<string, unknown>>)
-        : [];
-      const time = jsonStr(proof.time ?? steps.at(-1)?.time);
-      return time ? new Date(time) : null;
-    };
-    // 送达口径：delivered（已送达待确认）与 completed 都计入履约完成。
-    const completed = effective.filter((x) =>
-      ['delivered', 'completed'].includes(x.status),
-    );
-    // 准时口径：estimatedArrival 是展示文案（“预计 30-60 分钟送达”）不可机读，
-    // 暂按“支付当日送达”（当日达）计算，字段语义见 caliber 说明。
-    const isOnTime = (order: (typeof orders)[number]) => {
-      const time = deliveredAt(order);
-      return (
-        !!time &&
-        !!order.paidAt &&
-        time.toDateString() === order.paidAt.toDateString()
-      );
-    };
-    const onTime = completed.filter(isOnTime);
-    const rate = (n: number, d: number) =>
-      d ? Number(((n / d) * 100).toFixed(1)) : 0;
-    // 履约超时：真实统计支付后超过阈值仍未送达（未送达单按当前时刻算进行中超时）。
-    // IKAJSS：超时从计数扩为 Top5 列表（单号+超时时长），工作台可直达处理。
-    const overtimes = effective.filter((x) => {
-      if (!x.paidAt) return false;
-      const end = deliveredAt(x)?.getTime() ?? Date.now();
-      return end - x.paidAt.getTime() > AdminService.FULFILLMENT_TIMEOUT_MS;
-    });
-    const timeout = overtimes.length;
-    const timeoutOrders = overtimes
-      .map((x) => ({
-        id: x.id,
-        orderNo: x.orderNo,
-        overtimeMinutes: Math.round(
-          ((deliveredAt(x)?.getTime() ?? Date.now()) - x.paidAt!.getTime()) /
-            60000,
-        ),
-      }))
-      .sort((a, b) => b.overtimeMinutes - a.overtimeMinutes)
-      .slice(0, 5);
-    // 楼栋排行：优先用 Building 表关联（address.buildingId）取规范楼栋名，
-    // 关联缺失（历史快照/手填楼栋）时回退字符串聚合，保证不丢数据。
-    const buildingNameById = new Map(buildings.map((b) => [b.id, b.name]));
-    const buildingMap = new Map<
-      string,
-      {
-        name: string;
-        orders: number;
-        revenue: number;
-        completed: number;
-        onTime: number;
-      }
-    >();
-    for (const order of effective) {
-      const addr = jsonRecord(order.address);
-      const name =
-        buildingNameById.get(jsonStr(addr.buildingId)) ??
-        jsonStr(addr.buildingName, '未知楼栋');
-      const item = buildingMap.get(name) ?? {
-        name,
-        orders: 0,
-        revenue: 0,
-        completed: 0,
-        onTime: 0,
-      };
-      item.orders += 1;
-      item.revenue += this.num(order.payableAmount);
-      if (['delivered', 'completed'].includes(order.status)) {
-        item.completed += 1;
-        if (isOnTime(order)) item.onTime += 1;
-      }
-      buildingMap.set(name, item);
-    }
-    // IKAJSS 水位下钻数据：作业人数按节点角色（骑手接 waiting-first-mile/first-mile，
-    // 楼长接 waiting-handover/last-mile；仓库出库是后台账号不在 Staff 表，记 0）。
-    const staffByRole = new Map(staffRows.map((r) => [r.role, r._count._all]));
-    const riders =
-      (staffByRole.get('fulltime-rider') ?? 0) +
-      (staffByRole.get('parttime-rider') ?? 0);
-    const managers = staffByRole.get('building-manager') ?? 0;
-    const minutesByNode = new Map(
-      stageRows.map((r) => [r.node, Number(r.minutes) || 0]),
-    );
-    const detail = (
-      staff: number,
-      node?: string,
-    ): { staff: number; avgMinutes: number | null } => ({
-      staff,
-      avgMinutes: node ? (minutesByNode.get(node) ?? null) : null,
-    });
-    return {
-      campus,
-      updatedAt: new Date().toISOString(),
-      kpis: {
-        // 金额单位:分——整数求和，无浮点误差（IK8W5K）。
-        revenue:
-          paidToday.reduce((s, x) => s + this.num(x.payableAmount), 0) -
-          refundedAmountToday,
-        // 与多校区汇总同口径：今日已支付有效单的订单优惠抵扣合计。
-        coupon: paidToday.reduce((s, x) => s + this.num(x.discount), 0),
-        orders: todayOrders.length,
-        paidUsers: new Set(paidToday.map((x) => x.userId)).size,
-        newUsers: await this.db.user.count({
-          where: { campusId, createdAt: { gte: startOfToday } },
-        }),
-        refundedAmount: refundedAmountToday,
-        fulfillmentRate: rate(completed.length, effective.length),
-        exceptions: effective.filter((x) => x.status === 'exception').length,
-        onTimeRate: rate(onTime.length, completed.length),
-      },
-      // KPI 口径说明（前端标签需按此对齐 PRD §8.4）。
-      caliber: {
-        revenue: '今日净支付金额：今日实付合计减去今日确认成功的实际退款金额',
-        coupon:
-          '今日优惠券消耗：paidAt 为今日的有效单优惠券抵扣合计（订单 discount 字段，分）',
-        refundedAmount:
-          '今日退款金额：refundedAt 为今日的 Refund.amount 实际金额合计',
-        orders: '今日订单：createdAt >= 今日 0 点的有效单（待支付/已取消排除）',
-        newUsers: '今日新用户：createdAt >= 今日 0 点',
-        fulfillmentRate:
-          '履约完成率：全量有效单中 delivered+completed 占比（送达即完成，确认收货为终态）',
-        onTimeRate:
-          '准时率：送达时间（送达凭证时间，历史单取 timeline 末节点）与支付时间同日（当日达口径）；estimatedArrival 为展示文案不可机读，结构化后切换真实 SLA',
-        exceptions: '状态为异常的未结订单（不限当日）',
-        timeout: `履约超时：支付后超过 ${AdminService.FULFILLMENT_TIMEOUT_MS / 60000} 分钟未送达（未送达单按当前时刻计）`,
-        waitingHandover:
-          'status=waiting-handover（骑手到楼下等待楼长交接，IK93GQ 拆分后的独立状态）',
-        lastMile: 'status=last-mile（楼长送往寝室途中）',
-        // IKRSIX #82/#116：根级经营 KPI 口径说明（与字段一一对应）
-        totalSales:
-          '历史总销售额：全部有效订单（排除 pending-payment/cancelled/refunded）实付合计 − 已退款合计（Refund.amount，分）',
-        todayDeliveryFee:
-          '今日配送费：paidAt 为今日的有效单 deliveryFee 合计（分）',
-        stockCost:
-          '存货成本：可售库存（stock）× 商品当前每零售单位成本（与订单行成本快照同口径：LOCAL=本地进货价/HQ=批发价/历史=批发价按含量折算）；无 cost.read 恒 0',
-        stocktakeCost:
-          '盘点成本：库存核减流水（InventoryTxn adjust 负向，含盘点校准与人工核减）数量 × 商品当前成本价估算（流水无成本快照，估算口径同 stockCost）；无 cost.read 恒 0',
-        forecastSales:
-          '预计销售额：可售库存（stock）× 商品售价（price）合计（分）',
-      },
-      trend,
-      activities,
-      fulfillment: {
-        // IKAJSS：待拣货口径对齐订单 Tab「待出库」= paid+picking（v1 出库一步制）
-        waitingPick: effective.filter((x) =>
-          ['paid', 'picking'].includes(x.status),
-        ).length,
-        // IKRSIY #109：arrived（已到店待出发）按「已接单待取货」同类并入
-        waitingFirstMile: effective.filter((x) =>
-          ['waiting-first-mile', 'arrived'].includes(x.status),
-        ).length,
-        firstMile: effective.filter((x) => x.status === 'first-mile').length,
-        waitingHandover: effective.filter(
-          (x) => x.status === 'waiting-handover',
-        ).length,
-        lastMile: effective.filter((x) => x.status === 'last-mile').length,
-        delivered: effective.filter((x) => x.status === 'delivered').length,
-        timeout,
-      },
-      // IKAJSS 水位下钻：作业人数 + 平均停留分钟（自支付起算，见 dashboard 头部说明）
-      fulfillmentDetail: {
-        waitingPick: detail(0, 'waitingPick'),
-        waitingFirstMile: detail(riders, 'waiting-first-mile'),
-        firstMile: detail(riders, 'first-mile'),
-        waitingHandover: detail(managers, 'waiting-handover'),
-        lastMile: detail(managers, 'last-mile'),
-        delivered: detail(managers),
-        timeout: detail(riders + managers),
-      },
-      timeoutOrders,
-      // IKRSIX #82/#116/#81b：看板根级新增经营 KPI（单校区视角；总部汇总分支
-      // 不下发——存货维度无跨校区口径）。stockCost/stocktakeCost 属成本口径，
-      // 无 cost.read 一律置 0（同 IKKRMY 输出层裁剪精神，键位保留给前端）。
-      totalSales:
-        validSalesOrders.reduce((s, x) => s + this.num(x.payableAmount), 0) -
-        totalRefunded,
-      todayDeliveryFee: paidToday.reduce(
-        (s, x) => s + this.num(x.deliveryFee),
-        0,
-      ),
-      stockCost: costRead ? stockCost : 0,
-      stocktakeCost: costRead ? stocktakeCost : 0,
-      forecastSales,
-      // IKRSJ0 #81：道哥拍板排行改前 10（原 5 条），「完整数据」跳楼栋经营榜新页
-      hotBuildings: [...buildingMap.values()]
-        .sort((a, b) => b.orders - a.orders)
-        .slice(0, 10)
-        .map((item) => ({
-          name: item.name,
-          orders: item.orders,
-          revenue: item.revenue,
-          completionRate: rate(item.completed, item.orders),
-          onTimeRate: rate(item.onTime, item.completed),
-        })),
-    };
+  private remapCategoryToCampus(
+    officialCategoryId: string,
+    campusId: string,
+    tx: Prisma.TransactionClient = this.db,
+  ) {
+    return this.shared.remapCategoryToCampus(officialCategoryId, campusId, tx);
   }
-  /**
-   * 楼栋经营榜（IKRSJ0 #81b/#116，道哥 2026-10-30）：Dashboard 排行「完整数据」
-   * 落地页——时间段内全部楼栋（不截断），orders=有效订单数（排除
-   * pending-payment/cancelled），salesTotal=实付合计 − 已退款合计，按
-   * salesTotal 降序。楼栋归属按订单 address JSON 的 buildingId/buildingName，
-   * 与 dashboard hotBuildings 同一解析口径（buildingId 缺失的历史单按楼栋名
-   * 兜底成组）。start/end 为北京时间自然日（YYYY-MM-DD），缺省本月。
-   */
-  async buildingRank(start?: string, end?: string, campusId?: string) {
-    const today = beijingDate();
-    const { startAt, endAt } = requireBeijingDateRange(
-      start,
-      end,
-      `${today.slice(0, 7)}-01`,
-      today,
+  private audit(
+    operator: string,
+    action: string,
+    entityType: string,
+    entityId: string,
+    before: unknown,
+    after: unknown,
+    campusId: string,
+    required = false,
+  ) {
+    return this.shared.audit(
+      operator,
+      action,
+      entityType,
+      entityId,
+      before,
+      after,
+      campusId,
+      required,
     );
-    const orders = await this.db.order.findMany({
-      where: {
-        status: { notIn: ['pending-payment', 'cancelled'] },
-        paidAt: { gte: startAt, lte: endAt },
-        ...(campusId ? { campusId } : {}),
-      },
-      select: {
-        address: true,
-        payableAmount: true,
-        refunds: { where: { status: 'refunded' }, select: { amount: true } },
-      },
-    });
-    const map = new Map<
-      string,
-      {
-        buildingId: string;
-        buildingName: string;
-        orders: number;
-        sales: number;
-      }
-    >();
-    for (const o of orders) {
-      const addr = o.address as {
-        buildingId?: string;
-        buildingName?: string;
-      } | null;
-      const buildingId = String(addr?.buildingId ?? '');
-      const buildingName = String(addr?.buildingName ?? '未知楼栋');
-      const key = buildingId || buildingName;
-      const cur = map.get(key) ?? {
-        buildingId,
-        buildingName,
-        orders: 0,
-        sales: 0,
-      };
-      cur.orders += 1;
-      // 净额口径同校区日报 IKLEDG：实付 − Refund.amount（不用订单状态推断）
-      cur.sales +=
-        this.num(o.payableAmount) -
-        o.refunds.reduce((sum, r) => sum + r.amount, 0);
-      map.set(key, cur);
-    }
-    return {
-      items: [...map.values()]
-        .map((x) => ({
-          buildingId: x.buildingId,
-          buildingName: x.buildingName,
-          orders: x.orders,
-          salesTotal: x.sales,
-        }))
-        .sort((a, b) => b.salesTotal - a.salesTotal),
-    };
   }
-  /** 近 7 日订单/支付金额/新用户聚合（数据库分组，缺数据日期补零，按校园过滤）。 */
-  private async trend(campusId: string) {
-    const since = new Date();
-    since.setHours(0, 0, 0, 0);
-    since.setDate(since.getDate() - 6);
-    const [orderRows, userRows] = await Promise.all([
-      this.db.$queryRaw<
-        Array<{ day: Date; orders: number; paidAmount: number | string }>
-      >`
-        SELECT "createdAt"::date AS day,
-               COUNT(*)::int AS orders,
-               COALESCE(SUM(CASE WHEN status NOT IN ('pending-payment', 'cancelled')
-                            THEN "payableAmount" ELSE 0 END), 0) AS "paidAmount"
-        FROM "Order"
-        WHERE "createdAt" >= ${since} AND "campusId" = ${campusId}
-        GROUP BY 1`,
-      this.db.$queryRaw<Array<{ day: Date; newUsers: number }>>`
-        SELECT "createdAt"::date AS day, COUNT(*)::int AS "newUsers"
-        FROM "User"
-        WHERE "createdAt" >= ${since} AND "campusId" = ${campusId}
-        GROUP BY 1`,
-    ]);
-    const key = (d: Date) =>
-      `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    const byDay = new Map(
-      orderRows.map((row) => [
-        key(row.day),
-        { orders: row.orders, paidAmount: Number(row.paidAmount) },
-      ]),
-    );
-    const usersByDay = new Map(
-      userRows.map((row) => [key(row.day), row.newUsers]),
-    );
-    return Array.from({ length: 7 }, (_, i) => {
-      const day = new Date(since);
-      day.setDate(since.getDate() + i);
-      const bucket = byDay.get(key(day));
-      return {
-        date: key(day),
-        orders: bucket?.orders ?? 0,
-        paidAmount: bucket?.paidAmount ?? 0,
-        newUsers: usersByDay.get(key(day)) ?? 0,
-      };
-    });
+  dashboard(campusId: string, costRead = true, organizationId?: string) {
+    return this.dashboardSvc.dashboard(campusId, costRead, organizationId);
   }
-  /** IKB5P8：审计动作中文名（动态流与审计列表共用）；未收录的动作回落「后台操作」，
-   *  原始代码（promotion.create 等）不再透出到界面。 */
-  private static readonly AUDIT_ACTION_TEXTS: Record<string, string> = {
-    'account.create': '创建账号',
-    'account.update': '更新账号',
-    'account.delete': '删除账号',
-    'banner.create': '创建 Banner',
-    'banner.update': '更新 Banner',
-    'banner.delete': '删除 Banner',
-    'building.create': '创建楼栋',
-    'building.update': '更新楼栋',
-    'building.delete': '删除楼栋',
-    'campus.create': '创建校区',
-    'campus.update': '更新校区',
-    'campus.updateDeliveryConfig': '更新配送配置',
-    'category.create': '创建类别',
-    'category.update': '更新类别',
-    'category.delete': '删除类别',
-    'commission-rule.create': '创建提成规则',
-    'commission-rule.update': '更新提成规则',
-    'coupon.create': '创建优惠券',
-    'coupon.update': '更新优惠券',
-    'coupon.issue': '发放优惠券',
-    'coupon.delete': '删除优惠券',
-    // IKRSIX #97：手动采购记录（零星采购台账）
-    'purchase-record.create': '新增采购记录',
-    'dispatch-invitation.create': '创建调配邀请',
-    'dispatch-invitation.cancel': '取消调配邀请',
-    'inventory.adjust': '调整库存',
-    // IKY6QE 追加：夜宵押金账务审计文案
-    'night.deposit.deduct': '押金判责扣除',
-    'night.deposit.add': '押金补录',
-    'inventory.stock-in': '采购入库',
-    'inventory.stocktake': '盘点校准',
-    'inventory.purchase-apply': '提交采购申请',
-    'inventory.purchase-audit': '采购审核',
-    'restock.batch-create': '创建订货批次',
-    'restock.batch-update': '更新订货批次',
-    'restock.batch-close': '关闭订货批次',
-    'restock.order-save': '保存订货单',
-    'restock.order-submit': '提交订货单',
-    'restock.order-withdraw': '撤回订货单',
-    'restock.order-confirm': '确认订货单',
-    'purchase.generate': '生成采购单',
-    'purchase.receive': '采购验收入库',
-    'purchase.close': '关闭采购单',
-    'purchase.reopen': '重开采购单',
-    'restock.order-reject': '驳回订货单',
-    'restock.order-revoke': '撤销订货确认',
-    'restock.ship': '订货分拨发货',
-    'restock.receipt': '订货确认到货',
-    'room.import': '批量导入寝室',
-    'location.create': '创建库位',
-    'location.update': '更新库位',
-    'location.delete': '删除库位',
-    'order.cancel': '取消订单',
-    'order.advance': '推进订单',
-    'order.outbound': '订单出库',
-    'order.mark-exception': '标记订单异常',
-    // IKY6QE：晚到支付（订单已关闭后收到付款）系统自动全额原路退款
-    'refund.late-payment.auto': '晚到支付自动退款',
-    'order.print-receipt': '补打小票',
-    'order.manual-status': '手动改单状态',
-    'product.create': '创建商品',
-    'product.update': '更新商品',
-    'product.import': '导入商品',
-    'product.procurement-switch': '切换采购来源',
-    'product.pull-upstream': '同步官方商品',
-    'promotion.create': '创建促销',
-    'promotion.update': '更新促销',
-    'room.create': '创建房间',
-    'room.delete': '删除房间',
-    'settlement.confirm': '确认结算单',
-    'settlement.pay': '支付结算单',
-    'staff.create': '创建人员',
-    'staff.update': '更新人员',
-    'staff.delete': '删除人员',
-    'wechat-group.upsert': '更新微信群码',
-    'wechat-group.delete': '删除微信群码',
-  };
-  /** IKB5P8：审计对象中文名（account/banner/... → 人话），未知对象回落「后台数据」。 */
-  private static readonly AUDIT_ENTITY_TEXTS: Record<string, string> = {
-    'admin-account': '后台账号',
-    banner: 'Banner',
-    building: '楼栋',
-    campus: '校区',
-    category: '商品类别',
-    coupon: '优惠券',
-    product: '商品',
-    location: '库位',
-    promotion: '促销活动',
-    room: '房间',
-    'bm-bill': '结算单',
-    'commission-rule': '提成规则',
-    'dispatch-invitation': '调配邀请',
-    'wechat-group': '微信群码',
-    'restock-batch': '订货批次',
-    'purchase-order': '采购单',
-    'restock-shipment': '发货单',
-    'restock-order': '订货单',
-    staff: '履约人员',
-    order: '订单',
-  };
-  /** IKB5P8：operator 存的是账号 id，回查昵称/用户名；查不到（含历史测试号）回落「系统」。 */
-  private async operatorNames(ids: string[]) {
-    const uniq = [...new Set(ids.filter(Boolean))];
-    if (!uniq.length) return new Map<string, string>();
-    const rows = await this.db.adminAccount.findMany({
-      where: { id: { in: uniq } },
-      select: { id: true, nickname: true, username: true },
-    });
-    return new Map(rows.map((r) => [r.id, r.nickname || r.username]));
+  buildingRank(start?: string, end?: string, campusId?: string) {
+    return this.dashboardSvc.buildingRank(start, end, campusId);
   }
-  /** 最近订单事件 + 审计日志合并的活动流（取前 8 条，按校园过滤）。 */
-  private async activities(campusId: string) {
-    const [orders, audits] = await Promise.all([
-      this.db.order.findMany({
-        where: { campusId },
-        orderBy: { createdAt: 'desc' },
-        take: 8,
-        select: { createdAt: true, orderNo: true, statusText: true },
-      }),
-      this.db.auditLog.findMany({
-        where: { campusId },
-        orderBy: { createdAt: 'desc' },
-        take: 8,
-        select: {
-          createdAt: true,
-          operator: true,
-          action: true,
-          entityType: true,
-        },
-      }),
-    ]);
-    // IKB5P8：审计事件人话化（操作人昵称 + 中文动作，未知代码不外露）
-    const names = await this.operatorNames(audits.map((x) => x.operator));
-    return [
-      ...orders.map((x) => ({
-        time: x.createdAt.toISOString(),
-        text: `订单 ${x.orderNo} · ${x.statusText}`,
-        type: 'order',
-        // IKAJSS：动态流直达路由用（前端按 entityType 跳对应处理页）
-        entityType: 'order',
-        orderNo: x.orderNo,
-      })),
-      ...audits.map((x) => ({
-        time: x.createdAt.toISOString(),
-        text: `${names.get(x.operator) ?? '系统'} · ${AdminService.AUDIT_ACTION_TEXTS[x.action] ?? '后台操作'}`,
-        type: 'audit',
-        entityType: x.entityType,
-      })),
-    ]
-      .sort((a, b) => b.time.localeCompare(a.time))
-      .slice(0, 8);
-  }
+
   async products(
     campusId: string,
     statuses?: string[],
@@ -1179,6 +334,7 @@ export class AdminService {
       : rows;
     return costRead ? scoped : scoped.map((x) => trimProductCost(x));
   }
+
   /** 商品状态计数（IKB3K9 Tab 角标）：口径同列表（售罄=在售但库存 0）。 */
   async productStatusCounts(campusId: string) {
     const rows = await this.products(campusId);
@@ -1187,6 +343,7 @@ export class AdminService {
       return acc;
     }, {});
   }
+
   /**
    * 平台商品目录（IKKRMW，ADR-0001 决策 3）：catalogScope='platform' 行 =
    * 原官方商品库数据源（落 campus-official 伪校区，物理解绑留 IKKRMX）。
@@ -1540,6 +697,7 @@ export class AdminService {
     );
     return { imported: true, reason: '', campusProductId: created.id };
   }
+
   /**
    * 商品类别管理（2026-08-19 grilling）：全局字典（无 campusId 维度），
    * 名称应用层唯一（DB 无约束，避免迁移）；sort 升序 = 小程序分类 tab 顺序；
@@ -1562,6 +720,7 @@ export class AdminService {
       },
     });
   }
+
   /** 推荐位保存（IKH0EK）：全量有序提交，事务清位重设；越界/跨校区 id 静默剔除 */
   async saveFeatured(ids: string[], campusId: string) {
     const own = await this.db.product.findMany({
@@ -1585,448 +744,74 @@ export class AdminService {
     ]);
     return { count: valid.length };
   }
-  /**
-   * 类别重映射到目标校区（IKKA1S）：官方模板类别 → 本校区同名副本，
-   * 缺失自动建（资料跟模板）。官方库导入/发货建行等跨校区商品落地的类别对齐。
-   */
-  private async remapCategoryToCampus(
-    officialCategoryId: string,
-    campusId: string,
-    tx: Prisma.TransactionClient = this.db,
-  ): Promise<string> {
-    const template = await tx.category.findUnique({
-      where: { id: officialCategoryId },
-    });
-    if (!template) throw new BadRequestException('商品分类不存在');
-    if (template.campusId === campusId) return template.id;
-    const local = await tx.category.upsert({
-      where: { campusId_name: { campusId, name: template.name } },
-      update: { name: template.name },
-      create: {
-        campusId,
-        name: template.name,
-        sort: template.sort,
-        image: template.image,
-        hidden: false,
-      },
-      select: { id: true },
-    });
-    return local.id;
+  categories(campusId?: string) {
+    return this.marketingSvc.categories(campusId);
   }
-
-  /** 类别列表（IKKA1S 校区隔离）：campusId 非空按校区过滤（商品数同口径）；
-   *  空（平台缺省）=全量，商品数为全校区合计。 */
-  async categories(campusId?: string) {
-    const rows = await this.db.category.findMany({
-      where: campusId ? { campusId } : {},
-      orderBy: [{ sort: 'asc' }, { name: 'asc' }],
-      include: {
-        _count: {
-          select: { products: campusId ? { where: { campusId } } : true },
-        },
-      },
-    });
-    return rows.map(({ _count, ...row }) => ({
-      ...row,
-      productCount: _count.products,
-    }));
+  createCategory(body: CreateCategoryDto, operator: string, campusId: string) {
+    return this.marketingSvc.createCategory(body, operator, campusId);
   }
-  /** 新建类别（IKKA1S）：落上下文校区，名称校区内唯一。 */
-  async createCategory(
-    body: CreateCategoryDto,
-    operator: string,
-    campusId: string,
-  ) {
-    const duplicate = await this.db.category.findFirst({
-      where: { name: body.name, campusId },
-    });
-    if (duplicate) throw new BadRequestException('类别名称已存在');
-    const category = await this.db.category.create({
-      data: {
-        campusId,
-        name: body.name,
-        sort: body.sort ?? 0,
-        image: body.image ?? '',
-        hidden: body.hidden ?? false,
-      },
-    });
-    await this.audit(
-      operator,
-      'category.create',
-      'category',
-      category.id,
-      null,
-      { name: category.name, sort: category.sort, image: category.image },
-      campusId,
-    );
-    return category;
-  }
-  /** 修改类别（IKKA1S）：仅本校区类别可改；名称查重限本校区。 */
-  async updateCategory(
+  updateCategory(
     id: string,
     body: UpdateCategoryDto,
     operator: string,
     campusId: string,
   ) {
-    const found = await this.db.category.findUnique({ where: { id } });
-    if (!found || found.campusId !== campusId)
-      throw new NotFoundException('类别不存在');
-    if (body.name && body.name !== found.name) {
-      const duplicate = await this.db.category.findFirst({
-        where: { name: body.name, campusId, id: { not: id } },
-      });
-      if (duplicate) throw new BadRequestException('类别名称已存在');
-    }
-    const category = await this.db.category.update({
-      where: { id },
-      // Prisma 惯例：undefined 字段跳过更新（hidden 为类目可见性开关，校区级 IKKA1S）
-      data: {
-        name: body.name,
-        sort: body.sort,
-        image: body.image,
-        hidden: body.hidden,
-      },
-    });
-    await this.audit(
-      operator,
-      'category.update',
-      'category',
-      id,
-      { name: found.name, sort: found.sort, image: found.image },
-      { name: category.name, sort: category.sort, image: category.image },
-      campusId,
-    );
-    return category;
+    return this.marketingSvc.updateCategory(id, body, operator, campusId);
   }
-  /** 删除类别（IKKA1S）：仅本校区类别可删；商品数按本校区统计。 */
-  async deleteCategory(id: string, operator: string, campusId: string) {
-    const found = await this.db.category.findUnique({
-      where: { id },
-      include: {
-        _count: { select: { products: { where: { campusId } } } },
-      },
-    });
-    if (!found || found.campusId !== campusId)
-      throw new NotFoundException('类别不存在');
-    if (found._count.products)
-      throw new BadRequestException(
-        `本校区该类别下还有 ${found._count.products} 个商品，请先在商品管理中转移到其他类别`,
-      );
-    await this.db.category.delete({ where: { id } });
-    await this.audit(
-      operator,
-      'category.delete',
-      'category',
-      id,
-      { name: found.name, sort: found.sort },
-      null,
-      campusId,
-    );
+  deleteCategory(id: string, operator: string, campusId: string) {
+    return this.marketingSvc.deleteCategory(id, operator, campusId);
   }
-  /** 首页 Banner 管理（IK9RX2）：校园维度，sort 升序；删除为物理删。 */
-  /** Banner 列表（IKAJSL）：campusId 空 = 总部视角查全部并附 campusName。
-   *  IKB5PB：placement 可选过滤（支付广告位独立菜单只看 pay-success）。 */
-  async banners(
+  banners(
     campusId: string,
     placement?: string,
     status?: string,
     businessType = 'day',
   ) {
-    if (!['day', 'night'].includes(businessType))
-      throw new BadRequestException('业务类型不正确');
-    const xs = await this.db.banner.findMany({
-      where: {
-        ...(campusId ? { campusId } : {}),
-        businessType,
-        ...(placement ? { placement } : {}),
-        ...(status ? { status } : {}),
-      },
-      orderBy: [{ sort: 'asc' }, { id: 'asc' }],
-    });
-    if (campusId) return xs;
-    const campuses = await this.db.campus.findMany({
-      where: { status: { not: 'official' } },
-      select: { id: true, name: true, shortName: true },
-    });
-    const nameById = new Map(
-      campuses.map((c) => [c.id, c.shortName || c.name]),
-    );
-    return xs.map((x) => ({
-      ...x,
-      campusName: x.campusId ? (nameById.get(x.campusId) ?? '') : '全部校区',
-    }));
+    return this.marketingSvc.banners(campusId, placement, status, businessType);
   }
-  async createBanner(
-    body: CreateBannerDto,
-    operator: string,
-    campusId: string,
-  ) {
-    // IKAJSL→IKBW0A：Banner 校区自管——投放范围固定为操作者本校区（多校区
-    // 账号经切换校区换 token），不再接受 body.campusId 指定投放面；
-    // hq 投放通道已随权限矩阵移除。
-    if (!campusId) throw new BadRequestException('仅校区账号可创建 Banner');
-    const campus = await this.db.campus.findUnique({ where: { id: campusId } });
-    if (!campus || campus.status === 'official')
-      throw new BadRequestException('投放校区不存在');
-    // IKE9YC：page 跳转必须带路径（400 拦住后台漏填）
-    if (body.linkType === 'page' && !body.linkUrl?.trim())
-      throw new BadRequestException('配置了站内跳转，需填写页面路径');
-    const banner = await this.db.banner.create({
-      data: {
-        campusId,
-        businessType: body.businessType ?? 'day',
-        title: body.title,
-        subtitle: body.subtitle ?? '',
-        badge: body.badge ?? '',
-        color: body.color,
-        image: body.image || null,
-        // IK9SNN：图文详情，空 = 不可点；IKC1AD：详情长图为主口径
-        content: body.content || null,
-        detailImage: body.detailImage || null,
-        // IKA57F：展示位置，缺省首页轮播
-        placement: body.placement ?? 'home',
-        // IKE9YC：点击跳转，none=不跳（存量行为）；跳转优先于图文详情
-        linkType: body.linkType ?? 'none',
-        linkUrl: body.linkUrl?.trim() ?? '',
-        sort: body.sort ?? 0,
-      },
-    });
-    await this.audit(
-      operator,
-      'banner.create',
-      'banner',
-      banner.id,
-      null,
-      { title: banner.title, sort: banner.sort, campusId },
-      campusId,
-    );
-    return banner;
+  createBanner(body: CreateBannerDto, operator: string, campusId: string) {
+    return this.marketingSvc.createBanner(body, operator, campusId);
   }
-  async updateBanner(
+  updateBanner(
     id: string,
     body: UpdateBannerDto,
     operator: string,
     campusId: string,
   ) {
-    // hq（campusId 空）不受校区范围限制；校区视角仍限定本校区
-    const found = campusId
-      ? await this.db.banner.findFirst({ where: { id, campusId } })
-      : await this.db.banner.findUnique({ where: { id } });
-    if (!found) throw new NotFoundException('Banner 不存在');
-    // IKE9YC：page 跳转必须带路径（undefined 跳过校验，仅显式提交时拦）
-    if (body.linkType === 'page' && !body.linkUrl?.trim())
-      throw new BadRequestException('配置了站内跳转，需填写页面路径');
-    const banner = await this.db.banner.update({
-      where: { id },
-      // Prisma 惯例：undefined 跳过更新；image 用空串语义清空（DTO 已限制非空 URL）
-      data: {
-        title: body.title,
-        subtitle: body.subtitle,
-        badge: body.badge,
-        color: body.color,
-        image: body.image,
-        // IK9SNN：undefined 跳过；空串语义清空（存 null）。
-        // IKC1AD：detailImage 与 image 同款——undefined 跳过，空串清空
-        content: body.content === undefined ? undefined : body.content || null,
-        detailImage:
-          body.detailImage === undefined ? undefined : body.detailImage || null,
-        // IKA57F：undefined 跳过
-        placement: body.placement,
-        // IKE9YC：undefined 跳过；linkType 显式 none 或 linkUrl 空串即清空跳转
-        linkType: body.linkType,
-        linkUrl: body.linkUrl === undefined ? undefined : body.linkUrl.trim(),
-        sort: body.sort,
-        status: body.status,
-      },
-    });
-    await this.audit(
-      operator,
-      'banner.update',
-      'banner',
-      id,
-      { title: found.title, sort: found.sort, status: found.status },
-      { title: banner.title, sort: banner.sort, status: banner.status },
-      campusId,
-    );
-    return banner;
+    return this.marketingSvc.updateBanner(id, body, operator, campusId);
   }
-  async deleteBanner(id: string, operator: string, campusId: string) {
-    const found = campusId
-      ? await this.db.banner.findFirst({ where: { id, campusId } })
-      : await this.db.banner.findUnique({ where: { id } });
-    if (!found) throw new NotFoundException('Banner 不存在');
-    await this.db.banner.delete({ where: { id } });
-    await this.audit(
-      operator,
-      'banner.delete',
-      'banner',
-      id,
-      { title: found.title },
-      null,
-      campusId,
-    );
+  deleteBanner(id: string, operator: string, campusId: string) {
+    return this.marketingSvc.deleteBanner(id, operator, campusId);
   }
-  /** 促销活动管理（ADR-0006 / IKAHFF）：无 campusId，校园维度经 product 过滤；
-   *  无删除（留审计），已结束不可改。 */
-  /** IKB5PA：state 过滤（live/upcoming/ended/disabled，按时间窗读时判定），
-   *  不传 = 全部。口径与前台 promoState 一致。 */
-  async promotions(
+  promotions(
     campusId: string,
     state?: string,
     categoryId?: string,
     businessType = 'day',
   ) {
-    if (!['day', 'night'].includes(businessType))
-      throw new BadRequestException('业务类型不正确');
-    const xs = await this.db.promotion.findMany({
-      where: { product: { campusId, nightCatalog: businessType === 'night' } },
-      orderBy: { createdAt: 'desc' },
-      include: {
-        product: {
-          select: {
-            id: true,
-            name: true,
-            image: true,
-            price: true,
-            status: true,
-            categoryId: true,
-          },
-        },
-      },
-    });
-    // 搜索修复（2026-09-21 道哥反馈「秒杀搜索框搜不出」）：keywordHaystack 只
-    // 展开第一层字段，商品名在 product.name 第二层恒不命中——平铺 productName
-    // 进第一层（精准修，不动全局搜索深度）
-    let rows = xs.map((x) => ({
-      ...x,
-      productName: x.product?.name ?? '',
-      // 类别筛选（2026-09-21 道哥）：与商品库分类筛选同款 categoryId 参数，
-      // 平铺进第一层供 paginate keyword 与前端下拉消费
-      categoryId: x.product?.categoryId ?? '',
-    }));
-    if (categoryId) rows = rows.filter((x) => x.categoryId === categoryId);
-    if (!state) return rows;
-    const now = Date.now();
-    return rows.filter((x) => {
-      if (x.status === 'disabled') return state === 'disabled';
-      if (new Date(x.startsAt).getTime() > now) return state === 'upcoming';
-      if (new Date(x.endsAt).getTime() <= now) return state === 'ended';
-      return state === 'live';
-    });
+    return this.marketingSvc.promotions(
+      campusId,
+      state,
+      categoryId,
+      businessType,
+    );
   }
-  /** 同商品同期唯一（ADR-0006）：active 且窗口相交即拒（运行时兜底取 endsAt 最近）。 */
-  private async assertPromotionWindowFree(
-    productId: string,
-    startsAt: Date,
-    endsAt: Date,
-    selfId?: string,
-  ) {
-    const clash = await this.db.promotion.findFirst({
-      where: {
-        productId,
-        status: 'active',
-        ...(selfId ? { id: { not: selfId } } : {}),
-        startsAt: { lt: endsAt },
-        endsAt: { gt: startsAt },
-      },
-    });
-    if (clash)
-      throw new BadRequestException(
-        '该商品已有时间窗重叠的生效活动，同商品同期仅允许一个',
-      );
-  }
-  async createPromotion(
+  createPromotion(
     body: CreatePromotionDto,
     operator: string,
     campusId: string,
   ) {
-    const product = await this.db.product.findFirst({
-      where: { id: body.productId, campusId },
-    });
-    if (!product || product.status !== 'on-sale')
-      throw new BadRequestException('商品不存在或未上架');
-    const startsAt = new Date(body.startsAt);
-    const endsAt = new Date(body.endsAt);
-    if (!(endsAt > startsAt))
-      throw new BadRequestException('结束时间必须晚于开始时间');
-    if (endsAt.getTime() <= Date.now())
-      throw new BadRequestException('结束时间必须晚于当前时间');
-    if (body.price >= product.price)
-      throw new BadRequestException('促销价必须低于商品现价');
-    await this.assertPromotionWindowFree(body.productId, startsAt, endsAt);
-    const promo = await this.db.promotion.create({
-      data: {
-        productId: body.productId,
-        type: body.type,
-        price: body.price,
-        startsAt,
-        endsAt,
-      },
-    });
-    await this.audit(
-      operator,
-      'promotion.create',
-      'promotion',
-      promo.id,
-      null,
-      { product: product.name, type: promo.type, price: promo.price },
-      campusId,
-    );
-    return promo;
+    return this.marketingSvc.createPromotion(body, operator, campusId);
   }
-  async updatePromotion(
+  updatePromotion(
     id: string,
     body: UpdatePromotionDto,
     operator: string,
     campusId: string,
   ) {
-    const found = await this.db.promotion.findFirst({
-      where: { id, product: { campusId } },
-      include: { product: true },
-    });
-    if (!found) throw new NotFoundException('活动不存在');
-    if (found.endsAt.getTime() <= Date.now())
-      throw new BadRequestException('已结束的活动不可修改');
-    const startsAt = body.startsAt ? new Date(body.startsAt) : found.startsAt;
-    const endsAt = body.endsAt ? new Date(body.endsAt) : found.endsAt;
-    if (body.startsAt || body.endsAt) {
-      if (!(endsAt > startsAt))
-        throw new BadRequestException('结束时间必须晚于开始时间');
-      // 改窗后必须仍未结束
-      if (endsAt.getTime() <= Date.now())
-        throw new BadRequestException('结束时间必须晚于当前时间');
-    }
-    const price = body.price ?? found.price;
-    if (body.price !== undefined && price >= found.product.price)
-      throw new BadRequestException('促销价必须低于商品现价');
-    // 重新启用或改窗都需保证窗口独占
-    if (body.status === 'active' || body.startsAt || body.endsAt)
-      await this.assertPromotionWindowFree(
-        found.productId,
-        startsAt,
-        endsAt,
-        id,
-      );
-    const promo = await this.db.promotion.update({
-      where: { id },
-      data: {
-        price: body.price,
-        startsAt: body.startsAt ? startsAt : undefined,
-        endsAt: body.endsAt ? endsAt : undefined,
-        status: body.status,
-      },
-    });
-    await this.audit(
-      operator,
-      'promotion.update',
-      'promotion',
-      id,
-      { price: found.price, status: found.status },
-      { price: promo.price, status: promo.status },
-      campusId,
-    );
-    return promo;
+    return this.marketingSvc.updatePromotion(id, body, operator, campusId);
   }
+
   async lookupBarcode(barcode: string, campusId: string, costRead = true) {
     // 条码唯一改校区维度（IKAJSM）：本校区库内命中优先
     const product = await this.db.product.findFirst({
@@ -2136,6 +921,7 @@ export class AdminService {
       },
     };
   }
+
   async createProduct(
     body: CreateProductDto,
     operator: string,
@@ -2211,6 +997,7 @@ export class AdminService {
     );
     return product;
   }
+
   async updateProduct(
     id: string,
     body: UpdateProductDto,
@@ -2389,6 +1176,7 @@ export class AdminService {
       );
     return after;
   }
+
   /** 批量放行/回收（IKCKX4）：作用域=campusId（官方库视角只动官方行，
    *  本校区视角只动本校区行）；越界 id 由 updateMany 天然忽略，返回实际更新数。 */
   async batchUpdateProductStatus(
@@ -2418,6 +1206,7 @@ export class AdminService {
     );
     return { count: result.count };
   }
+
   /**
    * 校区从官方库导入商品（IKAJSO 道哥决策版）：复制官方资料落本校区，
    * 本地售价（price）/上下架（status）/库存（stock）自管——导入初始下架 +
@@ -2544,6 +1333,7 @@ export class AdminService {
       skipped,
     };
   }
+
   /**
    * 一键拉取官方库最新资料（IKAJSO）：只同步资料字段（名称/副题/划线价/
    * 标签/重量/图片/介绍/分类），不动本校区售价、上下架状态与库存；
@@ -2610,2011 +1400,148 @@ export class AdminService {
     );
     return after;
   }
-  async inventory(campusId: string, categoryId?: string, costRead = true) {
-    // IKA0VB 去批次：合成批次号/有效期已移除（零食饮料初期不做效期批次管理）。
-    const [items, campus] = await Promise.all([
-      // IKKRMY：库存总览复用商品行——成本字段同口径裁剪
-      this.products(
-        campusId,
-        undefined,
-        categoryId,
-        undefined,
-        undefined,
-        costRead,
-      ),
-      this.db.campus.findFirstOrThrow({ where: { id: campusId } }),
-    ]);
-    return items.map((x) => ({
-      ...x,
-      warehouse: campus.warehouseName,
-      warning: x.availableStock < 20,
-    }));
-  }
-  async stockIn(body: StockInDto, operator: string, campusId: string) {
-    const product = await this.db.product.findFirst({
-      where: { id: body.productId, campusId },
-    });
-    if (!product) throw new NotFoundException('商品不存在');
-    if (campusId !== OFFICIAL_CAMPUS_ID && product.procurementMode !== 'LOCAL')
-      throw new BadRequestException('只有本地采购商品可以手工采购入库');
-    const txn = await this.db.$transaction(async (tx) => {
-      const record = await tx.inventoryTxn.create({
-        data: {
-          productId: body.productId,
-          type: 'stock-in',
-          delta: body.quantity,
-          reason: body.reason,
-          operator,
-        },
-      });
-      const stocked = await tx.product.updateMany({
-        where: {
-          id: body.productId,
-          ...(campusId === OFFICIAL_CAMPUS_ID
-            ? {}
-            : { procurementMode: 'LOCAL' }),
-        },
-        data: { stock: { increment: body.quantity } },
-      });
-      if (stocked.count !== 1)
-        throw new BadRequestException('商品采购方式已变化，请刷新后重试');
-      return record;
-    });
-    await this.audit(
-      operator,
-      'inventory.stock-in',
-      'product',
-      body.productId,
-      { stock: product.stock },
-      { stock: product.stock + body.quantity, txnId: txn.id },
+  inventory(campusId: string, categoryId?: string, costRead = true) {
+    return this.supplyChainSvc.inventory(
       campusId,
+      categoryId,
+      costRead,
+      (...args) => this.products(...args),
     );
-    return txn;
   }
-  async adjustStock(body: AdjustStockDto, operator: string, campusId: string) {
-    if (!body.delta) throw new BadRequestException('调整数量不能为 0');
-    const { record, previousStock } = await this.db.$transaction(async (tx) => {
-      const [current] = await tx.$queryRaw<Array<{ stock: number }>>`
-        SELECT stock FROM "Product"
-        WHERE id = ${body.productId} AND "campusId" = ${campusId}
-        FOR UPDATE`;
-      if (!current) throw new NotFoundException('商品不存在');
-      if (current.stock + body.delta < 0)
-        throw new BadRequestException('调整后库存不能为负数');
-      const record = await tx.inventoryTxn.create({
-        data: {
-          productId: body.productId,
-          type: 'adjust',
-          delta: body.delta,
-          reason: body.reason,
-          operator,
-        },
-      });
-      await tx.product.update({
-        where: { id: body.productId },
-        data: { stock: { increment: body.delta } },
-      });
-      return { record, previousStock: current.stock };
-    });
-    await this.audit(
-      operator,
-      'inventory.adjust',
-      'product',
-      body.productId,
-      { stock: previousStock },
-      { stock: previousStock + body.delta, txnId: record.id },
-      campusId,
-    );
-    return record;
+  stockIn(body: StockInDto, operator: string, campusId: string) {
+    return this.supplyChainSvc.stockIn(body, operator, campusId);
   }
-  /**
-   * 盘点校准（IKD6FJ）：盘点 = 提交仓库实际清点数量，与 adjustStock 的增量调整
-   * 语义不同——这里只报「账面 vs 实际」的差额，系统自动算 delta 落 adjust 流水；
-   * 账实相符（delta=0）时不落流水，仅返回核对结果。
-   * IKY6QE：录入的是货架**实盘数**（与库存页「实际」列同口径 = 可售 + 锁定 +
-   * 夜宵预留）。已被待支付订单锁定的部分（lockedStock）和夜宵备货预留
-   * （nightReservedStock）都不属于可售，折算 可售 = 实盘 − 锁定 − 预留（不为负）；
-   * 流水差额按可售口径记。（此前直接把实盘数写成可售：有夜宵预留的商品盘点后
-   * 可售会虚高，一并修正。）
-   */
-  async stocktake(body: StocktakeDto, operator: string, campusId: string) {
-    if (body.countedQty < 0)
-      throw new BadRequestException('清点数量不能为负数');
-    const product = await this.db.product.findFirst({
-      where: { id: body.productId, campusId },
-    });
-    if (!product) throw new NotFoundException('商品不存在');
-    const settled = await this.db.$transaction(async (tx) => {
-      // 锁行后读写：避免与并发下单锁定交错，导致可售虚高
-      const [fresh] = await tx.$queryRaw<
-        Array<{
-          stock: number;
-          lockedStock: number;
-          nightReservedStock: number;
-        }>
-      >`SELECT stock, "lockedStock", "nightReservedStock" FROM "Product" WHERE id = ${product.id} FOR UPDATE`;
-      const before = Number(fresh?.stock ?? product.stock);
-      const lockedStock = Number(
-        fresh?.lockedStock ?? product.lockedStock ?? 0,
-      );
-      const reservedStock = Number(
-        fresh?.nightReservedStock ?? product.nightReservedStock ?? 0,
-      );
-      const target = Math.max(body.countedQty - lockedStock - reservedStock, 0);
-      const delta = target - before;
-      if (!delta)
-        return {
-          before,
-          lockedStock,
-          reservedStock,
-          target,
-          delta: 0,
-          applied: false as const,
-          txn: null,
-        };
-      const record = await tx.inventoryTxn.create({
-        data: {
-          productId: product.id,
-          type: 'adjust',
-          delta,
-          reason: body.reason?.trim()
-            ? `盘点校准：${body.reason.trim()}`
-            : '盘点校准',
-          operator,
-        },
-      });
-      await tx.product.update({
-        where: { id: product.id },
-        data: { stock: target },
-      });
-      return {
-        before,
-        lockedStock,
-        reservedStock,
-        target,
-        delta,
-        applied: true as const,
-        txn: record,
-      };
-    });
-    if (settled.applied)
-      await this.audit(
-        operator,
-        'inventory.stocktake',
-        'product',
-        product.id,
-        { stock: settled.before },
-        {
-          stock: settled.target,
-          countedQty: body.countedQty,
-          lockedStock: settled.lockedStock,
-          nightReservedStock: settled.reservedStock,
-          delta: settled.delta,
-          txnId: settled.txn.id,
-        },
-        campusId,
-      );
-    return {
-      productId: product.id,
-      before: settled.before,
-      countedQty: body.countedQty,
-      lockedStock: settled.lockedStock,
-      nightReservedStock: settled.reservedStock,
-      stock: settled.target,
-      delta: settled.delta,
-      applied: settled.applied,
-    };
+  adjustStock(body: AdjustStockDto, operator: string, campusId: string) {
+    return this.supplyChainSvc.adjustStock(body, operator, campusId);
   }
-  /**
-   * 盘点统计（IKRSIX #85，道哥 2026-10-30）：按盘点原因聚合核减流水——
-   * 流水口径 = type=adjust 且 reason 带「盘点校准」前缀（service.stocktake
-   * 落值；人工核减/采购入库等其他流水不混入）。count=流水条数（含盘盈）；
-   * totalQty=核减数量和（delta<0 取绝对值，盘盈不进核减合计）；
-   * totalCost/products.cost=数量×商品当前每零售单位成本（InventoryTxn 无
-   * 成本快照，估算口径与订单行成本快照一致，见 unitCostFenOf）。
-   * start/end 过滤 createdAt（北京时间自然日），缺省本月。
-   */
-  async stocktakeStats(start?: string, end?: string, campusId?: string) {
-    const today = beijingDate();
-    const { startAt, endAt } = requireBeijingDateRange(
-      start,
-      end,
-      `${today.slice(0, 7)}-01`,
-      today,
-    );
-    const txns = await this.db.inventoryTxn.findMany({
-      where: {
-        type: 'adjust',
-        reason: { startsWith: '盘点校准' },
-        createdAt: { gte: startAt, lte: endAt },
-        ...(campusId ? { product: { campusId } } : {}),
-      },
-      include: {
-        product: {
-          select: {
-            id: true,
-            name: true,
-            procurementMode: true,
-            wholesalePrice: true,
-            localPurchasePrice: true,
-            unitsPerCase: true,
-          },
-        },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
-    const byReason = new Map<
-      string,
-      {
-        reason: string;
-        count: number;
-        totalQty: number;
-        totalCost: number;
-        products: Map<
-          string,
-          { productId: string; productName: string; qty: number; cost: number }
-        >;
-      }
-    >();
-    for (const t of txns) {
-      // 老数据自由文本（如「盘点校准：库房潮湿受潮」）剥离前缀后按余文归组
-      const reason =
-        t.reason === '盘点校准'
-          ? '未填写原因'
-          : t.reason.replace(/^盘点校准：/, '');
-      const cur = byReason.get(reason) ?? {
-        reason,
-        count: 0,
-        totalQty: 0,
-        totalCost: 0,
-        products: new Map<
-          string,
-          {
-            productId: string;
-            productName: string;
-            qty: number;
-            cost: number;
-          }
-        >(),
-      };
-      cur.count += 1;
-      const reducedQty = t.delta < 0 ? -t.delta : 0;
-      const cost = reducedQty * this.unitCostFenOf(t.product);
-      cur.totalQty += reducedQty;
-      cur.totalCost += cost;
-      const p = cur.products.get(t.productId) ?? {
-        productId: t.product.id,
-        productName: t.product.name,
-        qty: 0,
-        cost: 0,
-      };
-      p.qty += reducedQty;
-      p.cost += cost;
-      cur.products.set(t.productId, p);
-      byReason.set(reason, cur);
-    }
-    return {
-      items: [...byReason.values()].map((r) => ({
-        reason: r.reason,
-        count: r.count,
-        totalQty: r.totalQty,
-        totalCost: r.totalCost,
-        products: [...r.products.values()],
-      })),
-    };
+  stocktake(body: StocktakeDto, operator: string, campusId: string) {
+    return this.supplyChainSvc.stocktake(body, operator, campusId);
   }
-  /** 商品每零售单位成本口径（IKFOPQ 与支付时行快照一致）：LOCAL=本地进货价
-   *  （分/零售单位）| HQ=批发价快照（分/零售单位）| 历史未确认=批发价按含量折算。 */
-  private unitCostFenOf(p: {
-    procurementMode: string | null;
-    wholesalePrice: number;
-    localPurchasePrice: number | null;
-    unitsPerCase: number;
-  }) {
-    if (p.procurementMode === 'LOCAL') return p.localPurchasePrice ?? 0;
-    if (p.procurementMode === 'HQ') return p.wholesalePrice;
-    return perRetailUnitCostFen(p.wholesalePrice, p.unitsPerCase);
+  stocktakeStats(start?: string, end?: string, campusId?: string) {
+    return this.supplyChainSvc.stocktakeStats(start, end, campusId);
   }
-  /**
-   * 采购申请列表（IKD6FJ）：校区看本校区，hq 跨校区（附校区名）。
-   * status 空查全部；默认按提交时间倒序。
-   */
-  // ==================== 订货批次（IKFOQ0 2026-09-15 grilling 定版）====================
-  // 批次=总部起止窗口+可订商品范围；校区一批次一张订货单按件订（unitsPerCase
-  // 快照换算）；审核确认不锁库存（IKJC1R 订货驱动采购），发货只扣实库（IKFOQ2）。
-
-  /** 批次阶段（grilling #9）：时间窗推导 + 手动关闭，不落状态字段。 */
-  private restockPhase(b: {
-    startAt: Date;
-    endAt: Date;
-    closedAt: Date | null;
-  }) {
-    if (b.closedAt) return 'closed' as const;
-    const now = Date.now();
-    if (now < b.startAt.getTime()) return 'upcoming' as const;
-    if (now > b.endAt.getTime()) return 'ended' as const;
-    return 'open' as const;
+  restockBatches(hqScope: boolean, campusId: string) {
+    return this.supplyChainSvc.restockBatches(hqScope, campusId);
   }
-
-  private restockBatchView(b: {
-    id: string;
-    name: string;
-    startAt: Date;
-    endAt: Date;
-    closedAt: Date | null;
-    createdBy: string;
-    createdByName: string;
-    createdAt: Date;
-  }) {
-    return { ...b, phase: this.restockPhase(b) };
+  createRestockBatch(body: CreateRestockBatchDto, operator: string) {
+    return this.supplyChainSvc.createRestockBatch(body, operator);
   }
-
-  /** 官方库在售全集（IKFOQ0 第二轮：批次范围恒等此集合，不再勾选落快照）。 */
-  private officialOnSaleProducts() {
-    return this.db.product.findMany({
-      // IKKRMX：批次范围=平台目录在售行，组织目录行（同落伪校区）不入池
-      where: {
-        campusId: OFFICIAL_CAMPUS_ID,
-        status: 'on-sale',
-        organizationId: null,
-      },
-      select: {
-        id: true,
-        name: true,
-        price: true,
-        image: true,
-        retailUnit: true,
-        wholesaleUnit: true,
-        unitsPerCase: true,
-        status: true,
-        // IKG7B9：订货单编辑器商品筛选（类别下拉）需要类别归属
-        categoryId: true,
-        category: { select: { name: true } },
-      },
-      orderBy: { name: 'asc' },
-    });
-  }
-
-  async restockBatches(hqScope: boolean, campusId: string) {
-    const rows = await this.db.restockBatch.findMany({
-      orderBy: { startAt: 'desc' },
-    });
-    const orders = await this.db.restockOrder.findMany({
-      where: hqScope ? {} : { campusId },
-      select: { batchId: true, status: true },
-    });
-    const agg = new Map<
-      string,
-      {
-        orderTotal: number;
-        orderConfirmed: number;
-        orderShipped: number;
-        orderReceived: number;
-      }
-    >();
-    for (const o of orders) {
-      const cur = agg.get(o.batchId) ?? {
-        orderTotal: 0,
-        orderConfirmed: 0,
-        orderShipped: 0,
-        orderReceived: 0,
-      };
-      cur.orderTotal += 1;
-      // IKFOQ2：shipped/received 是 confirmed 的下游态，统计按最远进度
-      if (['confirmed', 'shipped', 'received'].includes(o.status))
-        cur.orderConfirmed += 1;
-      if (['shipped', 'received'].includes(o.status)) cur.orderShipped += 1;
-      if (o.status === 'received') cur.orderReceived += 1;
-      agg.set(o.batchId, cur);
-    }
-    return rows.map((b) => ({
-      ...this.restockBatchView(b),
-      orderTotal: agg.get(b.id)?.orderTotal ?? 0,
-      orderConfirmed: agg.get(b.id)?.orderConfirmed ?? 0,
-      orderShipped: agg.get(b.id)?.orderShipped ?? 0,
-      orderReceived: agg.get(b.id)?.orderReceived ?? 0,
-    }));
-  }
-
-  async createRestockBatch(body: CreateRestockBatchDto, operator: string) {
-    const startAt = new Date(body.startAt);
-    const endAt = new Date(body.endAt);
-    if (endAt <= startAt)
-      throw new BadRequestException('结束时间必须晚于开始时间');
-    const account = await this.db.adminAccount.findUnique({
-      where: { id: operator },
-      select: { nickname: true },
-    });
-    const row = await this.db.restockBatch.create({
-      data: {
-        name: body.name.trim(),
-        startAt,
-        endAt,
-        createdBy: operator,
-        createdByName: account?.nickname ?? '',
-      },
-    });
-    await this.audit(
-      operator,
-      'restock.batch-create',
-      'restock-batch',
-      row.id,
-      null,
-      { name: row.name, startAt, endAt },
-      HQ_CAMPUS_ID,
-    );
-    return this.restockBatchView(row);
-  }
-
-  async updateRestockBatch(
+  updateRestockBatch(
     id: string,
     body: UpdateRestockBatchDto,
     operator: string,
   ) {
-    const before = await this.db.restockBatch.findUnique({ where: { id } });
-    if (!before) throw new NotFoundException('订货批次不存在');
-    const phase = this.restockPhase(before);
-    if (phase === 'ended' || phase === 'closed')
-      throw new BadRequestException('批次已结束或已关闭，不可修改');
-    const startAt = body.startAt ? new Date(body.startAt) : before.startAt;
-    const endAt = body.endAt ? new Date(body.endAt) : before.endAt;
-    if (endAt <= startAt)
-      throw new BadRequestException('结束时间必须晚于开始时间');
-    const row = await this.db.restockBatch.update({
-      where: { id },
-      data: { name: body.name?.trim() ?? before.name, startAt, endAt },
-    });
-    await this.audit(
-      operator,
-      'restock.batch-update',
-      'restock-batch',
-      id,
-      { name: before.name, startAt: before.startAt, endAt: before.endAt },
-      { name: row.name, startAt, endAt },
-      HQ_CAMPUS_ID,
-    );
-    return this.restockBatchView(row);
+    return this.supplyChainSvc.updateRestockBatch(id, body, operator);
   }
-
-  async closeRestockBatch(id: string, operator: string) {
-    const before = await this.db.restockBatch.findUnique({ where: { id } });
-    if (!before) throw new NotFoundException('订货批次不存在');
-    if (before.closedAt) return this.restockBatchView(before); // 幂等
-    const row = await this.db.restockBatch.update({
-      where: { id },
-      data: { closedAt: new Date() },
-    });
-    await this.audit(
-      operator,
-      'restock.batch-close',
-      'restock-batch',
-      id,
-      { closedAt: null },
-      { closedAt: row.closedAt },
-      HQ_CAMPUS_ID,
-    );
-    return this.restockBatchView(row);
+  closeRestockBatch(id: string, operator: string) {
+    return this.supplyChainSvc.closeRestockBatch(id, operator);
   }
-
-  /** 批次详情：可订商品=官方在售实时全集（IKFOQ0 第二轮恒等全集）+ 订货单。 */
-  async restockBatchDetail(id: string, hqScope: boolean, campusId: string) {
-    const batch = await this.db.restockBatch.findUnique({ where: { id } });
-    if (!batch) throw new NotFoundException('订货批次不存在');
-    const items = (await this.officialOnSaleProducts()).map((p) => ({
-      productId: p.id,
-      product: p,
-    }));
-    const orders = await this.db.restockOrder.findMany({
-      where: hqScope ? { batchId: id } : { batchId: id, campusId },
-      include: {
-        campus: { select: { id: true, name: true, shortName: true } },
-        items: true,
-        shipment: { select: { shippedAt: true, receivedAt: true } },
-      },
-      orderBy: { updatedAt: 'desc' },
-    });
-    // IKFOQ1 毛利预估：批发价合计（confirmed 单，实时价）− 全部采购单已收金额
-    const confirmedItems = orders
-      .filter((o) => o.status === 'confirmed')
-      .flatMap((o) => o.items);
-    const priceById = new Map(
-      (
-        await this.db.product.findMany({
-          where: {
-            id: { in: [...new Set(confirmedItems.map((i) => i.productId))] },
-          },
-          select: { id: true, price: true },
-        })
-      ).map((p) => [p.id, p.price]),
-    );
-    const wholesaleTotal = confirmedItems.reduce(
-      (sum, i) =>
-        sum + i.cases * i.unitsPerCase * (priceById.get(i.productId) ?? 0),
-      0,
-    );
-    const pos = hqScope
-      ? await this.db.purchaseOrder.findMany({
-          where: { batchId: id },
-          select: {
-            id: true,
-            closedAt: true,
-            items: {
-              select: {
-                receivedCases: true,
-                unitCost: true,
-                unitsPerCase: true,
-              },
-            },
-          },
-        })
-      : [];
-    // IKFOPR 按听报价：已收金额=件数×听数×每听单价
-    const purchaseReceivedTotal = pos.reduce(
-      (sum, po) =>
-        sum +
-        po.items.reduce(
-          (s2, i) => s2 + i.receivedCases * i.unitCost * i.unitsPerCase,
-          0,
-        ),
-      0,
-    );
-    return {
-      ...this.restockBatchView(batch),
-      items,
-      wholesaleTotal,
-      // 采购和毛利是平台财务数据，校区只能读取自己的订货金额。
-      ...(hqScope
-        ? {
-            purchaseReceivedTotal,
-            grossEstimate: wholesaleTotal - purchaseReceivedTotal,
-          }
-        : {}),
-      orders: orders.map((o) => ({
-        id: o.id,
-        campusId: o.campusId,
-        campusName: o.campus.name,
-        campusShortName: o.campus.shortName,
-        status: o.status,
-        shippedAt: o.shipment?.shippedAt ?? null,
-        receivedAt: o.shipment?.receivedAt ?? null,
-        totalCases: o.items.reduce((s, i) => s + i.cases, 0),
-        totalUnits: o.items.reduce((s, i) => s + i.cases * i.unitsPerCase, 0),
-        submitByName: o.submitByName,
-        submittedAt: o.submittedAt,
-        auditByName: o.auditByName,
-        auditNote: o.auditNote,
-        auditAt: o.auditAt,
-        items: o.items,
-      })),
-    };
+  restockBatchDetail(id: string, hqScope: boolean, campusId: string) {
+    return this.supplyChainSvc.restockBatchDetail(id, hqScope, campusId);
   }
-
-  async restockOrders(
+  restockOrders(
     hqScope: boolean,
     campusId: string,
     query: { batchId?: string; status?: string },
   ) {
-    const rows = await this.db.restockOrder.findMany({
-      where: {
-        ...(hqScope ? {} : { campusId }),
-        ...(query.batchId ? { batchId: query.batchId } : {}),
-        ...(query.status ? { status: query.status } : {}),
-      },
-      include: {
-        batch: {
-          select: {
-            id: true,
-            name: true,
-            startAt: true,
-            endAt: true,
-            closedAt: true,
-          },
-        },
-        campus: { select: { id: true, name: true, shortName: true } },
-        items: true,
-        shipment: { select: { shippedAt: true, receivedAt: true } },
-      },
-      orderBy: { updatedAt: 'desc' },
-    });
-    return rows.map((o) => ({
-      id: o.id,
-      batchId: o.batchId,
-      batchName: o.batch.name,
-      batchPhase: this.restockPhase(o.batch),
-      campusId: o.campusId,
-      campusName: o.campus.name,
-      campusShortName: o.campus.shortName,
-      status: o.status,
-      shippedAt: o.shipment?.shippedAt ?? null,
-      receivedAt: o.shipment?.receivedAt ?? null,
-      totalCases: o.items.reduce((s, i) => s + i.cases, 0),
-      totalUnits: o.items.reduce((s, i) => s + i.cases * i.unitsPerCase, 0),
-      itemCount: o.items.length,
-      submitByName: o.submitByName,
-      submittedAt: o.submittedAt,
-      auditByName: o.auditByName,
-      auditNote: o.auditNote,
-      auditAt: o.auditAt,
-      updatedAt: o.updatedAt,
-    }));
+    return this.supplyChainSvc.restockOrders(hqScope, campusId, query);
   }
-
-  /** 订货单详情（行含官方商品资料与换算）。校区只能看本校区单。 */
-  async restockOrderDetail(id: string, hqScope: boolean, campusId: string) {
-    const o = await this.db.restockOrder.findUnique({
-      where: { id },
-      include: {
-        batch: {
-          select: {
-            id: true,
-            name: true,
-            startAt: true,
-            endAt: true,
-            closedAt: true,
-          },
-        },
-        campus: { select: { id: true, name: true, shortName: true } },
-        items: {
-          include: {
-            product: {
-              select: {
-                id: true,
-                name: true,
-                image: true,
-                retailUnit: true,
-                wholesaleUnit: true,
-                unitsPerCase: true,
-              },
-            },
-          },
-        },
-        shipment: true,
-      },
-    });
-    if (!o) throw new NotFoundException('订货单不存在');
-    if (!hqScope && o.campusId !== campusId)
-      throw new ForbiddenException('只能查看本校区订货单');
-    return {
-      ...o,
-      batchPhase: this.restockPhase(o.batch),
-      batchName: o.batch.name,
-      campusName: o.campus.name,
-      campusShortName: o.campus.shortName,
-    };
+  restockOrderDetail(id: string, hqScope: boolean, campusId: string) {
+    return this.supplyChainSvc.restockOrderDetail(id, hqScope, campusId);
   }
-
-  private async restockOrderForCampus(batchId: string) {
-    const batch = await this.db.restockBatch.findUnique({
-      where: { id: batchId },
-    });
-    if (!batch) throw new NotFoundException('订货批次不存在');
-    const phase = this.restockPhase(batch);
-    if (phase !== 'open')
-      throw new BadRequestException(
-        phase === 'upcoming'
-          ? '批次尚未开始，开始后才能订货'
-          : '批次已结束或已关闭，不能再订货',
-      );
-    return batch;
-  }
-
-  /**
-   * 提交订货单（IKJCJF 多单制）：填完即提交，每次生成一张新单（无草稿）；
-   * 一批次一校区可多张，各自独立流转（审核/发货/到货）。
-   * 商品必须是官方库在售行（IKFOQ0 第二轮恒等全集）。
-   */
-  async saveRestockOrder(
+  saveRestockOrder(
     batchId: string,
     body: SaveRestockOrderDto,
     operator: string,
     campusId: string,
   ) {
-    await this.restockOrderForCampus(batchId);
-    if (!body.items.length) throw new BadRequestException('请先填写订货商品');
-    // 去重 + 行内校验；商品必须是官方库在售行（IKFOQ0 第二轮恒等全集）
-    const seen = new Set<string>();
-    const items = body.items.filter((i) => {
-      if (seen.has(i.productId)) return false;
-      seen.add(i.productId);
-      return true;
-    });
-    const officials = await this.db.product.findMany({
-      where: {
-        id: { in: items.map((i) => i.productId) },
-        campusId: OFFICIAL_CAMPUS_ID,
-        status: 'on-sale',
-        // IKKRMX：订货范围=平台目录行，组织目录行（同落伪校区）不可订
-        organizationId: null,
-      },
-      select: { id: true, unitsPerCase: true },
-    });
-    if (officials.length !== items.length)
-      throw new BadRequestException('部分商品不在官方库在售范围，无法订货');
-    const unitsById = new Map(officials.map((p) => [p.id, p.unitsPerCase]));
-    const account = await this.db.adminAccount.findUnique({
-      where: { id: operator },
-      select: { nickname: true },
-    });
-    const row = await this.db.$transaction(async (tx) => {
-      const order = await tx.restockOrder.create({
-        data: {
-          batchId,
-          campusId,
-          status: 'submitted',
-          submitBy: operator,
-          submitByName: account?.nickname ?? '',
-          submittedAt: new Date(),
-          items: {
-            create: items.map((i) => ({
-              productId: i.productId,
-              cases: i.cases,
-              unitsPerCase: unitsById.get(i.productId) ?? 1,
-              remark: i.remark?.trim() ?? '',
-            })),
-          },
-        },
-        include: {
-          items: {
-            include: {
-              product: {
-                select: {
-                  id: true,
-                  name: true,
-                  image: true,
-                  retailUnit: true,
-                  wholesaleUnit: true,
-                  unitsPerCase: true,
-                },
-              },
-            },
-          },
-          // IKFOQ2：shipped 横幅+确认到货入口；received 展示到货时间
-          shipment: {
-            select: { id: true, shippedAt: true, receivedAt: true, note: true },
-          },
-        },
-      });
-      return order;
-    });
-    await this.audit(
+    return this.supplyChainSvc.saveRestockOrder(
+      batchId,
+      body,
       operator,
-      'restock.order-submit',
-      'restock-order',
-      row.id,
-      null,
-      { status: 'submitted', itemCount: items.length },
       campusId,
     );
-    return row;
   }
-
-  /**
-   * 校区删除订货单（IKJCJF，替代原撤回）：仅 submitted（总部审核前）可删，
-   * 物理删除（连同行）；confirmed 起已进采购聚合不可删。
-   */
-  async deleteRestockOrder(
-    orderId: string,
-    operator: string,
-    campusId: string,
-  ) {
-    const order = await this.db.restockOrder.findUnique({
-      where: { id: orderId },
-      select: { id: true, status: true, campusId: true },
-    });
-    if (!order || order.campusId !== campusId)
-      throw new NotFoundException('订货单不存在');
-    if (order.status !== 'submitted')
-      throw new BadRequestException('只有待审核的订货单可以删除');
-    await this.db.$transaction(async (tx) => {
-      await tx.restockOrderItem.deleteMany({ where: { orderId } });
-      await tx.restockOrder.delete({ where: { id: orderId } });
-    });
-    await this.audit(
-      operator,
-      'restock.order-delete',
-      'restock-order',
-      orderId,
-      { status: 'submitted' },
-      { deleted: true },
-      campusId,
-    );
-    return { id: orderId, deleted: true };
+  deleteRestockOrder(orderId: string, operator: string, campusId: string) {
+    return this.supplyChainSvc.deleteRestockOrder(orderId, operator, campusId);
   }
-
-  /** 总部审核（IKJC1R 不锁库存）：confirm 确认、reject 驳回、revoke 撤销回待审核。 */
-  async auditRestockOrder(
+  auditRestockOrder(
     orderId: string,
     body: AuditRestockOrderDto,
     operator: string,
   ) {
-    const order = await this.db.restockOrder.findUnique({
-      where: { id: orderId },
-      include: { items: true },
-    });
-    if (!order) throw new NotFoundException('订货单不存在');
-    const account = await this.db.adminAccount.findUnique({
-      where: { id: operator },
-      select: { nickname: true },
-    });
-    const note = body.note?.trim() ?? '';
-    const auditData = {
-      auditBy: operator,
-      auditByName: account?.nickname ?? '',
-      auditNote: note,
-      auditAt: new Date(),
-    };
-
-    if (body.action === 'confirm') {
-      if (order.status !== 'submitted')
-        throw new BadRequestException('只有已提交的订货单可以确认');
-      // IKJC1R（2026-09-30 道哥定稿）：订货=需求单驱动采购（先订后买），
-      // 不再校验总部仓铺货/可用量、不再锁库存——货按订货量向供应商采购，
-      // 到货经验收入库进总部仓（未铺货行自动建档）。
-      const row = await this.db.restockOrder.update({
-        where: { id: order.id },
-        data: { status: 'confirmed', ...auditData },
-      });
-      await this.audit(
-        operator,
-        'restock.order-confirm',
-        'restock-order',
-        order.id,
-        { status: order.status },
-        { status: 'confirmed', note },
-        order.campusId,
-      );
-      return { id: row.id, status: row.status };
-    }
-
-    if (body.action === 'reject') {
-      if (order.status !== 'submitted')
-        throw new BadRequestException('只有已提交的订货单可以驳回');
-      const row = await this.db.restockOrder.update({
-        where: { id: order.id },
-        data: { status: 'rejected', ...auditData },
-      });
-      await this.audit(
-        operator,
-        'restock.order-reject',
-        'restock-order',
-        order.id,
-        { status: order.status },
-        { status: 'rejected', note },
-        order.campusId,
-      );
-      return { id: row.id, status: row.status };
-    }
-
-    // revoke：confirmed → submitted（IKJC1R：无锁可释放，仅回状态）。
-    // IKFOQ1：批次已生成采购单的订货单禁撤销——采购依据不能被抽走。
-    if (order.status !== 'confirmed')
-      throw new BadRequestException('只有已确认的订货单可以撤销确认');
-    const poExists = await this.db.purchaseOrder.findFirst({
-      where: { batchId: order.batchId },
-      select: { id: true },
-    });
-    if (poExists)
-      throw new BadRequestException(
-        '该批次已生成采购单，订货单不能撤销确认；如需调整请走采购单关闭/重开',
-      );
-    // IKJC1R：确认已不锁库存，撤销对称不释放
-    const row = await this.db.restockOrder.update({
-      where: { id: order.id },
-      data: { status: 'submitted', ...auditData },
-    });
-    await this.audit(
-      operator,
-      'restock.order-revoke',
-      'restock-order',
-      order.id,
-      { status: 'confirmed' },
-      { status: 'submitted', note },
-      order.campusId,
-    );
-    return { id: row.id, status: 'submitted' as const };
+    return this.supplyChainSvc.auditRestockOrder(orderId, body, operator);
   }
-
-  // ==================== 采购单（IKFOQ1 2026-09-15 grilling 定版）====================
-  // 批次已确认订货单一键聚合生成（供应商名称必填，一期不建档案）；快捷全收
-  // （预填欠收可改小）；坏品入库再出库（到货全入库存，坏品自动出库扣回）；
-  // 状态推导（待到货/部分到货/已收齐）+手动关闭可重开；金额=行单价×已收数量，
-  // 行单价快照预填 costPrice 可改（IQ7）；批次详情预估毛利=批发价合计−已收金额（IQ8）。
-
-  /** 采购单推导状态：closedAt 优先；已收 0 待到货 / 部分 / 已收齐（grilling #5）。 */
-  private purchasePhase(
-    po: { closedAt: Date | null },
-    items: { requiredCases: number; receivedCases: number }[],
-  ) {
-    if (po.closedAt) return 'closed';
-    const required = items.reduce((s, i) => s + i.requiredCases, 0);
-    const received = items.reduce((s, i) => s + i.receivedCases, 0);
-    if (received === 0) return 'pending';
-    return received >= required ? 'completed' : 'partial';
-  }
-
-  /**
-   * 手动采购记录（IKRSIX #97，道哥 2026-10-30）：校区自主零星采购台账——
-   * 纯登记不动库存/不落 InventoryTxn（与订货批次流正交）；到期预警
-   * （expiresAt 距今 ≤30 天 expiring / 已过 expired）服务端按北京时间
-   * 算好下发，前端不自行判。start/end 过滤 purchasedAt（自然日），缺省本月。
-   */
-  async createPurchaseRecord(
+  createPurchaseRecord(
     body: CreatePurchaseRecordDto,
     operator: string,
     campusId: string,
   ) {
-    const purchasedAt = new Date(body.purchasedAt);
-    if (Number.isNaN(purchasedAt.getTime()))
-      throw new BadRequestException('入库日期不合法');
-    const expiresAt = body.expiresAt ? new Date(body.expiresAt) : null;
-    if (body.expiresAt && Number.isNaN(expiresAt!.getTime()))
-      throw new BadRequestException('过期时间不合法');
-    const row = await this.db.purchaseRecord.create({
-      data: {
-        campusId,
-        productName: body.productName.trim(),
-        qty: body.qty,
-        price: body.price,
-        expiresAt,
-        purchasedAt,
-        remark: body.remark?.trim() ?? '',
-        createdBy: operator,
-      },
-    });
-    await this.audit(
-      operator,
-      'purchase-record.create',
-      'purchase-record',
-      row.id,
-      null,
-      {
-        productName: row.productName,
-        qty: row.qty,
-        price: row.price,
-        purchasedAt: row.purchasedAt.toISOString(),
-      },
-      campusId,
-    );
-    return row;
+    return this.supplyChainSvc.createPurchaseRecord(body, operator, campusId);
   }
-  async purchaseRecords(
+  purchaseRecords(
     start?: string,
     end?: string,
     campusId?: string,
     keyword?: string,
   ) {
-    const today = beijingDate();
-    const { startAt, endAt } = requireBeijingDateRange(
-      start,
-      end,
-      `${today.slice(0, 7)}-01`,
-      today,
-    );
-    const kw = keyword?.trim();
-    const rows = await this.db.purchaseRecord.findMany({
-      where: {
-        ...(campusId ? { campusId } : {}),
-        purchasedAt: { gte: startAt, lte: endAt },
-        ...(kw ? { productName: { contains: kw } } : {}),
-      },
-      orderBy: { purchasedAt: 'desc' },
-    });
-    const names = await this.operatorNames(rows.map((r) => r.createdBy));
-    // 到期预警口径：expired=到期时刻已过北京时间今日 0 点；expiring=到期日
-    // 距今 ≤30 自然日（按 UTC 日界差取整，'YYYY-MM-DD' 串落库即 UTC 零点，
-    // 不受北京 8 小时偏移影响——ceil 会把 30 天整算成 31 天）
-    const todayStart = parseBeijingDateStart(today).getTime();
-    const todayUtc = new Date(`${today}T00:00:00Z`).getTime();
-    const DAY_MS = 86400 * 1000;
-    return rows.map((r) => {
-      const expired = r.expiresAt != null && r.expiresAt.getTime() < todayStart;
-      const daysToExpiry =
-        r.expiresAt == null
-          ? null
-          : Math.floor((r.expiresAt.getTime() - todayUtc) / DAY_MS);
-      return {
-        id: r.id,
-        campusId: r.campusId,
-        productName: r.productName,
-        qty: r.qty,
-        price: r.price,
-        expiresAt: r.expiresAt ? r.expiresAt.toISOString() : null,
-        purchasedAt: r.purchasedAt.toISOString(),
-        remark: r.remark,
-        createdBy: r.createdBy,
-        createdByName: names.get(r.createdBy) ?? r.createdBy,
-        createdAt: r.createdAt.toISOString(),
-        // IKRSIX #97：到期预警服务端算好——≤30 天 expiring，已过 expired
-        expiring: !expired && daysToExpiry != null && daysToExpiry <= 30,
-        expired,
-      };
-    });
+    return this.supplyChainSvc.purchaseRecords(start, end, campusId, keyword);
   }
-
-  async purchaseOrders() {
-    const rows = await this.db.purchaseOrder.findMany({
-      include: {
-        batch: {
-          select: {
-            id: true,
-            name: true,
-            startAt: true,
-            endAt: true,
-            closedAt: true,
-          },
-        },
-        items: {
-          select: {
-            requiredCases: true,
-            receivedCases: true,
-            badCases: true,
-            unitCost: true,
-            unitsPerCase: true,
-          },
-        },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
-    return rows.map((po) => {
-      const requiredCases = po.items.reduce((s, i) => s + i.requiredCases, 0);
-      const receivedCases = po.items.reduce((s, i) => s + i.receivedCases, 0);
-      const badCases = po.items.reduce((s, i) => s + i.badCases, 0);
-      return {
-        id: po.id,
-        batchId: po.batchId,
-        batchName: po.batch.name,
-        batchPhase: this.restockPhase(po.batch),
-        supplierName: po.supplierName,
-        phase: this.purchasePhase(po, po.items),
-        lineCount: po.items.length,
-        requiredCases,
-        receivedCases,
-        badCases,
-        // 金额口径（IQ7+IKFOPR 按听报价）：行金额=件数×听数×每听单价
-        totalCost: po.items.reduce(
-          (s, i) => s + i.requiredCases * i.unitCost * i.unitsPerCase,
-          0,
-        ),
-        receivedCost: po.items.reduce(
-          (s, i) => s + i.receivedCases * i.unitCost * i.unitsPerCase,
-          0,
-        ),
-        closedAt: po.closedAt,
-        createdByName: po.createdByName,
-        createdAt: po.createdAt,
-        updatedAt: po.updatedAt,
-      };
-    });
+  purchaseOrders() {
+    return this.supplyChainSvc.purchaseOrders();
   }
-
-  /** 采购单详情（行含商品资料、应收/已收/欠收、单价）。 */
-  async purchaseOrderDetail(id: string) {
-    const po = await this.db.purchaseOrder.findUnique({
-      where: { id },
-      include: {
-        batch: {
-          select: {
-            id: true,
-            name: true,
-            startAt: true,
-            endAt: true,
-            closedAt: true,
-          },
-        },
-        items: {
-          include: {
-            product: {
-              select: {
-                id: true,
-                name: true,
-                image: true,
-                retailUnit: true,
-                wholesaleUnit: true,
-              },
-            },
-          },
-          orderBy: { id: 'asc' },
-        },
-      },
-    });
-    if (!po) throw new NotFoundException('采购单不存在');
-    return {
-      id: po.id,
-      batchId: po.batchId,
-      batchName: po.batch.name,
-      batchPhase: this.restockPhase(po.batch),
-      supplierName: po.supplierName,
-      phase: this.purchasePhase(po, po.items),
-      supplier: po.supplierName,
-      closedAt: po.closedAt,
-      closedNote: po.closedNote,
-      closedByName: po.closedByName,
-      createdByName: po.createdByName,
-      createdAt: po.createdAt,
-      items: po.items.map((i) => ({
-        id: i.id,
-        productId: i.productId,
-        name: i.product.name,
-        image: i.product.image,
-        retailUnit: i.product.retailUnit,
-        wholesaleUnit: i.product.wholesaleUnit,
-        requiredCases: i.requiredCases,
-        receivedCases: i.receivedCases,
-        badCases: i.badCases,
-        unitCost: i.unitCost,
-        lastNote: i.lastNote,
-        unitsPerCase: i.unitsPerCase,
-      })),
-    };
+  purchaseOrderDetail(id: string) {
+    return this.supplyChainSvc.purchaseOrderDetail(id);
   }
-
-  /** 一键聚合生成采购单（grilling #2）：行=该批次全部已确认订货单按商品求和。 */
-  async createPurchaseOrder(
+  createPurchaseOrder(
     batchId: string,
     body: CreatePurchaseOrderDto,
     operator: string,
   ) {
-    const batch = await this.db.restockBatch.findUnique({
-      where: { id: batchId },
-    });
-    if (!batch) throw new NotFoundException('订货批次不存在');
-    const openPo = await this.db.purchaseOrder.findFirst({
-      where: { batchId, closedAt: null },
-      select: { id: true },
-    });
-    if (openPo)
-      throw new BadRequestException(
-        '该批次已有进行中的采购单，请先验收完毕或关闭后再生成（补采走新单）',
-      );
-    // 聚合快照：confirmed 订货单行按 productId 求 cases 和（应收以聚合为准）
-    const confirmed = await this.db.restockOrder.findMany({
-      where: { batchId, status: 'confirmed' },
-      select: {
-        items: { select: { productId: true, cases: true, unitsPerCase: true } },
-      },
-    });
-    const agg = new Map<string, { cases: number; unitsPerCase: number }>();
-    for (const o of confirmed) {
-      for (const i of o.items) {
-        const prev = agg.get(i.productId);
-        agg.set(i.productId, {
-          cases: (prev?.cases ?? 0) + i.cases,
-          unitsPerCase: i.unitsPerCase,
-        });
-      }
-    }
-    if (!agg.size)
-      throw new BadRequestException(
-        '该批次还没有已确认的订货单，无法生成采购单',
-      );
-    const costByLine = new Map(
-      body.lines.map((l) => [l.productId, l.unitCost]),
-    );
-    const unknown = body.lines
-      .filter((l) => !agg.has(l.productId))
-      .map((l) => l.productId);
-    if (unknown.length)
-      throw new BadRequestException('采购行包含不属于本批次已确认订货的商品');
-    if (costByLine.size !== body.lines.length)
-      throw new BadRequestException('采购行存在重复商品');
-    // 行必须 ⊆ 聚合集合；允许部分行（关闭旧单后的补采可只采欠收部分，
-    // 前端主入口仍按一键全量预填，IQ2 口径不变）
-    // if 覆盖校验由前端全量预填保证，后端不硬拦部分行
-    const account = await this.db.adminAccount.findUnique({
-      where: { id: operator },
-      select: { nickname: true },
-    });
-    const row = await this.db.purchaseOrder.create({
-      data: {
-        batchId,
-        supplierName: body.supplierName.trim(),
-        createdBy: operator,
-        createdByName: account?.nickname ?? '',
-        // 行集合=实际提交的 lines（应收数量/含量仍以聚合快照为准）；
-        // 部分行补采单不再带出未采商品的 0 价行（IKFOQ2 修复）
-        items: {
-          create: body.lines.map((l) => ({
-            productId: l.productId,
-            requiredCases: agg.get(l.productId)!.cases,
-            unitCost: costByLine.get(l.productId)!,
-            unitsPerCase: agg.get(l.productId)!.unitsPerCase,
-          })),
-        },
-      },
-    });
-    await this.audit(
-      operator,
-      'purchase.generate',
-      'purchase-order',
-      row.id,
-      null,
-      { batchId, supplierName: body.supplierName.trim(), lines: agg.size },
-      '',
-    );
-    return { id: row.id };
+    return this.supplyChainSvc.createPurchaseOrder(batchId, body, operator);
   }
-
-  /**
-   * 验收入库（grilling #3/#4）：快捷全收（前端预填欠收可改小）；单事务内
-   * 已收累计 + 总部仓入库 + 坏品自动出库 + 双流水；禁超收、已关闭拒收。
-   */
-  async receivePurchaseOrder(
+  receivePurchaseOrder(
     id: string,
     body: ReceivePurchaseOrderDto,
     operator: string,
   ) {
-    const po = await this.db.purchaseOrder.findUnique({
-      where: { id },
-      include: { items: true },
-    });
-    if (!po) throw new NotFoundException('采购单不存在');
-    if (po.closedAt) throw new BadRequestException('采购单已关闭，不能再验收');
-    const byProduct = new Map(po.items.map((i) => [i.productId, i]));
-    type Line = {
-      item: (typeof po.items)[number];
-      receive: number;
-      bad: number;
-      note: string;
-    };
-    const lines: Line[] = [];
-    const seen = new Set<string>();
-    for (const l of body.lines) {
-      if (seen.has(l.productId)) continue;
-      seen.add(l.productId);
-      const item = byProduct.get(l.productId);
-      if (!item)
-        throw new BadRequestException('验收行包含不属于本采购单的商品');
-      const shortage = item.requiredCases - item.receivedCases;
-      if (l.receiveCases > shortage)
-        throw new BadRequestException(
-          `${item.productId} 超收：欠收仅 ${shortage} 件`,
-        );
-      if (l.badCases > l.receiveCases)
-        throw new BadRequestException('坏品数不能大于本次到货数');
-      if (l.receiveCases > 0)
-        lines.push({
-          item,
-          receive: l.receiveCases,
-          bad: l.badCases,
-          note: l.note?.trim() ?? '',
-        });
-      else if (l.badCases > 0)
-        throw new BadRequestException('未到货的行不能登记坏品');
-    }
-    if (!lines.length)
-      throw new BadRequestException('本次验收数量全为 0，无需提交');
-    // 总部仓铺货行定位（同锁定口径）：官方行 id → sourceProductId 反查。
-    // IKJC1R：未铺货自动建总部仓行再入库（订货驱动采购——到货必能收）。
-    const hqRows = await this.db.product.findMany({
-      where: {
-        campusId: HQ_CAMPUS_ID,
-        sourceProductId: { in: lines.map((l) => l.item.productId) },
-        nightCatalog: false,
-      },
-      select: { id: true, sourceProductId: true, name: true },
-    });
-    const hqBySource = new Map(hqRows.map((r) => [r.sourceProductId, r]));
-    await this.db.$transaction(async (tx) => {
-      for (const l of lines) {
-        const units = l.receive * l.item.unitsPerCase;
-        const badUnits = l.bad * l.item.unitsPerCase;
-        let hqId = hqBySource.get(l.item.productId)?.id;
-        if (!hqId) {
-          // 未铺货：复制官方资料建总部仓行（有货即铺，上架仍由总部仓自管）
-          const official = await tx.product.findUnique({
-            where: { id: l.item.productId },
-          });
-          if (!official)
-            throw new BadRequestException(`商品不存在：${l.item.productId}`);
-          const created = await tx.product.create({
-            data: {
-              campusId: HQ_CAMPUS_ID,
-              categoryId: official.categoryId,
-              name: official.name,
-              subtitle: official.subtitle,
-              price: official.price,
-              originalPrice: official.originalPrice,
-              costPrice: official.costPrice,
-              wholesalePrice: official.price,
-              procurementMode: 'HQ',
-              stock: 0,
-              tag: official.tag,
-              image: official.image,
-              images: (official.images as Prisma.InputJsonValue) ?? undefined,
-              description: official.description,
-              weight: official.weight,
-              retailUnit: official.retailUnit,
-              wholesaleUnit: official.wholesaleUnit,
-              unitsPerCase: official.unitsPerCase,
-              sales: 0,
-              status: 'off-sale',
-              sourceProductId: official.id,
-              sourceSyncedAt: official.updatedAt,
-            },
-          });
-          hqId = created.id;
-        }
-        await tx.product.update({
-          where: { id: hqId },
-          data: { stock: { increment: units - badUnits } },
-        });
-        if (units)
-          await tx.inventoryTxn.create({
-            data: {
-              productId: hqId,
-              type: 'purchase-receive',
-              delta: units,
-              reason: `采购验收入库：${po.supplierName}（单 ${po.id.slice(-6)}）`,
-              operator,
-            },
-          });
-        if (badUnits)
-          await tx.inventoryTxn.create({
-            data: {
-              productId: hqId,
-              type: 'purchase-bad',
-              delta: -badUnits,
-              reason: `采购坏品出库：${po.supplierName}（单 ${po.id.slice(-6)}）`,
-              operator,
-            },
-          });
-        await tx.purchaseOrderItem.update({
-          where: { id: l.item.id },
-          data: {
-            receivedCases: { increment: l.receive },
-            badCases: { increment: l.bad },
-            lastNote: l.note,
-          },
-        });
-      }
-    });
-    await this.audit(
-      operator,
-      'purchase.receive',
-      'purchase-order',
-      po.id,
-      null,
-      {
-        lines: lines.map((l) => ({
-          productId: l.item.productId,
-          receive: l.receive,
-          bad: l.bad,
-        })),
-      },
-      '',
-    );
-    const fresh = await this.db.purchaseOrder.findUnique({
-      where: { id },
-      select: {
-        items: { select: { requiredCases: true, receivedCases: true } },
-        closedAt: true,
-      },
-    });
-    return {
-      id,
-      phase: fresh ? this.purchasePhase(fresh, fresh.items) : 'pending',
-    };
+    return this.supplyChainSvc.receivePurchaseOrder(id, body, operator);
   }
-
-  /** 关闭采购单：欠收作废禁验收（grilling #5），可重开继续收。 */
-  async closePurchaseOrder(
+  closePurchaseOrder(
     id: string,
     body: ClosePurchaseOrderDto,
     operator: string,
   ) {
-    const po = await this.db.purchaseOrder.findUnique({ where: { id } });
-    if (!po) throw new NotFoundException('采购单不存在');
-    if (po.closedAt) throw new BadRequestException('采购单已关闭');
-    const account = await this.db.adminAccount.findUnique({
-      where: { id: operator },
-      select: { nickname: true },
-    });
-    await this.db.purchaseOrder.update({
-      where: { id },
-      data: {
-        closedAt: new Date(),
-        closedNote: body.note?.trim() ?? '',
-        closedBy: operator,
-        closedByName: account?.nickname ?? '',
-      },
-    });
-    await this.audit(
-      operator,
-      'purchase.close',
-      'purchase-order',
-      id,
-      null,
-      { note: body.note?.trim() ?? '' },
-      '',
-    );
-    return { id, phase: 'closed' as const };
+    return this.supplyChainSvc.closePurchaseOrder(id, body, operator);
   }
-
-  async reopenPurchaseOrder(id: string, operator: string) {
-    const po = await this.db.purchaseOrder.findUnique({ where: { id } });
-    if (!po) throw new NotFoundException('采购单不存在');
-    if (!po.closedAt) throw new BadRequestException('采购单未关闭，无需重开');
-    const openPo = await this.db.purchaseOrder.findFirst({
-      where: { batchId: po.batchId, closedAt: null, id: { not: id } },
-      select: { id: true },
-    });
-    if (openPo)
-      throw new BadRequestException(
-        '该批次已有另一张进行中的采购单，不能重开两张',
-      );
-    await this.db.purchaseOrder.update({
-      where: { id },
-      data: { closedAt: null, closedNote: '', closedBy: '', closedByName: '' },
-    });
-    await this.audit(
-      operator,
-      'purchase.reopen',
-      'purchase-order',
-      id,
-      null,
-      null,
-      '',
-    );
-    return { id };
+  reopenPurchaseOrder(id: string, operator: string) {
+    return this.supplyChainSvc.reopenPurchaseOrder(id, operator);
   }
-
-  // ==================== 分拨发货（IKFOQ2 2026-09-15 grilling 定版）====================
-  // 已确认订货单一对一整单发货（不拆包）：总部仓 stock/lockedStock 双降（确认时
-  // 锁定转实扣），行落进货价/批发价快照（毛利② IKFOPR 数据源），出库流水
-  // restock-out；不支持撤销（grilling #4，发错线下调）。校区确认到货按发货数
-  // 全额入账（grilling #3 不登记差异），校区行缺失自动建（官方资料、下架态），
-  // 入账流水 restock-in。
-
-  async shipRestockOrder(
-    id: string,
-    body: ShipRestockOrderDto,
-    operator: string,
-  ) {
-    const order = await this.db.restockOrder.findUnique({
-      where: { id },
-      include: { items: true },
-    });
-    if (!order) throw new NotFoundException('订货单不存在');
-    if (order.status !== 'confirmed')
-      throw new BadRequestException('只有已确认的订货单可以发货');
-    const shipped = await this.db.restockShipment.findUnique({
-      where: { orderId: id },
-      select: { id: true },
-    });
-    if (shipped) throw new BadRequestException('该订货单已发货');
-    const account = await this.db.adminAccount.findUnique({
-      where: { id: operator },
-      select: { nickname: true },
-    });
-    // 总部仓行定位（同确认锁定口径）：官方行 id → sourceProductId 反查
-    const hqRows = await this.db.product.findMany({
-      where: {
-        campusId: HQ_CAMPUS_ID,
-        sourceProductId: { in: order.items.map((i) => i.productId) },
-        nightCatalog: false,
-      },
-      select: { id: true, sourceProductId: true, name: true, stock: true },
-    });
-    const hqBySource = new Map(hqRows.map((r) => [r.sourceProductId, r]));
-    // 成本快照（口径 #4）：批次采购单实际成交价（IQ7 可改后的真实价）优先，
-    // 多张采购单取最新一张；无采购单回退官方 costPrice
-    const poItems = await this.db.purchaseOrderItem.findMany({
-      where: {
-        productId: { in: order.items.map((i) => i.productId) },
-        order: { batchId: order.batchId },
-      },
-      select: {
-        productId: true,
-        unitCost: true,
-        order: { select: { createdAt: true } },
-      },
-      orderBy: { order: { createdAt: 'desc' } },
-    });
-    const costBySource = new Map<string, number>();
-    for (const pi of poItems)
-      // 0 价视为未报价（防御：历史 0 价行不污染成本快照）
-      if (pi.unitCost > 0 && !costBySource.has(pi.productId))
-        costBySource.set(pi.productId, pi.unitCost);
-    const officials = await this.db.product.findMany({
-      where: { id: { in: order.items.map((i) => i.productId) } },
-    });
-    const officialById = new Map(officials.map((p) => [p.id, p]));
-    // IKJC1R 追加（2026-09-30 道哥）：发货零校验——未铺货自动建行、库存不足
-    // 照发（负库存=账实差异由盘点修），不再阻断。
-    await this.db.$transaction(async (tx) => {
-      const shipment = await tx.restockShipment.create({
-        data: {
-          orderId: order.id,
-          batchId: order.batchId,
-          campusId: order.campusId,
-          note: body?.note?.trim() ?? '',
-          shippedBy: operator,
-          shippedByName: account?.nickname ?? '',
-          items: {
-            create: order.items.map((it) => ({
-              productId: it.productId,
-              cases: it.cases,
-              unitsPerCase: it.unitsPerCase,
-              // 每件价=听价×听数（IKFOPR 拍板按听报价）：行金额=件数×每件价，整除无尾差
-              costPerCase:
-                (costBySource.get(it.productId) ??
-                  officialById.get(it.productId)?.costPrice ??
-                  0) * it.unitsPerCase,
-              wholesalePerCase:
-                (officialById.get(it.productId)?.price ?? 0) * it.unitsPerCase,
-            })),
-          },
-        },
-      });
-      for (const it of order.items) {
-        const units = it.cases * it.unitsPerCase;
-        // 未铺货自动建总部仓行（扣成负库存=账实差异，验收/盘点回正）
-        let hqId = hqBySource.get(it.productId)?.id;
-        if (!hqId) {
-          const official = officialById.get(it.productId);
-          if (!official)
-            throw new BadRequestException(`商品不存在：${it.productId}`);
-          const created = await tx.product.create({
-            data: {
-              campusId: HQ_CAMPUS_ID,
-              categoryId: official.categoryId,
-              name: official.name,
-              subtitle: official.subtitle,
-              price: official.price,
-              originalPrice: official.originalPrice,
-              costPrice: official.costPrice,
-              wholesalePrice: official.price,
-              procurementMode: 'HQ',
-              stock: 0,
-              tag: official.tag,
-              image: official.image,
-              images: (official.images as Prisma.InputJsonValue) ?? undefined,
-              description: official.description,
-              weight: official.weight,
-              retailUnit: official.retailUnit,
-              wholesaleUnit: official.wholesaleUnit,
-              unitsPerCase: official.unitsPerCase,
-              sales: 0,
-              status: 'off-sale',
-              sourceProductId: official.id,
-              sourceSyncedAt: official.updatedAt,
-            },
-          });
-          hqId = created.id;
-        }
-        // IKJC1R：确认环节已不锁库存，发货只扣实库（可负）
-        await tx.product.update({
-          where: { id: hqId },
-          data: { stock: { decrement: units } },
-        });
-        await tx.inventoryTxn.create({
-          data: {
-            productId: hqId,
-            type: 'restock-out',
-            delta: -units,
-            reason: `分拨发货（单 ${shipment.id.slice(-6)}）`,
-            operator,
-          },
-        });
-      }
-      await tx.restockOrder.update({
-        where: { id: order.id },
-        data: { status: 'shipped' },
-      });
-    });
-    await this.audit(
-      operator,
-      'restock.ship',
-      'restock-order',
-      order.id,
-      { status: 'confirmed' },
-      { status: 'shipped', note: body?.note?.trim() ?? '' },
-      order.campusId,
-    );
-    return { id: order.id, status: 'shipped' as const };
+  shipRestockOrder(id: string, body: ShipRestockOrderDto, operator: string) {
+    return this.supplyChainSvc.shipRestockOrder(id, body, operator);
   }
-
-  /** 校区确认到货：按发货数全额入账；收货校区本人操作（hq 不代确认）。 */
-  async confirmRestockReceipt(id: string, operator: string, campusId: string) {
-    const order = await this.db.restockOrder.findUnique({
-      where: { id },
-      include: { items: true },
-    });
-    if (!order) throw new NotFoundException('订货单不存在');
-    if (!campusId || order.campusId !== campusId)
-      throw new ForbiddenException('只有收货校区可以确认到货');
-    const shipment = await this.db.restockShipment.findUnique({
-      where: { orderId: id },
-      include: { items: true },
-    });
-    if (!shipment || order.status !== 'shipped')
-      throw new BadRequestException('只有已发货的订货单可以确认到货');
-    const account = await this.db.adminAccount.findUnique({
-      where: { id: operator },
-      select: { nickname: true },
-    });
-    const officials = await this.db.product.findMany({
-      where: { id: { in: order.items.map((i) => i.productId) } },
-    });
-    const officialById = new Map(officials.map((p) => [p.id, p]));
-    const campusRows = await this.db.product.findMany({
-      where: {
-        campusId: order.campusId,
-        sourceProductId: { in: order.items.map((i) => i.productId) },
-        nightCatalog: false,
-      },
-      select: { id: true, sourceProductId: true, procurementMode: true },
-    });
-    const campusBySource = new Map(
-      campusRows.map((r) => [r.sourceProductId, r]),
-    );
-    await this.db.$transaction(async (tx) => {
-      for (const it of order.items) {
-        const units = it.cases * it.unitsPerCase;
-        const official = officialById.get(it.productId);
-        if (!official)
-          throw new BadRequestException(
-            `商品 ${it.productId} 官方资料缺失，无法入账`,
-          );
-        const campusRow = campusBySource.get(it.productId);
-        let rowId = campusRow?.id;
-        if (rowId) {
-          if (campusRow?.procurementMode === 'LOCAL')
-            throw new BadRequestException(
-              `${official.name}是本地采购商品，不能接收总部订货`,
-            );
-          const accepted = await tx.product.updateMany({
-            where: {
-              id: rowId,
-              OR: [{ procurementMode: null }, { procurementMode: 'HQ' }],
-            },
-            data: {
-              stock: { increment: units },
-              procurementMode: 'HQ',
-            },
-          });
-          if (accepted.count !== 1)
-            throw new BadRequestException(
-              `${official.name}采购方式已变化，不能接收总部订货`,
-            );
-        } else {
-          // 自动建档（grilling #2）：复制官方资料、下架态、库存=到货数，校区自己上架
-          // 条码撞该校区已有自建行时置空（货已到入账优先，条码可人工补）
-          const bcTaken = official.barcode
-            ? await tx.product.findFirst({
-                where: { campusId: order.campusId, barcode: official.barcode },
-                select: { id: true },
-              })
-            : null;
-          const created = await tx.product.create({
-            data: {
-              barcode: bcTaken ? null : official.barcode,
-              campusId: order.campusId,
-              categoryId: await this.remapCategoryToCampus(
-                official.categoryId,
-                order.campusId,
-                tx,
-              ),
-              name: official.name,
-              subtitle: official.subtitle,
-              price: official.price,
-              originalPrice: official.originalPrice,
-              costPrice: official.costPrice,
-              wholesalePrice: official.price,
-              procurementMode: 'HQ',
-              stock: units,
-              tag: official.tag,
-              image: official.image,
-              images: (official.images as Prisma.InputJsonValue) ?? undefined,
-              description: official.description,
-              weight: official.weight,
-              retailUnit: official.retailUnit,
-              wholesaleUnit: official.wholesaleUnit,
-              unitsPerCase: official.unitsPerCase,
-              sales: 0,
-              status: 'off-sale',
-              sourceProductId: official.id,
-              sourceSyncedAt: official.updatedAt,
-            },
-          });
-          rowId = created.id;
-        }
-        await tx.inventoryTxn.create({
-          data: {
-            productId: rowId,
-            type: 'restock-in',
-            delta: units,
-            reason: `订货到货入账（单 ${shipment.id.slice(-6)}）`,
-            operator,
-          },
-        });
-      }
-      await tx.restockShipment.update({
-        where: { id: shipment.id },
-        data: {
-          receivedBy: operator,
-          receivedByName: account?.nickname ?? '',
-          receivedAt: new Date(),
-        },
-      });
-      await tx.restockOrder.update({
-        where: { id: order.id },
-        data: { status: 'received' },
-      });
-    });
-    await this.audit(
-      operator,
-      'restock.receipt',
-      'restock-shipment',
-      shipment.id,
-      null,
-      { orderId: order.id, lineCount: order.items.length },
-      order.campusId,
-    );
-    return { id: order.id, status: 'received' as const };
+  confirmRestockReceipt(id: string, operator: string, campusId: string) {
+    return this.supplyChainSvc.confirmRestockReceipt(id, operator, campusId);
   }
-
-  // ==================== 总部经营日报（IKFOPR 2026-09-15 grilling 定版）====================
-  // 实时聚合发货单：按到货确认时点（receivedAt）计收，只计闭环单，收入/成本
-  // 同一张发货单同口径；行=日期×校区，毛利率万分比整数。不建跑批表
-  // （T+1 语义=昨日数已落定不再变，聚合即对账）。
-
-  async hqDailyReport(
+  hqDailyReport(
     start: string,
     end: string,
     campusId?: string,
-    // IKKRMY：无 cost.read 剔除成本/毛利列（结构性不可达防御，见文件头注释）
     costRead = true,
   ) {
-    // 业务日界按北京时间切
-    const { startAt, endAt } = requireBeijingDateRange(start, end, start, end);
-    const shipments = await this.db.restockShipment.findMany({
-      where: {
-        receivedAt: { gte: startAt, lte: endAt },
-        ...(campusId ? { campusId } : {}),
-      },
-      include: {
-        items: {
-          select: { cases: true, costPerCase: true, wholesalePerCase: true },
-        },
-        order: {
-          select: { campus: { select: { name: true, shortName: true } } },
-        },
-      },
-    });
-    const agg = new Map<
-      string,
-      {
-        date: string;
-        campusId: string;
-        campusName: string;
-        campusShortName: string;
-        shipments: number;
-        wholesaleTotal: number;
-        costTotal: number;
-      }
-    >();
-    for (const s of shipments) {
-      const date = beijingDate(s.receivedAt!);
-      const k = `${date}|${s.campusId}`;
-      const cur = agg.get(k) ?? {
-        date,
-        campusId: s.campusId,
-        campusName: s.order.campus.name,
-        campusShortName: s.order.campus.shortName,
-        shipments: 0,
-        wholesaleTotal: 0,
-        costTotal: 0,
-      };
-      cur.shipments += 1;
-      cur.wholesaleTotal += s.items.reduce(
-        (sum, i) => sum + i.cases * i.wholesalePerCase,
-        0,
-      );
-      cur.costTotal += s.items.reduce(
-        (sum, i) => sum + i.cases * i.costPerCase,
-        0,
-      );
-      agg.set(k, cur);
-    }
-    const rows = [...agg.values()]
-      .map((r) => {
-        const gross = r.wholesaleTotal - r.costTotal;
-        return {
-          ...r,
-          gross,
-          marginRate: r.wholesaleTotal
-            ? Math.round((gross / r.wholesaleTotal) * 10000)
-            : 0,
-        };
-      })
-      .sort((a, b) =>
-        a.date < b.date
-          ? 1
-          : a.date > b.date
-            ? -1
-            : a.campusName.localeCompare(b.campusName, 'zh'),
-      );
-    const tWholesale = rows.reduce((s, r) => s + r.wholesaleTotal, 0);
-    const tCost = rows.reduce((s, r) => s + r.costTotal, 0);
-    const tGross = tWholesale - tCost;
-    return costRead
-      ? {
-          totals: {
-            shipments: rows.reduce((s, r) => s + r.shipments, 0),
-            wholesaleTotal: tWholesale,
-            costTotal: tCost,
-            gross: tGross,
-            marginRate: tWholesale
-              ? Math.round((tGross / tWholesale) * 10000)
-              : 0,
-          },
-          rows,
-        }
-      : // IKKRMY：无 cost.read 输出零成本口径（costTotal/gross/marginRate 剔除）
-        trimReportCost({
-          totals: {
-            shipments: rows.reduce((s, r) => s + r.shipments, 0),
-            wholesaleTotal: tWholesale,
-            costTotal: tCost,
-            gross: tGross,
-            marginRate: tWholesale
-              ? Math.round((tGross / tWholesale) * 10000)
-              : 0,
-          },
-          rows,
-        });
+    return this.analyticsSvc.hqDailyReport(start, end, campusId, costRead);
   }
-
-  // ==================== 转单管理（IKRQR7）：骑手转单留痕报表 ====================
-
-  /** 转单记录列表（道哥定稿仅超管）：骑手/日期筛选，join 订单号与骑手信息 */
-  async transferLogs(
+  transferLogs(
     opts: { staffId?: string; start?: string; end?: string; campusId?: string },
     page = 1,
     pageSize = 20,
   ) {
-    const startAt = opts.start ? parseBeijingDateStart(opts.start) : undefined;
-    const endAt = opts.end ? parseBeijingDateEnd(opts.end) : undefined;
-    const where = {
-      ...(opts.staffId ? { staffId: opts.staffId } : {}),
-      ...(startAt || endAt
-        ? {
-            createdAt: {
-              ...(startAt ? { gte: startAt } : {}),
-              ...(endAt ? { lte: endAt } : {}),
-            },
-          }
-        : {}),
-      ...(opts.campusId ? { order: { campusId: opts.campusId } } : {}),
-    };
-    const [rows, total] = await Promise.all([
-      this.db.transferLog.findMany({
-        where,
-        orderBy: { createdAt: 'desc' },
-        skip: (page - 1) * pageSize,
-        take: pageSize,
-        include: {
-          staff: { select: { name: true, staffNo: true } },
-          order: {
-            select: { orderNo: true, campusId: true, payableAmount: true },
-          },
-        },
-      }),
-      this.db.transferLog.count({ where }),
-    ]);
-    return {
-      items: rows.map((t) => ({
-        id: t.id,
-        orderNo: t.order.orderNo,
-        campusId: t.order.campusId,
-        amount: Number(t.order.payableAmount),
-        staffName: t.staff.name,
-        staffNo: t.staff.staffNo,
-        fromStatus: t.fromStatus,
-        createdAt: t.createdAt.toISOString(),
-      })),
-      total,
-      page,
-      pageSize,
-    };
+    return this.analyticsSvc.transferLogs(opts, page, pageSize);
   }
-
-  // ==================== 用户行为分析（IKRGLV）：埋点漏斗+热度报表 ====================
-
-  /**
-   * 行为分析汇总（道哥 2026-10-29 定稿：仅超管可见）：
-   * - 漏斗：埋点事件（浏览/看商品/加购）+ 交易段（下单/支付，从 Order 表口径）
-   * - 商品热度 Top10：product_view/add_cart 按 targetId 聚合，join 商品名
-   * - 搜索词 Top10：search 事件按词聚合
-   * 业务日界北京时间切（与日报同口径）。
-   */
-  async analyticsSummary(start: string, end: string, campusId?: string) {
-    const startAt = parseBeijingDateStart(start);
-    const endAt = parseBeijingDateEnd(end);
-    const evFilter = campusId
-      ? Prisma.sql`AND "campusId" = ${campusId}`
-      : Prisma.empty;
-    const events = await this.db.$queryRaw<
-      Array<{ event: string; hits: bigint; users: bigint }>
-    >`
-      SELECT "event", COUNT(*) AS hits, COUNT(DISTINCT "userId") AS users
-      FROM "UserEvent"
-      WHERE "createdAt" BETWEEN ${startAt} AND ${endAt} ${evFilter}
-      GROUP BY "event"`;
-    const topProducts = await this.db.$queryRaw<
-      Array<{ targetId: string; views: bigint; carts: bigint }>
-    >`
-      SELECT "targetId",
-             COUNT(*) FILTER (WHERE "event" = 'product_view') AS views,
-             COUNT(*) FILTER (WHERE "event" = 'add_cart') AS carts
-      FROM "UserEvent"
-      WHERE "event" IN ('product_view', 'add_cart')
-        AND "createdAt" BETWEEN ${startAt} AND ${endAt} ${evFilter}
-      GROUP BY "targetId"
-      ORDER BY carts DESC, views DESC
-      LIMIT 10`;
-    const topKeywords = await this.db.$queryRaw<
-      Array<{ targetId: string; hits: bigint }>
-    >`
-      SELECT "targetId", COUNT(*) AS hits
-      FROM "UserEvent"
-      WHERE "event" = 'search'
-        AND "createdAt" BETWEEN ${startAt} AND ${endAt} ${evFilter}
-      GROUP BY "targetId"
-      ORDER BY hits DESC
-      LIMIT 10`;
-    // 交易段：与日报同口径——paidAt 落窗、排除待支付/取消
-    const trade = await this.db.order.aggregate({
-      where: {
-        paidAt: { gte: startAt, lte: endAt },
-        ...(campusId ? { campusId } : {}),
-        status: { notIn: ['pending-payment', 'cancelled'] },
-      },
-      _count: { _all: true },
-      _sum: { payableAmount: true },
-    });
-    // 商品名补齐（商品可能已删，缺名显示截断 id）
-    const productIds = topProducts.map((p) => p.targetId);
-    const products = productIds.length
-      ? await this.db.product.findMany({
-          where: { id: { in: productIds } },
-          select: { id: true, name: true },
-        })
-      : [];
-    const nameOf = new Map(products.map((p) => [p.id, p.name]));
-    const num = (v: bigint | number | null | undefined) => Number(v ?? 0);
-    return {
-      range: { start, end },
-      funnel: events.map((e) => ({
-        event: e.event,
-        hits: num(e.hits),
-        users: num(e.users),
-      })),
-      trade: {
-        orders: num(trade._count._all),
-        amount: num(trade._sum.payableAmount),
-      },
-      topProducts: topProducts.map((p) => ({
-        productId: p.targetId,
-        name: nameOf.get(p.targetId) ?? p.targetId.slice(0, 12),
-        views: num(p.views),
-        carts: num(p.carts),
-      })),
-      topKeywords: topKeywords.map((k) => ({
-        keyword: k.targetId,
-        hits: num(k.hits),
-      })),
-    };
+  analyticsSummary(start: string, end: string, campusId?: string) {
+    return this.analyticsSvc.analyticsSummary(start, end, campusId);
   }
-
-  // ==================== 校区经营日报（IKFOPS）：C 端订单实时聚合 ====================
-  // 口径（2026-09-16 道哥拍板，与 IKFOPR 同族）：paidAt 支付时间落日、只计 completed；
-  // 销售额=payableAmount 实付；综合毛利=实付−配送费−成本（IKJ92S：配送费
-  // 交付配送员属配送成本，不进毛利）；毛利=商品金额−成本（未扣券）；
-  // 成本=IKFOPQ 行级 unitWholesaleCost 快照×数量（快照上线前历史单按 0 计）；
-  // 实时聚合不建跑批表；行=日期×校区（校区角色查询天然单校区）。
-  async campusDailyReport(
+  campusDailyReport(
     start: string,
     end: string,
     opts: {
@@ -4626,510 +1553,25 @@ export class AdminService {
       costRead?: boolean;
     },
   ) {
-    // 业务日界按北京时间切
-    const { startAt, endAt } = requireBeijingDateRange(start, end, start, end);
-    // 数据范围：平台视角（hq/admin）可跨校区筛选；校区角色锁本校区
-    const campusId = opts.hqScope ? opts.campusId : opts.userCampusId;
-    const orders = await this.db.order.findMany({
-      where: {
-        // IKLEDG（道哥 2026-10-13 拍板）：有效单口径——排除待支付/已取消；
-        // 退款单按 paidAt 落日单列 refundedTotal（销售额为净额）。原只计
-        // completed，用户不点「确认收货」的单（大多数）永远进不了日报，
-        // 系统性少报且数字随确认收货漂移（实测 10-10 湖工大漏 85% 金额）。
-        status: { notIn: ['pending-payment', 'cancelled'] },
-        paidAt: { gte: startAt, lte: endAt },
-        ...(campusId ? { campusId } : {}),
-      },
-      select: {
-        campusId: true,
-        status: true,
-        paidAt: true,
-        payableAmount: true,
-        productAmount: true,
-        deliveryFee: true,
-        // IKRSIX #84b：优惠合计（订单 discount 字段，券+活动抵扣）
-        discount: true,
-        items: true,
-        address: true,
-        refunds: {
-          where: { status: 'refunded' },
-          // IKRSIY #110/#91：refundDeliveryFee 参与整单已退上限判定
-          select: { amount: true, source: true, refundDeliveryFee: true },
-        },
-        campus: { select: { name: true, shortName: true } },
-      },
-    });
-    // 楼栋筛选：address Json 的 buildingId（老单缺失自然剔除）
-    const scoped = opts.buildingId
-      ? orders.filter(
-          (o) =>
-            (o.address as { buildingId?: string } | null)?.buildingId ===
-            opts.buildingId,
-        )
-      : orders;
-    const agg = new Map<
-      string,
-      {
-        date: string;
-        campusId: string;
-        campusName: string;
-        campusShortName: string;
-        orders: number;
-        salesTotal: number;
-        productTotal: number;
-        deliveryTotal: number;
-        // IKRSIX #84b：优惠合计（订单 discount 字段，口径跟随 deliveryTotal）
-        discountTotal: number;
-        costTotal: number;
-        /** IKLEDG：当日支付且已退款合计（分），不进销售额 */
-        refundedTotal: number;
-      }
-    >();
-    for (const o of scoped) {
-      const date = beijingDate(o.paidAt!);
-      const k = `${date}|${o.campusId}`;
-      const cur = agg.get(k) ?? {
-        date,
-        campusId: o.campusId,
-        campusName: o.campus.name,
-        campusShortName: o.campus.shortName,
-        orders: 0,
-        salesTotal: 0,
-        productTotal: 0,
-        deliveryTotal: 0,
-        discountTotal: 0,
-        costTotal: 0,
-        refundedTotal: 0,
-      };
-      const actualRefunded = o.refunds.reduce((sum, r) => sum + r.amount, 0);
-      // IKRSIY #110/#91：任一批次含配送费 → 整单判定上限=实付全额，
-      // 否则维持「实付−配送费」（与 finishRefund 的 fullRefundCeiling 同口径）
-      const fullCeiling = o.refunds.some((r) => r.refundDeliveryFee)
-        ? o.payableAmount
-        : o.payableAmount - o.deliveryFee;
-      const fullPreDelivery =
-        o.refunds.some((r) => r.source === 'pre-delivery') &&
-        actualRefunded >= fullCeiling;
-      cur.orders += 1;
-      // 净额必须使用 Refund.amount；不能用订单状态推断，也不能把不退的配送费算退款。
-      cur.salesTotal += o.payableAmount - actualRefunded;
-      cur.refundedTotal += actualRefunded;
-      // IKISZ2 商品金额合计（毛利未扣券口径的分母项）
-      cur.productTotal += fullPreDelivery
-        ? 0
-        : Math.max(0, o.productAmount - actualRefunded);
-      // IKJ92S 配送费合计（综合毛利剔除项：交付配送员的配送成本）
-      cur.deliveryTotal += o.deliveryFee;
-      // IKRSIX #84b 优惠合计（订单 discount 字段——券+活动抵扣口径）
-      cur.discountTotal += o.discount;
-      // 行成本=数量×IKFOPQ 每零售单位批发成本快照（缺快照按 0）
-      cur.costTotal += fullPreDelivery
-        ? 0
-        : (
-            o.items as Array<{
-              quantity: number;
-              product?: { unitGrossCost?: number; unitWholesaleCost?: number };
-            }>
-          ).reduce(
-            (sum, line) =>
-              sum +
-              line.quantity *
-                (line.product?.unitGrossCost ??
-                  line.product?.unitWholesaleCost ??
-                  0),
-            0,
-          );
-      agg.set(k, cur);
-    }
-    const rows = [...agg.values()]
-      .map((r) => {
-        // IKISZ2 双口径：毛利=商品金额−成本（未扣券，同详情逐行加总）；
-        // gross=综合毛利=实付−配送费−成本（IKJ92S：剔除交付配送员的配送费）；
-        // marginRawRate=毛利率（未扣券基数=商品金额），marginRate=综合毛利率（基数=实付）
-        const gross = r.salesTotal - r.deliveryTotal - r.costTotal;
-        const marginTotal = r.productTotal - r.costTotal;
-        return {
-          ...r,
-          marginTotal,
-          gross,
-          marginRawRate: r.productTotal
-            ? Math.round((marginTotal / r.productTotal) * 10000)
-            : 0,
-          marginRate: r.salesTotal
-            ? Math.round((gross / r.salesTotal) * 10000)
-            : 0,
-        };
-      })
-      .sort((a, b) =>
-        a.date < b.date
-          ? 1
-          : a.date > b.date
-            ? -1
-            : a.campusName.localeCompare(b.campusName, 'zh'),
-      );
-    const tSales = rows.reduce((s, r) => s + r.salesTotal, 0);
-    const tCost = rows.reduce((s, r) => s + r.costTotal, 0);
-    const tDelivery = rows.reduce((s, r) => s + r.deliveryTotal, 0);
-    // IKRSIX #84b：优惠合计（totals 项，行合计与跨校区一致）
-    const tDiscount = rows.reduce((s, r) => s + r.discountTotal, 0);
-    const tRefunded = rows.reduce((s, r) => s + r.refundedTotal, 0);
-    const tGross = tSales - tDelivery - tCost;
-    const tMargin = rows.reduce((s, r) => s + r.marginTotal, 0);
-    // IKISZ2+：合计毛利率按合计金额重算（非行均值），productTotal 随 rows 带出
-    const tProduct = rows.reduce((s, r) => s + (r.productTotal ?? 0), 0);
-    // IKKRMY：无 cost.read 输出零成本口径（costTotal/毛利额/毛利率全剔除）
-    if (opts.costRead === false)
-      return trimReportCost({
-        totals: {
-          orders: rows.reduce((s, r) => s + r.orders, 0),
-          salesTotal: tSales,
-          costTotal: tCost,
-          productTotal: tProduct,
-          marginTotal: tMargin,
-          gross: tGross,
-          // IKRSIX #84b：优惠合计非成本口径，cost.read 关闭也照常下发
-          discountTotal: tDiscount,
-          // 配送费合计（道哥 2026-11-02 补漏）：行级算了 totals 漏带，前端恒「—」
-          deliveryTotal: tDelivery,
-          refundedTotal: tRefunded,
-          marginRawRate: tProduct
-            ? Math.round((tMargin / tProduct) * 10000)
-            : 0,
-          marginRate: tSales ? Math.round((tGross / tSales) * 10000) : 0,
-        },
-        rows,
-      });
-    return {
-      totals: {
-        orders: rows.reduce((s, r) => s + r.orders, 0),
-        salesTotal: tSales,
-        costTotal: tCost,
-        productTotal: tProduct,
-        marginTotal: tMargin,
-        gross: tGross,
-        // IKRSIX #84b：优惠合计（订单 discount 字段合计）
-        discountTotal: tDiscount,
-        // 配送费合计（道哥 2026-11-02 补漏）：行级算了 totals 漏带，前端恒「—」
-        deliveryTotal: tDelivery,
-        refundedTotal: tRefunded,
-        marginRawRate: tProduct ? Math.round((tMargin / tProduct) * 10000) : 0,
-        marginRate: tSales ? Math.round((tGross / tSales) * 10000) : 0,
-      },
-      rows,
-    };
+    return this.analyticsSvc.campusDailyReport(start, end, opts);
   }
-
-  // ==================== 营销作战地图（IKFOQ3）：寝室级下单覆盖 ====================
-  // 口径（2026-09-17 道哥拍板）：🟢 paidAt 非空即算已下单（付过钱=被触达，含退款/
-  // 履约中）；🟡 有注册用户（Address buildingId+roomNo 二元匹配，roomNo 全楼唯一）
-  // 但无订单；⚪ 均无=未开发。实时聚合不建跑批表。
-  private async battleMapBuildingChecked(campusId: string, buildingId: string) {
-    const building = await this.db.building.findUnique({
-      where: { id: buildingId },
-    });
-    // 防串校区：校区级恒本校区；空串=平台全校区视角放行（IKISDN 页内选校区）
-    if (!building || (campusId && building.campusId !== campusId))
-      throw new NotFoundException('楼栋不存在');
-    return building;
+  battleMapBuilding(campusId: string, buildingId: string) {
+    return this.analyticsSvc.battleMapBuilding(campusId, buildingId);
   }
-
-  async battleMapBuilding(campusId: string, buildingId: string) {
-    const building = await this.battleMapBuildingChecked(campusId, buildingId);
-    const rooms = await this.db.room.findMany({
-      where: { buildingId },
-      orderBy: [{ floor: 'asc' }, { roomNo: 'asc' }],
-      select: { id: true, floor: true, roomNo: true },
-    });
-    // 已支付订单按房号聚合（address Json 的 buildingId+room 二元匹配）
-    const orders = await this.db.order.findMany({
-      where: {
-        paidAt: { not: null },
-        address: { path: ['buildingId'], equals: buildingId },
-      },
-      select: { address: true },
-    });
-    const ordersByRoom = new Map<string, number>();
-    for (const o of orders) {
-      const room = (o.address as { room?: string } | null)?.room ?? '';
-      ordersByRoom.set(room, (ordersByRoom.get(room) ?? 0) + 1);
-    }
-    // 注册用户按房号聚合（去重：一人多地址同寝室只算一次）
-    const addrs = await this.db.address.findMany({
-      where: { buildingId },
-      select: { room: true, userId: true },
-    });
-    const usersByRoom = new Map<string, Set<string>>();
-    for (const a of addrs) {
-      const set = usersByRoom.get(a.room) ?? new Set<string>();
-      set.add(a.userId);
-      usersByRoom.set(a.room, set);
-    }
-    // 按楼层组装：格子三色 + 汇总
-    const floorMap = new Map<
-      number,
-      {
-        floor: number;
-        total: number;
-        ordered: number;
-        registered: number;
-        fresh: number;
-        rooms: Array<{
-          roomId: string;
-          roomNo: string;
-          status: 'ordered' | 'registered' | 'fresh';
-          userCount: number;
-          orderCount: number;
-        }>;
-      }
-    >();
-    for (const r of rooms) {
-      const f = floorMap.get(r.floor) ?? {
-        floor: r.floor,
-        total: 0,
-        ordered: 0,
-        registered: 0,
-        fresh: 0,
-        rooms: [],
-      };
-      f.total += 1;
-      const userCount = usersByRoom.get(r.roomNo)?.size ?? 0;
-      const orderCount = ordersByRoom.get(r.roomNo) ?? 0;
-      const status =
-        orderCount > 0 ? 'ordered' : userCount > 0 ? 'registered' : 'fresh';
-      if (status === 'ordered') f.ordered += 1;
-      else if (status === 'registered') f.registered += 1;
-      else f.fresh += 1;
-      f.rooms.push({
-        roomId: r.id,
-        roomNo: r.roomNo,
-        status,
-        userCount,
-        orderCount,
-      });
-      floorMap.set(r.floor, f);
-    }
-    return {
-      building: { id: building.id, name: building.name },
-      floors: [...floorMap.values()].map((f) => ({
-        ...f,
-        coverageRate: f.total ? Math.round((f.ordered / f.total) * 10000) : 0,
-      })),
-    };
+  battleMapRoom(campusId: string, roomId: string) {
+    return this.analyticsSvc.battleMapRoom(campusId, roomId);
   }
-
-  async battleMapRoom(campusId: string, roomId: string) {
-    const room = await this.db.room.findUnique({ where: { id: roomId } });
-    if (!room) throw new NotFoundException('寝室不存在');
-    await this.battleMapBuildingChecked(campusId, room.buildingId);
-    // 寝室注册用户（Address 归属去重）
-    const addrs = await this.db.address.findMany({
-      where: { buildingId: room.buildingId, room: room.roomNo },
-      select: { userId: true },
-    });
-    const userIds = [...new Set(addrs.map((a) => a.userId))];
-    const users = userIds.length
-      ? await this.db.user.findMany({
-          where: { id: { in: userIds } },
-          select: { id: true, nickname: true, phone: true, createdAt: true },
-          orderBy: { createdAt: 'asc' },
-        })
-      : [];
-    // 每人已支付订单统计：累计 + 近 30 天（高频=近 30 天 ≥3）
-    const since = new Date(Date.now() - 30 * 86400 * 1000);
-    const [totalByUser, recentByUser, roomOrders] = await Promise.all([
-      this.db.order.groupBy({
-        by: ['userId'],
-        where: { userId: { in: userIds }, paidAt: { not: null } },
-        _count: { _all: true },
-        _sum: { payableAmount: true },
-      }),
-      this.db.order.groupBy({
-        by: ['userId'],
-        where: { userId: { in: userIds }, paidAt: { gte: since, not: null } },
-        _count: { _all: true },
-      }),
-      // 该寝室的已支付订单数（按订单地址 buildingId+room 匹配，与格子绿态同口径；
-      // Json filter 不支持字段内 AND，顶层 AND 组合两个 Json 条件）
-      this.db.order.count({
-        where: {
-          paidAt: { not: null },
-          AND: [
-            { address: { path: ['buildingId'], equals: room.buildingId } },
-            { address: { path: ['room'], equals: room.roomNo } },
-          ],
-        },
-      }),
-    ]);
-    const totalMap = new Map(totalByUser.map((x) => [x.userId, x]));
-    const recentMap = new Map(
-      recentByUser.map((x) => [x.userId, x._count._all]),
+  restockShipmentDetail(orderId: string, hqScope: boolean, campusId: string) {
+    return this.supplyChainSvc.restockShipmentDetail(
+      orderId,
+      hqScope,
+      campusId,
     );
-    return {
-      room: { id: room.id, roomNo: room.roomNo, floor: room.floor },
-      orderCount: roomOrders,
-      users: users.map((u) => {
-        const total = totalMap.get(u.id);
-        const recent = recentMap.get(u.id) ?? 0;
-        return {
-          userId: u.id,
-          nickname: u.nickname,
-          // 手机号明文（道哥 2026-11-01：后台不脱敏）
-          phone: u.phone ?? '',
-          registeredAt: u.createdAt.toISOString(),
-          orderCount: total?._count._all ?? 0,
-          totalAmount: total?._sum.payableAmount ?? 0,
-          recentCount: recent,
-          highFrequency: recent >= 3,
-        };
-      }),
-    };
+  }
+  inventoryTxns(campusId: string, query: InventoryTxnQueryDto) {
+    return this.supplyChainSvc.inventoryTxns(campusId, query);
   }
 
-  /** 发货单详情（按订货单）：行快照价+发货/收货信息。校区限本单。 */
-  async restockShipmentDetail(
-    orderId: string,
-    hqScope: boolean,
-    campusId: string,
-  ) {
-    const shipment = await this.db.restockShipment.findUnique({
-      where: { orderId },
-      include: {
-        items: {
-          include: {
-            product: {
-              select: {
-                id: true,
-                name: true,
-                image: true,
-                retailUnit: true,
-                wholesaleUnit: true,
-              },
-            },
-          },
-          orderBy: { id: 'asc' },
-        },
-        order: {
-          select: {
-            campusId: true,
-            status: true,
-            campus: { select: { name: true, shortName: true } },
-          },
-        },
-        batch: { select: { name: true } },
-      },
-    });
-    if (!shipment) throw new NotFoundException('发货单不存在');
-    if (!hqScope && shipment.order.campusId !== campusId)
-      throw new ForbiddenException('只能查看本校区发货单');
-    return {
-      id: shipment.id,
-      orderId: shipment.orderId,
-      orderStatus: shipment.order.status,
-      batchId: shipment.batchId,
-      batchName: shipment.batch.name,
-      campusName: shipment.order.campus.name,
-      campusShortName: shipment.order.campus.shortName,
-      note: shipment.note,
-      shippedByName: shipment.shippedByName,
-      shippedAt: shipment.shippedAt,
-      receivedByName: shipment.receivedByName,
-      receivedAt: shipment.receivedAt,
-      totalCases: shipment.items.reduce((s, i) => s + i.cases, 0),
-      totalUnits: shipment.items.reduce(
-        (s, i) => s + i.cases * i.unitsPerCase,
-        0,
-      ),
-      // IKFOPR 单据毛利（每件价口径）：批发金额−进货金额，gross=两者差
-      wholesaleTotal: shipment.items.reduce(
-        (s, i) => s + i.cases * i.wholesalePerCase,
-        0,
-      ),
-      costTotal: shipment.items.reduce(
-        (s, i) => s + i.cases * i.costPerCase,
-        0,
-      ),
-      items: shipment.items.map((i) => ({
-        productId: i.productId,
-        name: i.product.name,
-        image: i.product.image,
-        retailUnit: i.product.retailUnit,
-        wholesaleUnit: i.product.wholesaleUnit,
-        cases: i.cases,
-        unitsPerCase: i.unitsPerCase,
-        costPerCase: i.costPerCase,
-        wholesalePerCase: i.wholesalePerCase,
-      })),
-    };
-  }
-
-  async inventoryTxns(campusId: string, query: InventoryTxnQueryDto) {
-    const { productId, start, end } = query;
-    if (start && end && start > end)
-      throw new BadRequestException('开始日期不能晚于结束日期');
-    // Prisma 的 contains 使用 LIKE。按原文查找商品名、账号等，避免 % 和 _ 扩大匹配范围。
-    const contains = (value: string) => ({
-      contains: value.trim().replace(/[\\%_]/g, '\\$&'),
-      mode: Prisma.QueryMode.insensitive,
-    });
-    const where: Prisma.InventoryTxnWhereInput = {
-      productId: productId || undefined,
-      product: {
-        campusId,
-        name: query.productName?.trim()
-          ? contains(query.productName)
-          : undefined,
-      },
-      type: query.type?.trim() || undefined,
-      createdAt: {
-        gte: start ? parseBeijingDateStart(start) : undefined,
-        lte: end ? parseBeijingDateEnd(end) : undefined,
-      },
-    };
-    if (query.operator?.trim()) {
-      const match = contains(query.operator);
-      const accounts = await this.db.adminAccount.findMany({
-        where: { OR: [{ nickname: match }, { username: match }] },
-        select: { id: true },
-      });
-      where.OR = [
-        { operator: match },
-        { operator: { in: accounts.map((a) => a.id) } },
-      ];
-    }
-    const { page, pageSize } = parsePagination(query.page, query.pageSize);
-    const keyword = query.keyword?.trim();
-    const list = {
-      where,
-      include: { product: { select: { id: true, name: true } } },
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-    } satisfies Prisma.InventoryTxnFindManyArgs;
-    // 旧 keyword 针对映射后的行执行通用匹配；结构化筛选直接在数据库计数、分页。
-    const [rows, total] = keyword
-      ? ([await this.db.inventoryTxn.findMany(list), 0] as const)
-      : await this.db.$transaction(
-          async (tx) => {
-            const count = await tx.inventoryTxn.count({ where });
-            const skip = (page - 1) * pageSize;
-            const slice =
-              skip < count
-                ? await tx.inventoryTxn.findMany({
-                    ...list,
-                    skip,
-                    take: pageSize,
-                  })
-                : [];
-            return [slice, count] as const;
-          },
-          { isolationLevel: 'RepeatableRead' },
-        );
-    const names = await this.operatorNames(rows.map((x) => x.operator));
-    const items = rows.map((x) => ({
-      ...x,
-      operatorName: names.get(x.operator) ?? x.operator,
-    }));
-    if (keyword) return paginate(items, query.page, query.pageSize, keyword);
-    return { items, page, pageSize, total };
-  }
   /**
    * 订单列表（IKAJSP）：status 支持逗号分隔多状态——运营 Tab 是原始状态的
    * 分组（如「配送中」= waiting-first-mile,first-mile,last-mile），单值兼容旧下拉。
@@ -5323,6 +1765,7 @@ export class AdminService {
       total,
     };
   }
+
   /** 订单状态计数（IKAJSP）：一次 groupBy 拉全量状态分布，Tab 角标用；先不做缓存，量级到了再说。
    *  IKAJSL：campusId 空 = 全校区合计。 */
   async orderStatusCounts(campusId: string) {
@@ -5333,6 +1776,7 @@ export class AdminService {
     });
     return Object.fromEntries(groups.map((g) => [g.status, g._count._all]));
   }
+
   /**
    * 新订单与退款水位线（IKHFWV 30s 轮询）：今日（上海时区）已支付订单累计数 + 最新一单摘要，
    * 以及白天售后退款、夜宵售后/退款、跑腿退款的今日累计与最新摘要。
@@ -5481,6 +1925,7 @@ export class AdminService {
       },
     };
   }
+
   async order(
     id: string,
     campusId: string,
@@ -5517,6 +1962,7 @@ export class AdminService {
       deliveryChain: await this.deliveryChain(id, x.riderId),
     };
   }
+
   /**
    * 配送链（IKP0AP）：订单详情组装骑手/楼长的姓名+电话+工号，后台可直接拨号。
    * - rider：order.riderId → Staff（接单配送员；未接单为 null）；
@@ -5562,6 +2008,7 @@ export class AdminService {
         : null,
     };
   }
+
   /**
    * IKKRMV 后台员工配送动作迁移表（组织 B，Organization.deliveryMode=
    * 'staff_delivery'）。两种模式共用订单状态语义——复用既有 12 态状态机
@@ -5581,6 +2028,7 @@ export class AdminService {
     'staff-deliver': { 'waiting-first-mile': 'first-mile' },
     'staff-complete': { 'first-mile': 'delivered', 'last-mile': 'delivered' },
   };
+
   async orderAction(
     id: string,
     action: string,
@@ -5650,6 +2098,7 @@ export class AdminService {
     );
     return result;
   }
+
   /**
    * 补打小票（IKBT6N）：芯烨云重推订单小票（支付成功时已自动打，本端点兜底
    * 缺纸/卡纸重打场景）。校区隔离复用 this.order；写审计日志留痕。
@@ -5718,6 +2167,7 @@ export class AdminService {
     );
     return { printed: true, orderNo: order.orderNo };
   }
+
   /* ---------- 校区打印机绑定（IKBW0Q） ---------- */
   // IKC1AF 口径：打印机与校区为一对一（一校区一台，campusId 唯一约束），
   // 后台按「编辑页」形态管理；一台多机需求出现时再扩 Printer.campusId 唯一约束。
@@ -5733,6 +2183,7 @@ export class AdminService {
       campusName: r.campus?.shortName || r.campus?.name || '',
     }));
   }
+
   /** 绑定/换绑（IKBW0Q）：先在芯烨云侧把终端加进开发者账号（幂等），成功后
    *  upsert 本校区记录（一校区一台，换绑覆盖原记录）。 */
   async bindPrinter(body: BindPrinterDto, operator: string, campusId: string) {
@@ -5782,6 +2233,7 @@ export class AdminService {
     );
     return row;
   }
+
   async unbindPrinter(id: string, operator: string, campusId: string) {
     const row = await this.db.printer.findFirst({ where: { id, campusId } });
     if (!row) throw new NotFoundException('打印机不存在');
@@ -5798,6 +2250,7 @@ export class AdminService {
     );
     return row;
   }
+
   /** 测试打印（IKBW0Q）：绑定后连通性验证；云端失败原样透传给后台提示。 */
   async testPrintPrinter(id: string, operator: string, campusId: string) {
     const row = await this.db.printer.findFirst({ where: { id, campusId } });
@@ -5821,6 +2274,7 @@ export class AdminService {
     );
     return { printed: true, sn: row.sn };
   }
+
   /**
    * 手动改订单状态（IKA0UT）：运营兜底工具（异常处理/客服纠偏）。仅接受
    * 12 态白名单，statusText 用标准文案，原因写入审计日志（after.reason）留痕。
@@ -5926,90 +2380,24 @@ export class AdminService {
       void this.push?.notifyManagersOnDepart(id);
     return after;
   }
-  /* ---------- 库位管理（IKA0VG）：库位字典 CRUD，商品表单下拉消费 ---------- */
-  async locations(campusId: string) {
-    return this.db.storageLocation.findMany({
-      where: { campusId },
-      orderBy: [{ sort: 'asc' }, { createdAt: 'asc' }],
-    });
+  locations(campusId: string) {
+    return this.supplyChainSvc.locations(campusId);
   }
-  async createLocation(
-    body: CreateLocationDto,
-    operator: string,
-    campusId: string,
-  ) {
-    const after = await this.db.storageLocation.create({
-      data: {
-        campusId,
-        name: body.name.trim(),
-        note: body.note?.trim() ?? '',
-        sort: body.sort ?? 0,
-      },
-    });
-    await this.audit(
-      operator,
-      'location.create',
-      'location',
-      after.id,
-      null,
-      after,
-      campusId,
-    );
-    return after;
+  createLocation(body: CreateLocationDto, operator: string, campusId: string) {
+    return this.supplyChainSvc.createLocation(body, operator, campusId);
   }
-  async updateLocation(
+  updateLocation(
     id: string,
     body: UpdateLocationDto,
     operator: string,
     campusId: string,
   ) {
-    const before = await this.db.storageLocation.findFirst({
-      where: { id, campusId },
-    });
-    if (!before) throw new NotFoundException('库位不存在');
-    const after = await this.db.storageLocation.update({
-      where: { id },
-      data: {
-        ...(body.name !== undefined ? { name: body.name.trim() } : {}),
-        ...(body.note !== undefined ? { note: body.note.trim() } : {}),
-        ...(body.sort !== undefined ? { sort: body.sort } : {}),
-      },
-    });
-    await this.audit(
-      operator,
-      'location.update',
-      'location',
-      id,
-      before,
-      after,
-      campusId,
-    );
-    return after;
+    return this.supplyChainSvc.updateLocation(id, body, operator, campusId);
   }
-  async deleteLocation(id: string, operator: string, campusId: string) {
-    const before = await this.db.storageLocation.findFirst({
-      where: { id, campusId },
-    });
-    if (!before) throw new NotFoundException('库位不存在');
-    // 商品仍引用该库位时拒绝删除，避免商品表单下拉出现空引用。
-    const using = await this.db.product.count({
-      where: { campusId, location: before.name },
-    });
-    if (using > 0)
-      throw new BadRequestException(
-        `仍有 ${using} 个商品使用该库位，请先调整商品的库位`,
-      );
-    await this.db.storageLocation.delete({ where: { id } });
-    await this.audit(
-      operator,
-      'location.delete',
-      'location',
-      id,
-      before,
-      null,
-      campusId,
-    );
+  deleteLocation(id: string, operator: string, campusId: string) {
+    return this.supplyChainSvc.deleteLocation(id, operator, campusId);
   }
+
   /** IKB5PA：status 过滤（online/paused/offline），不传 = 全部在职口径（除 deleted）。 */
   async staff(
     campusId: string,
@@ -6060,6 +2448,7 @@ export class AdminService {
       online: x.status === 'online',
     }));
   }
+
   /** 服务范围（IKGVOO，2026-09-18 道哥定版）：员工可选所属校区——必须是真实
    *  运营校区（type=campus，拒绝 official/hq 伪校区），缺省回落账号绑定校区。 */
   private async staffCampus(tx: Prisma.TransactionClient, campusId: string) {
@@ -6471,6 +2860,7 @@ export class AdminService {
     );
     return { id, deleted: true };
   }
+
   /** IK9SO6：配送费/起送门槛按校园配置（business.cart/checkout 已按此生效）。
    *  IKG1C（IKGI1C 打烊停单）：闭店窗/手动开关同页一并读写。 */
   async deliveryConfig(campusId: string) {
@@ -6499,6 +2889,7 @@ export class AdminService {
     });
     return campus;
   }
+
   async updateDeliveryConfig(
     body: UpdateDeliveryConfigDto,
     operator: string,
@@ -6621,6 +3012,7 @@ export class AdminService {
     );
     return after;
   }
+
   async buildings(campusId: string) {
     const xs = await this.db.building.findMany({
       where: { campusId },
@@ -6650,6 +3042,7 @@ export class AdminService {
       };
     });
   }
+
   async createBuilding(
     body: CreateBuildingDto,
     operator: string,
@@ -6684,6 +3077,7 @@ export class AdminService {
     );
     return building;
   }
+
   async updateBuilding(
     id: string,
     body: UpdateBuildingDto,
@@ -6706,6 +3100,7 @@ export class AdminService {
     );
     return after;
   }
+
   async deleteBuilding(id: string, operator: string, campusId: string) {
     const building = await this.db.building.findFirst({
       where: { id, campusId },
@@ -6731,6 +3126,7 @@ export class AdminService {
     );
     return { id, deleted: true };
   }
+
   async rooms(buildingId: string, campusId: string) {
     const building = await this.db.building.findFirst({
       where: { id: buildingId, campusId },
@@ -6747,6 +3143,7 @@ export class AdminService {
       qrToken: x.qrToken,
     }));
   }
+
   async createRoom(
     buildingId: string,
     body: CreateRoomDto,
@@ -6788,6 +3185,7 @@ export class AdminService {
     );
     return room;
   }
+
   async deleteRoom(
     buildingId: string,
     roomId: string,
@@ -6810,6 +3208,7 @@ export class AdminService {
     );
     return { id: roomId, deleted: true };
   }
+
   /**
    * 寝室导入模板（IKD6FH）：xlsx 两列——楼层 / 寝室号，附 2 行示例。
    * 楼栋名写进文件名，下载即知导入目标。
@@ -6833,6 +3232,7 @@ export class AdminService {
       buffer: Buffer.from(buffer),
     };
   }
+
   /**
    * 寝室批量导入（IKD6FH）：解析模板 xlsx（楼层/寝室号两列，首行表头），
    * 楼栋内已存在的寝室自动跳过（唯一约束 buildingId+floor+roomNo），
@@ -6905,392 +3305,34 @@ export class AdminService {
     );
     return { total: rows.length, imported, skipped, errors };
   }
-  /** IKB5PA：status 过滤（pending/cancelled），不传 = 全部。 */
-  async afterSales(campusId: string, status?: string) {
-    return this.db.afterSale.findMany({
-      where: { order: { campusId }, ...(status ? { status } : {}) },
-      include: { order: true },
-      orderBy: { createdAt: 'desc' },
-    });
+  afterSales(campusId: string, status?: string) {
+    return this.refundSvc.afterSales(campusId, status);
   }
-
-  /* ---------- IKHZKA 退款功能 v1：审核 + 微信原路退回 + 联动 ---------- */
-
-  /** 售后/退款申请列表：校区范围 + 状态/来源筛选（新申请走 Refund 统一主表）。 */
-  async refunds(campusId: string, status?: string, source?: string) {
-    const items = await this.db.refund.findMany({
-      where: {
-        ...(campusId ? { order: { campusId } } : {}),
-        ...(status ? { status } : {}),
-        ...(source ? { source } : {}),
-      },
-      include: {
-        items: true,
-        order: {
-          select: {
-            orderNo: true,
-            campusId: true,
-            status: true,
-            statusText: true,
-            payableAmount: true,
-            deliveryFee: true,
-            items: true,
-            address: true,
-            createdAt: true,
-            campus: { select: { name: true, shortName: true } },
-          },
-        },
-        user: { select: { nickname: true, phone: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
-    return items.map((r) => ({
-      id: r.id,
-      orderId: r.orderId,
-      orderNo: r.order.orderNo,
-      campusId: r.order.campusId,
-      // IKJ9XQ 对账配套：校区筛选的列表展示列
-      campusName: r.order.campus?.name,
-      campusShortName: r.order.campus?.shortName,
-      orderStatus: r.order.status,
-      userName: r.user.nickname,
-      userPhone: r.user.phone,
-      source: r.source,
-      type: r.type,
-      description: r.description,
-      images: (r.images as string[] | null) ?? [],
-      reason: r.reason,
-      amount: this.num(r.amount),
-      // IKRSIY #110/#91：审核口径留痕——本笔上限是否含配送费（前端展示用）
-      refundDeliveryFee: r.refundDeliveryFee,
-      payableAmount: this.num(r.order.payableAmount),
-      deliveryFee: this.num(r.order.deliveryFee),
-      status: r.status,
-      statusText: REFUND_STATUS_TEXT[r.status] ?? r.status,
-      beforeStatus: r.beforeStatus,
-      auditBy: r.auditBy,
-      auditAt: r.auditAt?.toISOString() ?? null,
-      auditRemark: r.auditRemark,
-      refundError: r.refundError,
-      rejectCount: r.rejectCount,
-      wxRefundId: r.wxRefundId,
-      createdAt: r.createdAt.toISOString(),
-      orderCreatedAt: r.order.createdAt.toISOString(),
-      items: (r.items ?? []).map((i) => ({
-        id: i.id,
-        productId: i.productId,
-        productName: i.productName,
-        unitPrice: this.num(i.unitPrice),
-        quantity: i.quantity,
-        amount: this.num(i.amount),
-      })),
-    }));
+  refunds(campusId: string, status?: string, source?: string) {
+    return this.refundSvc.refunds(campusId, status, source);
   }
-
-  /**
-   * 审核退款申请（IKHZKA）：
-   * - approve：抢占 → 微信原路退回（out_refund_no=Refund.id，重试幂等）→
-   *   即时终态直接落账；受理中（PROCESSING）转 refunding 由 syncRefund 补齐；
-   *   受理失败标 failed + 原因，可再次批准重试。
-   * - reject：拒绝并回滚订单到申请前状态（beforeStatus 快照），用户可重新申请。
-   * 金额口径：Refund.amount（申请时锁定 = 实付 − 配送费）。
-   * 配送费口径（IKRSIY #110/#91）：订单已到店（arrived 及之后）配送费可退，
-   * 到店前看校区 refundDeliveryFeeBeforeArrive 开关；审核弹窗「退配送费」
-   * 开关（refundDeliveryFee）显式传值时以开关为准——true 放宽上限到实付
-   * 全额，false 收紧回「实付−配送费」；未传按上述规则取默认。落库
-   * Refund.refundDeliveryFee 留痕。
-   * scope：校区级授权传本校区（强校验），平台级传 null（跨校区可审）。
-   */
-  async auditRefund(
+  auditRefund(
     id: string,
     action: 'approve' | 'reject',
     operator: string,
     scope: string | null,
     remark = '',
-    /** v2 部分退款：审核核定的各行金额（客服可改），按 RefundItem.id 对齐 */
     amounts?: Array<{ itemId: string; amount: number }>,
-    /** IKRSIY #110/#91：审核弹窗「退配送费」开关；未传=按到店分界/校区开关取默认 */
     refundDeliveryFee?: boolean,
-    /** IKUISI：整单退款（无商品行）的核定金额（分）——存量锁超额死锁单
-     * （券后锁定商品额 > 实付上限）在审核处下调救活；上限内可改 */
     totalAmount?: number,
   ) {
-    const refund = await this.db.refund.findUnique({
-      where: { id },
-      include: { order: true },
-    });
-    if (!refund || (scope !== null && refund.order.campusId !== scope))
-      throw new NotFoundException('退款申请不存在');
-    const campusId = refund.order.campusId;
-    // IKRSIY #110/#91：本次退款「可含配送费」的默认口径——订单已到店（含
-    // after-sales 售后锁定态，只从 delivered/completed 进入）一律可退；到店前
-    // 由校区开关 refundDeliveryFeeBeforeArrive 决定（默认不退，维持现状）。
-    // 审核开关显式传值时覆盖默认（true 放宽 / false 收紧）。
-    const campusRow = await this.db.campus.findUnique({
-      where: { id: campusId },
-      select: { refundDeliveryFeeBeforeArrive: true },
-    });
-    // IKY6QE：晚到支付自动退款恒为全额（含配送费）原路退回，不受到店分界/审核开关影响
-    const includeDeliveryFee =
-      refund.source === AdminService.LATE_PAYMENT_SOURCE
-        ? true
-        : (refundDeliveryFee ??
-          (orderArrived(refund.order.status) ||
-            !!campusRow?.refundDeliveryFeeBeforeArrive));
-    // 可退上限（含历史批次）：含配送费=实付全额；不含=实付−配送费（现状）
-    const refundableTotal = refundCeiling(
-      Number(refund.order.payableAmount),
-      Number(refund.order.deliveryFee),
-      includeDeliveryFee,
+    return this.refundSvc.auditRefund(
+      id,
+      action,
+      operator,
+      scope,
+      remark,
+      amounts,
+      refundDeliveryFee,
+      totalAmount,
     );
-    if (action === 'reject') {
-      // failed 也可拒绝：微信受理失败且确认不退的单要有终态出口，不能永远挂着
-      if (!['pending', 'failed'].includes(refund.status))
-        throw new BadRequestException('当前状态不可拒绝');
-      const record = await this.db.$transaction(async (tx) => {
-        const changed = await tx.refund.updateMany({
-          where: { id, status: refund.status },
-          data: {
-            status: 'rejected',
-            auditBy: operator,
-            auditAt: new Date(),
-            auditRemark: remark,
-            rejectCount: { increment: 1 },
-          },
-        });
-        if (!changed.count)
-          throw new BadRequestException('申请状态已变化，请刷新');
-        const after = await tx.refund.findUniqueOrThrow({ where: { id } });
-        await restoreOrderFromRefund(tx, refund.orderId, refund.beforeStatus);
-        return after;
-      });
-      await this.audit(
-        operator,
-        'refund.reject',
-        'refund',
-        id,
-        { status: refund.status },
-        { status: 'rejected', remark },
-        campusId,
-      );
-      try {
-        await this.push?.refundResultPush(
-          refund.userId,
-          refund.order.orderNo,
-          refund.amount,
-          false,
-        );
-      } catch {
-        // 推送失败不阻塞审核结果
-      }
-      return record;
-    }
-    // approve：pending 或 failed（failed = 微信受理失败后的重试）
-    if (!['pending', 'failed'].includes(refund.status))
-      throw new BadRequestException('当前状态不可批准');
-    // IKRSIY #110 追加（道哥 2026-10-31）：pre-delivery 整单申请的批准
-    // 白名单与创建通道同口径（已支付未履约完成都放行）——此前只认
-    // after-sales/delivered/completed，已出库未送达的单批准被误拦。
-    const preDeliveryOpen =
-      refund.source === 'pre-delivery' &&
-      (PRE_DELIVERY_REFUNDABLE_STATUSES as readonly string[]).includes(
-        refund.order.status,
-      );
-    // IKY6QE：晚到支付自动退款被微信拒绝后（failed），客服可在售后列表重新批准重试
-    const latePaymentRetry =
-      refund.source === AdminService.LATE_PAYMENT_SOURCE &&
-      refund.order.status === 'cancelled';
-    if (
-      !preDeliveryOpen &&
-      !latePaymentRetry &&
-      !['after-sales', 'delivered', 'completed'].includes(refund.order.status)
-    )
-      throw new BadRequestException('订单状态已变化，无法退款，请刷新');
-    if (!this.payments)
-      // 先验支付通道再抢占：否则抢占成 approved 后失败会卡死申请
-      throw new ServiceUnavailableException('支付服务未就绪，无法发起退款');
-    // v2 部分退款：审核可改金额（Q3 定稿）——按提交的 amounts 核定各行金额
-    if (amounts?.length) {
-      const owned = await this.db.refundItem.findMany({
-        where: { refundId: id },
-      });
-      const byId = new Map(owned.map((i) => [i.id, i]));
-      for (const a of amounts) {
-        const item = byId.get(a.itemId);
-        if (!item) throw new BadRequestException('退款商品行不存在');
-        if (a.amount < 0 || a.amount > item.unitPrice * item.quantity)
-          throw new BadRequestException(`${item.productName} 金额超出该行上限`);
-      }
-    }
-    // 抢占审核权、核定商品行、写最终金额必须在同一事务：并发双批只有获胜方
-    // 能改金额，避免失败方覆盖数据库金额而微信按另一金额退款。
-    const finalRefund = await this.db.$transaction(async (tx) => {
-      const claimed = await tx.refund.updateMany({
-        where: { id, status: refund.status },
-        data: {
-          status: 'approved',
-          auditBy: operator,
-          auditAt: new Date(),
-          auditRemark: remark,
-        },
-      });
-      if (!claimed.count)
-        throw new BadRequestException('申请状态已变化，请刷新');
-      // IKY6QE：晚到支付退款的订单保持「已关闭」，不锁进售后态
-      if (
-        refund.order.status !== 'after-sales' &&
-        refund.source !== AdminService.LATE_PAYMENT_SOURCE
-      ) {
-        const locked = await tx.order.updateMany({
-          where: { id: refund.orderId, status: refund.order.status },
-          data: { status: 'after-sales', statusText: '退款处理中' },
-        });
-        if (!locked.count)
-          throw new BadRequestException('订单状态已变化，请刷新');
-      }
-      if (amounts?.length)
-        await Promise.all(
-          amounts.map((a) =>
-            tx.refundItem.update({
-              where: { id: a.itemId },
-              data: { amount: Math.round(a.amount) },
-            }),
-          ),
-        );
-      // 金额核定后重算合计，并做全局硬上限校验：累计已退 + 本次 ≤ 实付 − 配送费
-      const finalItems = await tx.refundItem.findMany({
-        where: { refundId: id },
-      });
-      // IKUISI：整单退款（无行）支持核定金额——存量券后锁超额死锁单
-      //（锁定商品额 > 实付上限）在此下调救活；有行退款不受影响
-      const finalAmount = !finalItems.length
-        ? Math.round(totalAmount ?? refund.amount)
-        : approvedRefundAmount(refund.source, refund.amount, finalItems);
-      const refundedBefore = await tx.refund.aggregate({
-        where: {
-          orderId: refund.orderId,
-          status: { in: ['pending', 'approved', 'refunding', 'refunded'] },
-          id: { not: id },
-        },
-        _sum: { amount: true },
-      });
-      // IKRSIY #110/#91：全局硬上限按放宽/收紧后的口径（refundableTotal）
-      if (finalAmount < 1)
-        throw new BadRequestException('退款金额必须至少为 0.01 元');
-      if (
-        finalAmount + Number(refundedBefore._sum.amount ?? 0) >
-        refundableTotal
-      )
-        throw new BadRequestException(
-          `超出可退上限：本单最多还可退 ¥${formatYuan(refundableTotal - Number(refundedBefore._sum.amount ?? 0))}`,
-        );
-      return tx.refund.update({
-        where: { id },
-        data: {
-          amount: finalAmount,
-          // 审核口径留痕：本次上限是否含配送费（finishRefund/报表整单判定消费）
-          refundDeliveryFee: includeDeliveryFee,
-        },
-      });
-    });
-    try {
-      const applied = await this.payments.applyWechatRefund(
-        refund.order.orderNo,
-        Number(refund.order.payableAmount),
-        finalRefund.amount,
-        refund.id,
-        remark || refund.description || refund.reason || '订单退款',
-      );
-      if (applied.status === 'SUCCESS')
-        return await this.finishRefund(
-          finalRefund,
-          applied.refundId,
-          operator,
-          campusId,
-        );
-      const record = await this.db.refund.update({
-        where: { id },
-        data: { status: 'refunding', wxRefundId: applied.refundId },
-      });
-      await this.audit(
-        operator,
-        'refund.approve',
-        'refund',
-        id,
-        { status: refund.status },
-        { status: 'refunding', wxRefundId: applied.refundId },
-        campusId,
-      );
-      return record;
-    } catch (error: unknown) {
-      if (
-        error instanceof WechatRefundOutcomeUnknownError ||
-        !(error instanceof HttpException)
-      ) {
-        const record = await this.db.refund.update({
-          where: { id },
-          data: {
-            status: 'refunding',
-            refundError: '微信退款受理结果待确认，系统将自动查单',
-          },
-        });
-        await this.audit(
-          operator,
-          'refund.approve.unknown',
-          'refund',
-          id,
-          { status: refund.status },
-          {
-            status: 'refunding',
-            reason: error instanceof Error ? error.message : String(error),
-          },
-          campusId,
-        );
-        return record;
-      }
-      const message =
-        error instanceof HttpException ? error.message : '退款请求失败';
-      await this.db.refund.update({
-        where: { id },
-        data: { status: 'failed', refundError: message },
-      });
-      // 微信未受理：订单解锁回原状态（客服单可能未转售后态，尽力回滚）
-      // pre-delivery 存量申请无快照时兜底 paid（回「仓库正在接单」仍属
-      // 未履约区间，比错滚「已送达寝室」安全）
-      await restoreOrderFromRefund(
-        this.db,
-        refund.orderId,
-        refund.source === 'pre-delivery' && !refund.beforeStatus
-          ? 'paid'
-          : refund.beforeStatus,
-      );
-      await this.audit(
-        operator,
-        'refund.approve.fail',
-        'refund',
-        id,
-        null,
-        { error: message },
-        campusId,
-      );
-      throw new BadRequestException(
-        `退款发起失败：${message}（申请已标记失败，处理后可再次批准重试）`,
-      );
-    }
   }
-
-  /**
-   * LatePaymentHandler（IKY6QE，道哥 2026-11-26）：订单已关闭（超时/用户取消）后
-   * 微信才通知收款成功 → 记录支付事实并**自动全额原路退回**，不再转人工。
-   * 幂等（回调、关单前查单、定时对账可能重复触发）：
-   * 1) 事务内锁订单行：首次记录 paidAt + 微信交易单号，且只建一条
-   *    Refund(source=late-payment, 已审核)；
-   * 2) 向微信发起全额退款（out_refund_no = Refund.id，同号重试微信去重）：
-   *    即时到账直接走 finishRefund；受理中/结果未知交给退款同步任务（每 5 分钟）
-   *    收敛；明确被拒 → failed（售后列表可人工重试），订单保持已关闭并写明原因。
-   * 不动库存（货未出，锁已在关单时释放）、不冲佣金（从未履约）。订单终态 refunded。
-   */
-  async handleLatePayment(
+  handleLatePayment(
     order: {
       id: string;
       userId: string;
@@ -7300,542 +3342,31 @@ export class AdminService {
       statusText: string;
     },
     transactionId: string | null,
-  ): Promise<void> {
-    const campusId = order.campusId;
-    const amount = Math.round(Number(order.payableAmount));
-    const refund = await this.db.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${order.id} FOR UPDATE`;
-      const current = await tx.order.findUniqueOrThrow({
-        where: { id: order.id },
-      });
-      const existing = await tx.refund.findFirst({
-        where: { orderId: order.id, source: AdminService.LATE_PAYMENT_SOURCE },
-        orderBy: { createdAt: 'desc' },
-      });
-      if (current.paidAt && existing) return null; // 已处理过（重复触发）
-      if (!current.paidAt)
-        await tx.order.update({
-          where: { id: order.id },
-          data: {
-            paidAt: new Date(),
-            wxTransactionId: transactionId || current.wxTransactionId || null,
-            statusText: '订单已关闭，付款将原路退回',
-          },
-        });
-      await tx.notification.create({
-        data: {
-          userId: order.userId,
-          type: 'order',
-          orderId: order.id,
-          businessType: 'day',
-          title: '订单已关闭，付款将原路退回',
-          content: `订单 ${order.orderNo} 已关闭，关闭后的付款将由系统原路退回，请留意微信到账通知。`,
-        },
-      });
-      return (
-        existing ??
-        (await tx.refund.create({
-          data: {
-            orderId: order.id,
-            userId: order.userId,
-            source: AdminService.LATE_PAYMENT_SOURCE,
-            amount,
-            // 全额原路退回（含配送费）
-            refundDeliveryFee: true,
-            beforeStatus: current.status,
-            reason: '订单已关闭后收到支付，系统自动全额原路退回',
-            status: 'approved',
-            auditBy: 'system-late-payment',
-            auditAt: new Date(),
-            auditRemark: '晚到支付自动退款',
-          },
-        }))
-      );
-    });
-    // 已发起过退款（受理中/已到账）→ 不重复提交
-    if (!refund || ['refunding', 'refunded'].includes(refund.status)) return;
-    if (!this.payments)
-      throw new ServiceUnavailableException('支付服务未就绪，无法发起退款');
-    await this.audit(
-      'system-late-payment',
-      'refund.late-payment.auto',
-      'refund',
-      refund.id,
-      null,
-      { orderId: order.id, amount, wxTradeId: transactionId },
-      campusId,
-    );
-    try {
-      const applied = await this.payments.applyWechatRefund(
-        order.orderNo,
-        amount,
-        refund.amount,
-        refund.id,
-        '订单已关闭，自动退款',
-      );
-      if (applied.status === 'SUCCESS') {
-        await this.finishRefund(
-          refund,
-          applied.refundId,
-          'system-late-payment',
-          campusId,
-        );
-        return;
-      }
-      await this.db.refund.update({
-        where: { id: refund.id },
-        data: { status: 'refunding', wxRefundId: applied.refundId },
-      });
-      await this.db.order.updateMany({
-        where: { id: order.id, status: 'cancelled' },
-        data: { statusText: '订单已关闭，退款处理中' },
-      });
-    } catch (error) {
-      if (
-        error instanceof WechatRefundOutcomeUnknownError ||
-        !(error instanceof HttpException)
-      ) {
-        // 结果未知：保持 refunding，由退款同步任务查单收敛
-        await this.db.refund.update({
-          where: { id: refund.id },
-          data: {
-            status: 'refunding',
-            refundError: '微信退款受理结果待确认，系统将自动查单',
-          },
-        });
-        return;
-      }
-      const message =
-        error instanceof HttpException ? error.message : '退款请求失败';
-      await this.db.refund.update({
-        where: { id: refund.id },
-        data: { status: 'failed', refundError: message },
-      });
-      await this.db.order.updateMany({
-        where: { id: order.id, status: 'cancelled' },
-        data: { statusText: '订单已关闭，自动退款未完成，客服处理中' },
-      });
-      this.logger.error(
-        `晚到支付自动退款被拒，待人工处理：order=${order.id} orderNo=${order.orderNo} refund=${refund.id} reason=${message}`,
-      );
-    }
-  }
-
-  /**
-   * 退款终态落账（微信确认退款后，IKHZKA v2）：
-   * - 累计已退 ≥ 整单上限 → 订单 refunded（整单终态：券返还+秒杀限购派生释放）；
-   *   上限口径按 IKRSIY #110/#91：任一批次含配送费=实付全额，否则=实付−配送费
-   * - 部分退 → 订单回滚 beforeStatus（状态不变+金额标记，Q4 定稿 A）
-   * - 未发货退款（pre-delivery，整单）回补库存与销量（stockRestored 防双补）
-   * - 售后（after-sale）佣金按「累计退款 ÷ 商品实付」比例负向冲回（目标差值法防超冲；
-   *   分母恒为商品实付——提成只挂商品金额，比例超 1 由 refundAdjust 内部 clamp）
-   */
-  private async finishRefund(
-    refund: {
-      id: string;
-      orderId: string;
-      userId: string;
-      amount: number;
-      source: string;
-      status: string;
-      beforeStatus: string;
-    },
-    wxRefundId: string,
-    operator: string,
-    campusId: string,
   ) {
-    const order = await this.db.order.findUniqueOrThrow({
-      where: { id: refund.orderId },
-    });
-    const goodsPaid = Number(order.payableAmount) - Number(order.deliveryFee);
-    // 幂等早退：本条已落过账（syncRefund 重复调用）直接返回
-    if (refund.status === 'refunded')
-      return this.db.refund.findUniqueOrThrow({ where: { id: refund.id } });
-    let totalRefunded = 0;
-    let isFull = false;
-    let didFinish = false;
-    const record = await this.db.$transaction(async (tx) => {
-      // 同一订单的退款终态串行落账：避免回调与 Cron 并发导致重复回库、
-      // 重复返券，或两笔部分退款合计全退却仍把订单恢复为已送达。
-      await advisoryLock(tx, order.id);
-      const currentRefund = await tx.refund.findUniqueOrThrow({
-        where: { id: refund.id },
-      });
-      // IKRSIY #110/#91：任一活动批次（含本条）带 refundDeliveryFee → 整单
-      // 判定上限放宽为实付全额；否则维持「实付−配送费」。活动集与累计金额
-      // 聚合同口径（pending/approved/refunding/refunded，failed 不占额度）。
-      const feeRefunds = await tx.refund.count({
-        where: {
-          orderId: order.id,
-          refundDeliveryFee: true,
-          status: { in: ['pending', 'approved', 'refunding', 'refunded'] },
-        },
-      });
-      const fullRefundCeiling = feeRefunds
-        ? Number(order.payableAmount)
-        : goodsPaid;
-      const refundedAgg = await tx.refund.aggregate({
-        where: { orderId: order.id, status: 'refunded' },
-        _sum: { amount: true },
-      });
-      if (currentRefund.status === 'refunded') {
-        totalRefunded = Number(refundedAgg._sum.amount ?? 0);
-        isFull = totalRefunded >= fullRefundCeiling;
-        return currentRefund;
-      }
-      totalRefunded =
-        Number(refundedAgg._sum.amount ?? 0) + currentRefund.amount;
-      // pre-delivery 悔单语义=未履约整单退款（IKRSIY #110 追加）：审核
-      // 开关含配送费时 ceiling=实付全额>商品额，纯金额判定会误判成部分
-      // 退（订单错滚原状态、库存/券不回补）——按 source 短路判整单。
-      isFull =
-        currentRefund.source === 'pre-delivery' ||
-        totalRefunded >= fullRefundCeiling;
-      const currentOrder = await tx.order.findUniqueOrThrow({
-        where: { id: order.id },
-      });
-      // 部分退：订单回原状态（快照在 Refund.beforeStatus）；整单退：refunded。
-      // 客服单批准时订单在 delivered/completed（未转售后态）也在合法范围。
-      // pre-delivery 开关开时上限=实付全额>商品额，整单申请也会走部分退，
-      // 快照必须是未履约状态原样回滚（同 restoreOrderFromRefund 口径）。
-      const patchData = isFull
-        ? { status: 'refunded', statusText: '已退款' }
-        : (() => {
-            const target = refundRestoreTarget(refund.beforeStatus);
-            return {
-              status: target,
-              statusText:
-                ORDER_STATUS_TEXT[target as OrderStatus] ?? '已送达寝室',
-            };
-          })();
-      const won = await tx.order.updateMany({
-        where: {
-          id: order.id,
-          status: { in: ['after-sales', currentOrder.status] },
-        },
-        data: patchData,
-      });
-      if (!won.count) throw new BadRequestException('订单状态已变化，请刷新');
-      const after = await tx.refund.update({
-        where: { id: refund.id },
-        data: {
-          status: 'refunded',
-          wxRefundId,
-          refundedAt: new Date(),
-          refundError: '',
-        },
-      });
-      didFinish = true;
-      if (refund.source === 'pre-delivery' && isFull) {
-        // 货未出仓：回补库存与销量（商品可能已被清理，存在才回补）
-        if (!currentOrder.stockRestored) {
-          const lines =
-            (order.items as Array<{
-              product?: { id?: string; costSource?: 'HQ' | 'LOCAL' | 'LEGACY' };
-              quantity: number;
-            }>) ?? [];
-          const productIds = [
-            ...new Set(
-              lines
-                .map((l) => l.product?.id)
-                .filter((pid): pid is string => Boolean(pid)),
-            ),
-          ];
-          const existing = productIds.length
-            ? await tx.product.findMany({
-                where: { id: { in: productIds } },
-                select: { id: true, procurementMode: true },
-              })
-            : [];
-          const currentMode = new Map(
-            existing.map((p) => [p.id, p.procurementMode]),
-          );
-          // IKY6QE：多商品按 id 排序回补，与下单锁定/支付兑现/取消释放同序，
-          // 避免并发事务互相等待
-          for (const line of [...lines].sort((a, b) =>
-            (a.product?.id ?? '').localeCompare(b.product?.id ?? ''),
-          )) {
-            const productId = line.product?.id;
-            const soldAs = line.product?.costSource;
-            // 商品清零后可能已切换采购来源；旧来源退款不能自动混回新库存。
-            // LEGACY/无来源快照保持历史兼容，已明确来源则必须与当前一致。
-            if (
-              productId &&
-              currentMode.has(productId) &&
-              (!soldAs ||
-                soldAs === 'LEGACY' ||
-                soldAs === currentMode.get(productId))
-            )
-              await tx.product.update({
-                where: { id: productId },
-                data: {
-                  stock: { increment: line.quantity },
-                  sales: { decrement: line.quantity },
-                },
-              });
-          }
-          await tx.order.update({
-            where: { id: order.id },
-            data: { stockRestored: true },
-          });
-        }
-        // 整单终态：优惠券返还（locked/used → released，可再次使用）
-        if (order.couponId)
-          await tx.userCoupon.updateMany({
-            where: { id: order.couponId, status: { in: ['locked', 'used'] } },
-            data: { status: 'released' },
-          });
-      }
-      return after;
-    });
-    if (!didFinish) return record;
-    if (refund.source !== 'pre-delivery') {
-      // 整单/多次部分退都写同一条累计调整：保留原佣金快照，
-      // 按累计已退占商品实付比例 upsert，避免首次多冲、二次不冲。
-      await this.db.$transaction(async (tx) => {
-        await this.commissions.refundAdjust(
-          tx,
-          order.id,
-          `售后退款冲回 ${order.orderNo}`,
-          goodsPaid > 0 ? totalRefunded / goodsPaid : 1,
-        );
-      });
-    }
-    await this.audit(
-      operator,
-      'refund.finish',
-      'refund',
-      refund.id,
-      null,
-      {
-        status: 'refunded',
-        wxRefundId,
-        source: refund.source,
-        amount: refund.amount,
-        partial: !isFull,
-        totalRefunded,
-      },
-      campusId,
-    );
-    try {
-      await this.push?.refundResultPush(
-        refund.userId,
-        order.orderNo,
-        refund.amount,
-        true,
-      );
-    } catch {
-      // 推送失败不阻塞落账
-    }
-    return record;
+    return this.refundSvc.handleLatePayment(order, transactionId);
   }
-
-  /**
-   * 退款状态同步（IKHZKA）：refunding/approved/failed 的单向微信查终态并落账；
-   * CLOSED=微信侧关闭（可重新批准重试）、ABNORMAL=微信异常（需商户平台人工处理）。
-   * scope：校区级授权传本校区（强校验），平台级传 null（跨校区可查）。
-   */
-  async syncRefund(id: string, operator: string, scope: string | null) {
-    const refund = await this.db.refund.findUnique({
-      where: { id },
-      include: { order: true },
-    });
-    if (!refund || (scope !== null && refund.order.campusId !== scope))
-      throw new NotFoundException('退款申请不存在');
-    if (!['refunding', 'approved', 'failed'].includes(refund.status))
-      throw new BadRequestException('当前状态无需同步');
-    if (!this.payments) throw new ServiceUnavailableException('支付服务未就绪');
-    // 微信按 out_refund_no（= Refund.id）查询
-    const result = await this.payments.queryWechatRefund(refund.id);
-    return this.reconcileWechatRefundStatus(
-      id,
-      result.status,
-      result.refundId,
-      operator,
-      scope,
-    );
+  syncRefund(id: string, operator: string, scope: string | null) {
+    return this.refundSvc.syncRefund(id, operator, scope);
   }
-
-  /** 微信查单与退款回调共用的单一状态落账入口。 */
-  async reconcileWechatRefundStatus(
+  reconcileWechatRefundStatus(
     id: string,
     wxStatus: string,
     wxRefundId: string | undefined,
     operator: string,
     scope: string | null = null,
   ) {
-    const refund = await this.db.refund.findUnique({
-      where: { id },
-      include: { order: true },
-    });
-    if (!refund || (scope !== null && refund.order.campusId !== scope))
-      throw new NotFoundException('退款申请不存在');
-    const campusId = refund.order.campusId;
-    await this.audit(
-      operator,
-      'refund.sync',
-      'refund',
+    return this.refundSvc.reconcileWechatRefundStatus(
       id,
-      { status: refund.status },
-      { wxStatus },
-      campusId,
-    );
-    if (refund.status === 'refunded') return refund;
-    if (wxStatus === 'SUCCESS')
-      return this.finishRefund(
-        refund,
-        wxRefundId ?? refund.wxRefundId ?? '',
-        operator,
-        campusId,
-      );
-    if (wxStatus === 'PROCESSING')
-      return this.db.$transaction(async (tx) => {
-        // IKY6QE：晚到支付退款处理中——订单保持「已关闭」（货未出，无履约可锁定），
-        // 不进售后态（售后态会把这笔已关闭的单计回有效销售）
-        const latePayment = refund.source === AdminService.LATE_PAYMENT_SOURCE;
-        await tx.order.updateMany({
-          where: {
-            id: refund.orderId,
-            status: latePayment
-              ? 'cancelled'
-              : { in: [refund.order.status, 'after-sales'] },
-          },
-          data: latePayment
-            ? { statusText: '订单已关闭，退款处理中' }
-            : { status: 'after-sales', statusText: '退款处理中' },
-        });
-        return tx.refund.update({
-          where: { id },
-          data: {
-            status: 'refunding',
-            wxRefundId: wxRefundId ?? refund.wxRefundId,
-            refundError: '',
-          },
-        });
-      });
-    if (['CLOSED', 'ABNORMAL'].includes(wxStatus))
-      return this.db.$transaction(async (tx) => {
-        const failed = await tx.refund.update({
-          where: { id },
-          data: {
-            status: 'failed',
-            wxRefundId: wxRefundId ?? refund.wxRefundId,
-            refundError:
-              wxStatus === 'CLOSED'
-                ? '微信侧退款已关闭，可重新批准发起'
-                : '退款未被微信受理，可重新批准发起',
-          },
-        });
-        await restoreOrderFromRefund(tx, refund.orderId, refund.beforeStatus);
-        // IKY6QE：晚到支付退款被微信关闭/异常——订单保持已关闭，写明待客服处理
-        if (refund.source === AdminService.LATE_PAYMENT_SOURCE)
-          await tx.order.updateMany({
-            where: { id: refund.orderId, status: 'cancelled' },
-            data: { statusText: '订单已关闭，自动退款未完成，客服处理中' },
-          });
-        return failed;
-      });
-    return refund;
-  }
-
-  /** 退款补偿任务入口：受理中、抢占后未完成及失败单都可重复查单，天然幂等。 */
-  async syncOutstandingRefunds() {
-    const rows = await this.db.refund.findMany({
-      where: { status: { in: ['approved', 'refunding', 'failed'] } },
-      orderBy: { updatedAt: 'asc' },
-      take: 100,
-      select: { id: true },
-    });
-    for (const row of rows) {
-      try {
-        await this.syncRefund(row.id, 'system-refund-sync', null);
-      } catch (error) {
-        this.logger.warn(
-          `退款自动查单失败 refund=${row.id}: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
-    return rows.length;
-  }
-
-  /**
-   * 已出库未送达单的后台整单退款申请（道哥 2026-10-31 方案 A）：
-   * 不即时批准——落 Refund(pending, source=pre-delivery) 进售后审核队列，
-   * 批准链复用 auditRefund（pre-delivery 分支：到店前默认不退配送费、
-   * Campus.refundDeliveryFeeBeforeArrive 可放宽、审核开关 refundDeliveryFee）。
-   * 库存不自动回补（货已出库，追回走人工盘点）。
-   */
-  private async createUnshippedFullRefund(
-    order: {
-      id: string;
-      userId: string;
-      campusId: string;
-      status: string;
-      statusText: string;
-      productAmount: number;
-      payableAmount: number;
-      deliveryFee: number;
-    },
-    input: {
-      productIds?: string[];
-      amounts?: Array<{ productId: string; amount: number }>;
-      remark?: string;
-      amount?: number;
-    },
-    operator: string,
-  ) {
-    if (!input.remark?.trim()) throw new BadRequestException('请填写退款原因');
-    const going = await this.db.refund.findFirst({
-      where: {
-        orderId: order.id,
-        status: { in: ['pending', 'approved', 'refunding'] },
-      },
-      select: { id: true },
-    });
-    if (going) throw new BadRequestException('该订单已有进行中的退款申请');
-    // IKUISI：锁定金额=弹窗显式值（按状态口径上限校验）或缺省「券后商品
-    // 净实收」（实付−配送费）。此前写死 productAmount（未扣券）——券后单
-    // 锁定额必超批准上限 refundCeiling（实付口径），结构性死锁无法批准。
-    const { amount, ceiling } = unshippedRefundAmount(
-      Number(order.payableAmount),
-      Number(order.deliveryFee),
-      input.amount,
-      orderArrived(order.status),
-    );
-    if (amount < 1) throw new BadRequestException('退款金额必须至少为 0.01 元');
-    if (amount > ceiling)
-      throw new BadRequestException(
-        `超出可退上限：本单最多可退 ¥${formatYuan(ceiling)}`,
-      );
-    const created = await this.db.refund.create({
-      data: {
-        orderId: order.id,
-        userId: order.userId,
-        source: 'pre-delivery',
-        amount,
-        // 撤销/拒绝回滚订单要用的状态快照（未记录会错滚成 delivered）
-        beforeStatus: order.status,
-        reason: `${input.remark.trim()}（后台整单申请，原状态：${order.statusText}）`,
-        status: 'pending',
-      },
-    });
-    await this.audit(
+      wxStatus,
+      wxRefundId,
       operator,
-      'refund.create-unshipped',
-      'order',
-      order.id,
-      null,
-      { refundId: created.id, amount, status: order.status },
-      order.campusId,
+      scope,
     );
-    return created;
   }
-
-  /**
-   * 客服按商品发起部分退款并即时批准（IKHZKA v2）：客服操作即审核，一次提交。
-   * 金额=行原价小计（可传 amounts 核定），硬上限：累计已退 + 本次 ≤ 实付 − 配送费。
-   */
-  async createAndApproveRefund(
+  syncOutstandingRefunds() {
+    return this.refundSvc.syncOutstandingRefunds();
+  }
+  createAndApproveRefund(
     orderId: string,
     input: {
       productIds?: string[];
@@ -7847,122 +3378,14 @@ export class AdminService {
     operator: string,
     scope: string | null,
   ) {
-    const order = await this.db.order.findUnique({ where: { id: orderId } });
-    if (!order || (scope !== null && order.campusId !== scope))
-      throw new NotFoundException('订单不存在');
-    // 道哥 2026-10-31 方案 A + 追加定稿：已支付未履约完成的单（未出库
-    // paid/picking、已出库未送达）都支持后台发起整单退款申请——进审核
-    // 队列（批准才原路退），金额=弹窗核定/券后净实收（IKUISI），配送费按
-    // 审核开关定。用户端悔单通道在出库即关闭，此入口是这类单唯一的系统内
-    // 退款通道。
-    if (
-      (PRE_DELIVERY_REFUNDABLE_STATUSES as readonly string[]).includes(
-        order.status,
-      )
-    )
-      return this.createUnshippedFullRefund(order, input, operator);
-    if (!['delivered', 'completed', 'after-sales'].includes(order.status))
-      throw new BadRequestException('仅送达后的订单支持按商品退款');
-    if (!input.productIds?.length)
-      throw new BadRequestException('请勾选退款商品');
-    const items = this.business.parseRefundItems(order, input.productIds);
-    const amtMap = new Map(
-      (input.amounts ?? []).map((a) => [a.productId, a.amount]),
-    );
-    for (const item of items) {
-      const cap = item.unitPrice * item.quantity;
-      const amt = amtMap.get(item.productId);
-      if (amt != null) {
-        if (amt < 0 || amt > cap)
-          throw new BadRequestException(
-            `${item.productName} 金额超出该行上限 ¥${formatYuan(cap)}`,
-          );
-        item.amount = Math.round(amt);
-      }
-    }
-    const total = items.reduce((s, i) => s + i.amount, 0);
-    if (total < 1) throw new BadRequestException('退款金额必须至少为 0.01 元');
-    // 快速预检用于在支付通道未就绪前也返回准确金额错误；事务内仍会再次
-    // 加锁校验，不能把本次预检当成并发安全依据。
-    const preReserved = await this.db.refund.aggregate({
-      where: {
-        orderId,
-        status: { in: ['pending', 'approved', 'refunding', 'refunded'] },
-      },
-      _sum: { amount: true },
-    });
-    // IKRSIY #110/#91：本流程入口已限 delivered/completed/after-sales（均属
-    // 「已到店」分界后），配送费可退——上限放宽为实付全额（refundCeiling）。
-    // 行金额仍按商品行核定，开关只放宽额度，不改变按行取数。
-    const preGoodsPaid = refundCeiling(
-      Number(order.payableAmount),
-      Number(order.deliveryFee),
-      true,
-    );
-    const preAlready = Number(preReserved._sum.amount ?? 0);
-    if (total + preAlready > preGoodsPaid)
-      throw new BadRequestException(
-        `超出可退上限：本单最多还可退 ¥${formatYuan(preGoodsPaid - preAlready)}`,
-      );
-    if (!this.payments)
-      // 校验全过再验支付通道（便于测试上限逻辑）
-      throw new ServiceUnavailableException('支付服务未就绪，无法发起退款');
-    const refund = await this.db.$transaction(async (tx) => {
-      const locked = await tx.order.updateMany({
-        where: { id: orderId, status: order.status },
-        data: { status: 'after-sales', statusText: '部分退款中' },
-      });
-      if (!locked.count)
-        throw new BadRequestException('订单状态已变化，请刷新');
-      const reserved = await tx.refund.aggregate({
-        where: {
-          orderId,
-          status: { in: ['pending', 'approved', 'refunding', 'refunded'] },
-        },
-        _sum: { amount: true },
-      });
-      // IKRSIY #110/#91：已到店（同上入口闸门）→ 上限=实付全额
-      const goodsPaid = refundCeiling(
-        Number(order.payableAmount),
-        Number(order.deliveryFee),
-        true,
-      );
-      const already = Number(reserved._sum.amount ?? 0);
-      if (total + already > goodsPaid)
-        throw new BadRequestException(
-          `超出可退上限：本单最多还可退 ¥${formatYuan(goodsPaid - already)}`,
-        );
-      return tx.refund.create({
-        data: {
-          userId: order.userId,
-          orderId,
-          source: 'after-sale',
-          type: null,
-          description: '',
-          images: [],
-          reason: input.remark?.slice(0, 120) ?? '',
-          amount: total,
-          // 上限口径留痕：已到店批次一律含配送费额度（与 auditRefund 默认一致；
-          // 实际金额仍由商品行核定，随后 auditRefund 批准时会再按开关覆写）
-          refundDeliveryFee: true,
-          beforeStatus: order.status === 'after-sales' ? '' : order.status,
-          status: 'pending',
-          auditBy: operator,
-          auditAt: new Date(),
-          auditRemark: input.remark?.slice(0, 200) ?? '',
-          items: { create: items },
-        },
-      });
-    });
-    // 创建即批准：复用 auditRefund 的微信退款+落账链路
-    return this.auditRefund(
-      refund.id,
-      'approve',
+    return this.refundSvc.createAndApproveRefund(
+      orderId,
+      input,
       operator,
       scope,
-      input.remark?.slice(0, 200) ?? '',
     );
   }
+
   /** 提成规则列表（版本倒序，含失效规则）。 */
   async commissionRules(campusId: string) {
     const xs = await this.db.commissionRule.findMany({
@@ -7978,6 +3401,7 @@ export class AdminService {
       createdAt: x.createdAt.toISOString(),
     }));
   }
+
   async createCommissionRule(
     body: CreateCommissionRuleDto,
     operator: string,
@@ -8022,6 +3446,7 @@ export class AdminService {
     );
     return rule;
   }
+
   async updateCommissionRule(
     id: string,
     body: UpdateCommissionRuleDto,
@@ -8055,6 +3480,7 @@ export class AdminService {
     );
     return after;
   }
+
   /**
    * 月度结算账单（IK8W5L）：按月聚合 Commission + 底薪，物化为 BmBill 返回。
    * 已确认/已支付的账单金额锁定（历史凭证不可变），仅待复核账单跟随记录重算。
@@ -8143,6 +3569,7 @@ export class AdminService {
       paidAt: x.paidAt?.toISOString() ?? null,
     }));
   }
+
   /** 账单确认：pending-review → confirmed（条件更新防重复确认）。 */
   async confirmSettlement(id: string, operator: string, campusId: string) {
     const bill = await this.db.bmBill.findFirst({ where: { id, campusId } });
@@ -8164,6 +3591,7 @@ export class AdminService {
     );
     return after;
   }
+
   /** 账单支付：confirmed → paid，并把同期 pending 提成标记 settled（后续退款走跨期负向调整）。 */
   async paySettlement(id: string, operator: string, campusId: string) {
     const bill = await this.db.bmBill.findFirst({ where: { id, campusId } });
@@ -8196,1070 +3624,50 @@ export class AdminService {
     );
     return paid;
   }
-  async campuses(campusId?: string, organizationId?: string) {
-    // status=official 是官方商品库伪校区（IKAJSM），不出现在校区列表
-    const xs = await this.db.campus.findMany({
-      where: {
-        status: { not: 'official' },
-        ...(organizationId ? { organizationId } : {}),
-        ...(campusId !== undefined ? { id: campusId } : {}),
-      },
-      orderBy: { createdAt: 'asc' },
-    });
-    if (!xs.length) return [];
-    const campusIds = xs.map((x) => x.id);
-    const orgIds = [
-      ...new Set(
-        xs
-          .map((x) => x.organizationId)
-          .filter((id): id is string => Boolean(id)),
-      ),
-    ];
-    // 批量聚合替代每校区 7 次 N+1 查询
-    const [orgs, buildings, roomGroups, userGroups] = await Promise.all([
-      orgIds.length
-        ? this.db.organization.findMany({
-            where: { id: { in: orgIds } },
-            select: {
-              id: true,
-              status: true,
-              nightEnabled: true,
-              parcelEnabled: true,
-            },
-          })
-        : Promise.resolve([]),
-      this.db.building.findMany({
-        where: { campusId: { in: campusIds } },
-        select: { id: true, campusId: true },
-      }),
-      this.db.room.groupBy({
-        by: ['buildingId'],
-        where: { building: { campusId: { in: campusIds } } },
-        _count: { _all: true },
-      }),
-      this.db.user.groupBy({
-        by: ['campusId'],
-        where: { campusId: { in: campusIds } },
-        _count: { _all: true },
-      }),
-    ]);
-    const orgMap = new Map(orgs.map((o) => [o.id, o]));
-    const buildingCountByCampus = new Map<string, number>();
-    const buildingToCampus = new Map<string, string>();
-    for (const b of buildings) {
-      buildingToCampus.set(b.id, b.campusId);
-      buildingCountByCampus.set(
-        b.campusId,
-        (buildingCountByCampus.get(b.campusId) ?? 0) + 1,
-      );
-    }
-    const roomCountByCampus = new Map<string, number>();
-    for (const rg of roomGroups) {
-      const cId = buildingToCampus.get(rg.buildingId);
-      if (cId)
-        roomCountByCampus.set(
-          cId,
-          (roomCountByCampus.get(cId) ?? 0) + rg._count._all,
-        );
-    }
-    const userCountByCampus = new Map(
-      userGroups.map((u) => [u.campusId, u._count._all]),
-    );
-    return xs.map((x) => {
-      const org = x.organizationId ? orgMap.get(x.organizationId) : undefined;
-      const orgActive = org?.status === 'active';
-      const nightAuthorized = org?.nightEnabled === true && orgActive;
-      const nightEnrolled = x.nightEnabled === true;
-      const parcelAuthorized = org?.parcelEnabled === true && orgActive;
-      const parcelEnrolled = x.parcelEnabled === true;
-      return {
-        ...x,
-        nightAccess: {
-          authorized: nightAuthorized,
-          enrolled: nightEnrolled,
-          enabled: nightAuthorized && nightEnrolled,
-        },
-        parcelAccess: {
-          authorized: parcelAuthorized,
-          enrolled: parcelEnrolled,
-          enabled: parcelAuthorized && parcelEnrolled,
-        },
-        buildings: buildingCountByCampus.get(x.id) ?? 0,
-        rooms: roomCountByCampus.get(x.id) ?? 0,
-        users: userCountByCampus.get(x.id) ?? 0,
-      };
-    });
+  campuses(campusId?: string, organizationId?: string) {
+    return this.tenantSvc.campuses(campusId, organizationId);
   }
-
-  /* ---------- 多租户组织基线（IKKRMM，ADR-0001）：平台视角最小只读端点 ---------- */
-  // 本阶段组织 A 单租户运行：端点仅供平台核对归属与聚合，组织维护（建组/
-  // 微信配置/开通组织 B）属 IKKRMS；权限为平台级（access-policy 拦校区授予）。
-
-  /** 组织列表：每组织聚合校区数（不含平台伪校区）与用户数（经校区归属汇总）。 */
-  async organizations(organizationId?: string) {
-    const [orgs, campusRows, userAgg] = await Promise.all([
-      this.db.organization.findMany({
-        where: organizationId ? { id: organizationId } : {},
-        orderBy: { createdAt: 'asc' },
-      }),
-      // 校区归属快照（organizationId 可空=平台层，不进聚合）
-      this.db.campus.findMany({
-        where: { organizationId: { not: null }, status: { not: 'official' } },
-        select: { id: true, organizationId: true },
-      }),
-      this.db.user.groupBy({
-        by: ['campusId'],
-        _count: { _all: true },
-      }),
-    ]);
-    const usersByCampus = new Map(
-      userAgg.map((u) => [u.campusId, u._count._all]),
-    );
-    return orgs.map((o) => {
-      const own = campusRows.filter((c) => c.organizationId === o.id);
-      return {
-        id: o.id,
-        name: o.name,
-        shortName: o.shortName,
-        status: o.status,
-        nightEnabled: o.nightEnabled,
-        parcelEnabled: o.parcelEnabled,
-        createdAt: o.createdAt,
-        campusCount: own.length,
-        userCount: own.reduce((n, c) => n + (usersByCampus.get(c.id) ?? 0), 0),
-        // IKKRMS：列表补微信配置位（编辑抽屉直接用，不必逐行拉详情）
-        wxAppId: o.wxAppId,
-        // wxPayPublicKey 非敏感回读（2026-10-20 道哥实锤的覆盖 bug）：列表行
-        // 缺此字段会让编辑表单回填空串、保存时提交空串=清空公钥——支付回调
-        // 验签静默失效。此处必须与 organizationView 同源透出。
-        wxPayPublicKey: o.wxPayPublicKey,
-        deliveryWxAppId: o.deliveryWxAppId,
-        deliveryNotifyTemplateId: o.deliveryNotifyTemplateId,
-        mchId: o.mchId,
-        serialNo: o.serialNo,
-        notifyDomain: o.notifyDomain,
-        hasWxSecret: o.wxSecret != null,
-        hasDeliveryWxSecret: o.deliveryWxSecret != null,
-        hasMchApiV3Key: o.mchApiV3Key != null,
-        hasPrivateKey: o.privateKey != null,
-        // IKP34J 服务号（组织级路由）：非敏感位透出，Secret 只回布尔
-        gzhAppId: o.gzhAppId,
-        gzhToken: o.gzhToken,
-        gzhTemplateId: o.gzhTemplateId,
-        gzhQrcodeUrl: o.gzhQrcodeUrl,
-        hasGzhSecret: o.gzhSecret != null,
-      };
-    });
+  organizations(organizationId?: string) {
+    return this.tenantSvc.organizations(organizationId);
   }
-
-  /** 组织详情：校区清单 + 聚合；微信敏感凭据只回「已配置」位，不回明文。 */
-  async organizationDetail(id: string) {
-    const org = await this.db.organization.findUnique({ where: { id } });
-    if (!org) throw new BadRequestException(`组织不存在: ${id}`);
-    const campuses = await this.db.campus.findMany({
-      where: { organizationId: id, status: { not: 'official' } },
-      orderBy: { createdAt: 'asc' },
-      select: {
-        id: true,
-        name: true,
-        shortName: true,
-        type: true,
-        status: true,
-        createdAt: true,
-      },
-    });
-    const userAgg = await this.db.user.groupBy({
-      by: ['campusId'],
-      _count: { _all: true },
-      where: { campusId: { in: campuses.map((c) => c.id) } },
-    });
-    const userCount = userAgg.reduce((n, u) => n + u._count._all, 0);
-    return {
-      id: org.id,
-      name: org.name,
-      shortName: org.shortName,
-      status: org.status,
-      nightEnabled: org.nightEnabled,
-      parcelEnabled: org.parcelEnabled,
-      createdAt: org.createdAt,
-      // 微信配置（ADR-0001 决策 2 预留）：非敏感位透出，敏感凭据只回布尔
-      wxAppId: org.wxAppId,
-      deliveryWxAppId: org.deliveryWxAppId,
-      deliveryNotifyTemplateId: org.deliveryNotifyTemplateId,
-      mchId: org.mchId,
-      serialNo: org.serialNo,
-      notifyDomain: org.notifyDomain,
-      hasWxSecret: org.wxSecret != null,
-      hasDeliveryWxSecret: org.deliveryWxSecret != null,
-      hasMchApiV3Key: org.mchApiV3Key != null,
-      hasPrivateKey: org.privateKey != null,
-      // IKP34J 服务号（组织级路由）：非敏感位透出，Secret 只回布尔
-      gzhAppId: org.gzhAppId,
-      gzhToken: org.gzhToken,
-      gzhTemplateId: org.gzhTemplateId,
-      gzhQrcodeUrl: org.gzhQrcodeUrl,
-      hasGzhSecret: org.gzhSecret != null,
-      campuses,
-      campusCount: campuses.length,
-      userCount,
-    };
+  organizationDetail(id: string) {
+    return this.tenantSvc.organizationDetail(id);
   }
-
-  /* ---------- 组织 CRUD + 开通（IKKRMS，ADR-0001）：平台端开通组织 B ---------- */
-  // 全部写端点超管专属（access-policy isSuperOnlyOperation 拦截）；registry
-  // organizations.write 按钮节点仅供权限目录展示与角色编辑，判权不消费。
-
-  /** 组织行 → API 返回（敏感凭据只回布尔，与 organizationDetail 同口径）。 */
-  private organizationView(org: {
-    id: string;
-    name: string;
-    shortName: string;
-    status: string;
-    nightEnabled: boolean;
-    parcelEnabled: boolean;
-    createdAt: Date;
-    wxAppId: string | null;
-    deliveryWxAppId: string | null;
-    deliveryWxSecret: string | null;
-    deliveryNotifyTemplateId: string | null;
-    mchId: string | null;
-    serialNo: string | null;
-    notifyDomain: string | null;
-    wxPayPublicKey: string | null;
-    gzhAppId: string | null;
-    gzhSecret: string | null;
-    gzhToken: string | null;
-    gzhTemplateId: string | null;
-    gzhQrcodeUrl: string | null;
-    wxSecret: string | null;
-    mchApiV3Key: string | null;
-    privateKey: string | null;
-  }) {
-    return {
-      id: org.id,
-      name: org.name,
-      shortName: org.shortName,
-      status: org.status,
-      nightEnabled: org.nightEnabled,
-      parcelEnabled: org.parcelEnabled,
-      createdAt: org.createdAt,
-      wxAppId: org.wxAppId,
-      deliveryWxAppId: org.deliveryWxAppId,
-      deliveryNotifyTemplateId: org.deliveryNotifyTemplateId,
-      mchId: org.mchId,
-      serialNo: org.serialNo,
-      notifyDomain: org.notifyDomain,
-      // 微信支付公钥非敏感（公钥本就是对外信任锚），回读供编辑表单回显
-      wxPayPublicKey: org.wxPayPublicKey,
-      // IKP34J 服务号（组织级路由）：非敏感位透出，Secret 只回布尔
-      gzhAppId: org.gzhAppId,
-      gzhToken: org.gzhToken,
-      gzhTemplateId: org.gzhTemplateId,
-      gzhQrcodeUrl: org.gzhQrcodeUrl,
-      hasWxSecret: org.wxSecret != null,
-      hasDeliveryWxSecret: org.deliveryWxSecret != null,
-      hasMchApiV3Key: org.mchApiV3Key != null,
-      hasPrivateKey: org.privateKey != null,
-      hasGzhSecret: org.gzhSecret != null,
-    };
+  createOrganization(body: CreateOrganizationDto, operator: string) {
+    return this.tenantSvc.createOrganization(body, operator);
   }
-
-  /**
-   * 组织唯一性查重（name/shortName/wxAppId）。ADR 决策（IKKRMS 钉死）：
-   * wxAppId 一经登记，AppID→组织映射即生效（IKKRMO resolveOrganizationByAppId
-   * 命中即把该小程序的登录/注册/切校区限定进本组织校区集合）——登记与换绑
-   * 两个入口都必须查重，否则两个组织挂同一 AppID 时映射不确定（findFirst
-   * 谁先命中算谁）。组织 A 现状 wxAppId=NULL 不参与比较（NULL≠NULL）。
-   */
-  private async assertOrganizationUnique(
-    checks: Array<{
-      field: 'name' | 'shortName' | 'wxAppId' | 'deliveryWxAppId';
-      label: string;
-      value?: string | null;
-    }>,
-    excludeId?: string,
-  ) {
-    for (const c of checks) {
-      const v = c.value?.trim();
-      if (!v) continue;
-      const appIdField = c.field === 'wxAppId' || c.field === 'deliveryWxAppId';
-      const hit = await this.db.organization.findFirst({
-        where: {
-          ...(appIdField
-            ? { OR: [{ wxAppId: v }, { deliveryWxAppId: v }] }
-            : { [c.field]: v }),
-          ...(excludeId ? { id: { not: excludeId } } : {}),
-        },
-        select: { id: true },
-      });
-      if (hit)
-        throw new BadRequestException(`${c.label} 已被其他组织登记: ${v}`);
-    }
-  }
-
-  /** 组织新增（超管）：name/shortName/wxAppId 必填唯一；微信凭据可随后补。 */
-  async createOrganization(body: CreateOrganizationDto, operator: string) {
-    if (
-      body.deliveryWxAppId?.trim() &&
-      body.deliveryWxAppId.trim() === body.wxAppId.trim()
-    )
-      throw new BadRequestException('用户端与履约端不能登记相同 AppID');
-    await this.assertOrganizationUnique([
-      { field: 'name', label: '组织名称', value: body.name },
-      { field: 'shortName', label: '组织简称', value: body.shortName },
-      { field: 'wxAppId', label: '小程序 AppID', value: body.wxAppId },
-      {
-        field: 'deliveryWxAppId',
-        label: '履约端 AppID',
-        value: body.deliveryWxAppId,
-      },
-    ]);
-    const org = await this.db.organization.create({
-      data: {
-        name: body.name.trim(),
-        nightEnabled: body.nightEnabled ?? false,
-        parcelEnabled: body.parcelEnabled ?? false,
-        shortName: body.shortName.trim(),
-        wxAppId: body.wxAppId.trim(),
-        ...(body.wxSecret ? { wxSecret: body.wxSecret } : {}),
-        ...(body.deliveryWxAppId
-          ? { deliveryWxAppId: body.deliveryWxAppId.trim() }
-          : {}),
-        ...(body.deliveryWxSecret
-          ? { deliveryWxSecret: body.deliveryWxSecret }
-          : {}),
-        ...(body.deliveryNotifyTemplateId
-          ? {
-              deliveryNotifyTemplateId: body.deliveryNotifyTemplateId.trim(),
-            }
-          : {}),
-        ...(body.mchId ? { mchId: body.mchId } : {}),
-        ...(body.mchApiV3Key ? { mchApiV3Key: body.mchApiV3Key } : {}),
-        ...(body.serialNo ? { serialNo: body.serialNo } : {}),
-        ...(body.privateKey ? { privateKey: body.privateKey } : {}),
-        ...(body.notifyDomain
-          ? { notifyDomain: body.notifyDomain.trim() }
-          : {}),
-        // IKP34J 服务号（组织级路由）：Secret 只写不回读，其余随组织行落库
-        ...(body.gzhAppId ? { gzhAppId: body.gzhAppId.trim() } : {}),
-        ...(body.gzhSecret ? { gzhSecret: body.gzhSecret } : {}),
-        ...(body.gzhToken ? { gzhToken: body.gzhToken.trim() } : {}),
-        ...(body.gzhTemplateId
-          ? { gzhTemplateId: body.gzhTemplateId.trim() }
-          : {}),
-        ...(body.gzhQrcodeUrl
-          ? { gzhQrcodeUrl: body.gzhQrcodeUrl.trim() }
-          : {}),
-      },
-    });
-    await this.audit(
-      operator,
-      'organization.create',
-      'organization',
-      org.id,
-      null,
-      // 审计同样只留敏感字段布尔位（同改密 passwordReset 口径）
-      {
-        name: org.name,
-        shortName: org.shortName,
-        wxAppId: org.wxAppId,
-        wxSecretConfigured: org.wxSecret != null,
-        deliveryWxAppId: org.deliveryWxAppId,
-        deliveryWxSecretConfigured: org.deliveryWxSecret != null,
-        mchId: org.mchId,
-      },
-      '',
-    );
-    return this.organizationView(org);
-  }
-
-  /**
-   * 组织编辑（超管；含微信配置更新）。合并语义：未传不动；wxSecret/
-   * mchApiV3Key/privateKey 等只写不回读字段显式 null=清除、空串视同清除；
-   * wxAppId 换绑唯一性强校验（见 assertOrganizationUnique ADR 注释）。
-   */
-  async updateOrganization(
+  updateOrganization(
     id: string,
     body: UpdateOrganizationDto,
     operator: string,
   ) {
-    const before = await this.db.organization.findUnique({ where: { id } });
-    if (!before) throw new BadRequestException(`组织不存在: ${id}`);
-    const nextUserAppId =
-      body.wxAppId === undefined
-        ? before.wxAppId
-        : body.wxAppId?.trim() || null;
-    const nextDeliveryAppId =
-      body.deliveryWxAppId === undefined
-        ? before.deliveryWxAppId
-        : body.deliveryWxAppId?.trim() || null;
-    if (nextUserAppId && nextUserAppId === nextDeliveryAppId)
-      throw new BadRequestException('用户端与履约端不能登记相同 AppID');
-    await this.assertOrganizationUnique(
-      [
-        { field: 'name', label: '组织名称', value: body.name },
-        { field: 'shortName', label: '组织简称', value: body.shortName },
-        { field: 'wxAppId', label: '小程序 AppID', value: body.wxAppId },
-        {
-          field: 'deliveryWxAppId',
-          label: '履约端 AppID',
-          value: body.deliveryWxAppId,
-        },
-      ],
-      id,
-    );
-    const after = await this.db.$transaction(async (tx) => {
-      const updated = await tx.organization.update({
-        where: { id },
-        data: {
-          ...(body.nightEnabled !== undefined
-            ? { nightEnabled: body.nightEnabled }
-            : {}),
-          ...(body.parcelEnabled !== undefined
-            ? { parcelEnabled: body.parcelEnabled }
-            : {}),
-          ...(body.name !== undefined ? { name: body.name.trim() } : {}),
-          ...(body.shortName !== undefined
-            ? { shortName: body.shortName.trim() }
-            : {}),
-          ...(body.wxAppId !== undefined
-            ? { wxAppId: body.wxAppId?.trim() || null }
-            : {}),
-          ...(body.wxSecret !== undefined
-            ? { wxSecret: body.wxSecret || null }
-            : {}),
-          ...(body.deliveryWxAppId !== undefined
-            ? { deliveryWxAppId: body.deliveryWxAppId?.trim() || null }
-            : {}),
-          ...(body.deliveryWxSecret !== undefined
-            ? { deliveryWxSecret: body.deliveryWxSecret || null }
-            : {}),
-          ...(body.deliveryNotifyTemplateId !== undefined
-            ? {
-                deliveryNotifyTemplateId:
-                  body.deliveryNotifyTemplateId?.trim() || null,
-              }
-            : {}),
-          ...(body.mchId !== undefined ? { mchId: body.mchId || null } : {}),
-          ...(body.mchApiV3Key !== undefined
-            ? { mchApiV3Key: body.mchApiV3Key || null }
-            : {}),
-          ...(body.serialNo !== undefined
-            ? { serialNo: body.serialNo || null }
-            : {}),
-          ...(body.privateKey !== undefined
-            ? { privateKey: body.privateKey || null }
-            : {}),
-          ...(body.notifyDomain !== undefined
-            ? { notifyDomain: body.notifyDomain?.trim() || null }
-            : {}),
-          // 微信支付公钥（非敏感，空串=清除）：2024+ 新商户回调验签信任锚
-          ...(body.wxPayPublicKey !== undefined
-            ? { wxPayPublicKey: body.wxPayPublicKey?.trim() || null }
-            : {}),
-          // IKP34J 服务号：Secret 同 wxSecret 口径（显式 null=清除），其余非敏感
-          ...(body.gzhAppId !== undefined
-            ? { gzhAppId: body.gzhAppId?.trim() || null }
-            : {}),
-          ...(body.gzhSecret !== undefined
-            ? { gzhSecret: body.gzhSecret || null }
-            : {}),
-          ...(body.gzhToken !== undefined
-            ? { gzhToken: body.gzhToken?.trim() || null }
-            : {}),
-          ...(body.gzhTemplateId !== undefined
-            ? { gzhTemplateId: body.gzhTemplateId?.trim() || null }
-            : {}),
-          ...(body.gzhQrcodeUrl !== undefined
-            ? { gzhQrcodeUrl: body.gzhQrcodeUrl?.trim() || null }
-            : {}),
-        },
-      });
-      if (
-        body.nightEnabled !== undefined &&
-        body.nightEnabled !== before.nightEnabled
-      ) {
-        const campuses = await tx.campus.findMany({
-          where: { organizationId: id },
-          select: { id: true },
-        });
-        await tx.campus.updateMany({
-          where: { organizationId: id },
-          data: { nightEnabled: false },
-        });
-        await closeNightStores(
-          tx,
-          campuses.map((c) => c.id),
-        );
-      }
-      if (
-        body.parcelEnabled !== undefined &&
-        body.parcelEnabled !== before.parcelEnabled &&
-        !body.parcelEnabled
-      ) {
-        const campuses = await tx.campus.findMany({
-          where: { organizationId: id },
-          select: { id: true },
-        });
-        await tx.campus.updateMany({
-          where: { organizationId: id },
-          data: { parcelEnabled: false },
-        });
-        await syncParcelPlatformEnabled(
-          tx,
-          campuses.map((c) => c.id),
-          false,
-        );
-      }
-      return updated;
-    });
-    await this.audit(
-      operator,
-      'organization.update',
-      'organization',
-      id,
-      this.organizationAuditView(before),
-      this.organizationAuditView(after),
-      '',
-    );
-    invalidateOrganizationContext(id);
-    return this.organizationView(after);
+    return this.tenantSvc.updateOrganization(id, body, operator);
   }
-
-  /** 审计快照（非敏感字段透出，敏感凭据只留布尔位）。 */
-  private organizationAuditView(org: {
-    nightEnabled: boolean;
-    parcelEnabled: boolean;
-    name: string;
-    shortName: string;
-    wxAppId: string | null;
-    deliveryWxAppId: string | null;
-    deliveryWxSecret: string | null;
-    deliveryNotifyTemplateId: string | null;
-    mchId: string | null;
-    serialNo: string | null;
-    notifyDomain: string | null;
-    gzhAppId: string | null;
-    gzhSecret: string | null;
-    gzhToken: string | null;
-    gzhTemplateId: string | null;
-    gzhQrcodeUrl: string | null;
-    wxSecret: string | null;
-    mchApiV3Key: string | null;
-    privateKey: string | null;
-  }) {
-    return {
-      name: org.name,
-      nightEnabled: org.nightEnabled,
-      parcelEnabled: org.parcelEnabled,
-      shortName: org.shortName,
-      wxAppId: org.wxAppId,
-      deliveryWxAppId: org.deliveryWxAppId,
-      deliveryNotifyTemplateId: org.deliveryNotifyTemplateId,
-      mchId: org.mchId,
-      serialNo: org.serialNo,
-      notifyDomain: org.notifyDomain,
-      gzhAppId: org.gzhAppId,
-      gzhToken: org.gzhToken,
-      gzhTemplateId: org.gzhTemplateId,
-      gzhQrcodeUrl: org.gzhQrcodeUrl,
-      hasWxSecret: org.wxSecret != null,
-      hasDeliveryWxSecret: org.deliveryWxSecret != null,
-      hasMchApiV3Key: org.mchApiV3Key != null,
-      hasPrivateKey: org.privateKey != null,
-      hasGzhSecret: org.gzhSecret != null,
-    };
-  }
-
-  /** 组织启停（超管）。停用后组织校区/账号的联动处置属 IKKRMP，本阶段不消费。 */
-  async setOrganizationStatus(
+  setOrganizationStatus(
     id: string,
     status: 'active' | 'disabled',
     operator: string,
   ) {
-    const before = await this.db.organization.findUnique({ where: { id } });
-    if (!before) throw new BadRequestException(`组织不存在: ${id}`);
-    const after = await this.db.$transaction(async (tx) => {
-      const updated = await tx.organization.update({
-        where: { id },
-        data: { status },
-      });
-      if (status === 'disabled') {
-        const campuses = await tx.campus.findMany({
-          where: { organizationId: id },
-          select: { id: true },
-        });
-        await tx.campus.updateMany({
-          where: { organizationId: id },
-          data: { nightEnabled: false, parcelEnabled: false },
-        });
-        await closeNightStores(
-          tx,
-          campuses.map((c) => c.id),
-        );
-        await syncParcelPlatformEnabled(
-          tx,
-          campuses.map((c) => c.id),
-          false,
-        );
-      }
-      return updated;
-    });
-    await this.audit(
-      operator,
-      'organization.status',
-      'organization',
-      id,
-      { status: before.status },
-      { status },
-      '',
-    );
-    invalidateOrganizationContext(id);
-    return this.organizationView(after);
+    return this.tenantSvc.setOrganizationStatus(id, status, operator);
   }
-
-  /**
-   * 开通组织一条龙（IKKRMS，超管）：组织管理员账号 + 首个校区一次提交。
-   * - 管理员：orgLevel='org' + organizationId 绑定（IKKRMP 数据边界源头），
-   *   默认绑 org-admin 预设角色（IKKRMQ：平台级授权+org 级收口），运营
-   *   落点 campusId=本组织首个校区；
-   * - 校区：organizationId 归属 + 官方库模板类别集初始化（同 IKAJSL 建校区）；
-   * - 幂等：已有管理员或校区时返回现状不重复建（部分开通可续开——两段各自
-   *   判存在，重复提交零副作用）。
-   */
-  async bootstrapOrganization(
+  bootstrapOrganization(
     id: string,
     body: OrganizationBootstrapDto,
     operator: string,
   ) {
-    const org = await this.db.organization.findUnique({ where: { id } });
-    if (!org) throw new BadRequestException(`组织不存在: ${id}`);
-    if (org.status !== 'active')
-      throw new BadRequestException('组织已停用，请先启用再开通');
-    // 幂等现状：管理员=orgLevel='org' 且固定本组织的最早账号（停用也算已建，
-    // 不静默另建二号管理员）；校区=本组织最早非官方库校区
-    let admin = await this.db.adminAccount.findFirst({
-      where: { orgLevel: 'org', organizationId: id },
-      orderBy: { createdAt: 'asc' },
-    });
-    let campus = await this.db.campus.findFirst({
-      where: { organizationId: id, status: { not: 'official' } },
-      orderBy: { createdAt: 'asc' },
-    });
-    let adminCreated = false;
-    let campusCreated = false;
-    if (!campus) {
-      campus = await this.createCampusWithTemplates(
-        {
-          name: body.campusName,
-          shortName: body.campusShortName,
-          warehouseName: body.campusWarehouseName,
-        },
-        operator,
-        id,
-      );
-      campusCreated = true;
-    }
-    if (!admin) {
-      // org-admin 预设角色（启动同步登记）：缺失/停用时明确报错而非静默裸建
-      const role = await this.db.adminRole.findUnique({
-        where: { code: 'org-admin' },
-      });
-      if (!role || role.status !== 'active')
-        throw new BadRequestException(
-          '预设角色 org-admin 缺失或已停用，无法开通组织管理员（重启服务触发启动同步可恢复）',
-        );
-      if (
-        await this.db.adminAccount.findUnique({
-          where: { username: body.adminUsername },
-          select: { id: true },
-        })
-      )
-        throw new BadRequestException('用户名已存在');
-      const passwordHash = await hash(body.adminPassword, 10);
-      admin = await this.db.$transaction(async (tx) => {
-        const acc = await tx.adminAccount.create({
-          data: {
-            username: body.adminUsername,
-            passwordHash,
-            nickname: body.adminNickname?.trim() ?? '',
-            role: 'rbac',
-            campusId: campus.id,
-            rbacMigrated: true,
-            orgLevel: 'org',
-            organizationId: id,
-          },
-        });
-        // IKKRMQ 口径：org-admin 按平台级授权（组织域读+经营面），数据边界
-        // 由账号 orgLevel='org' 收口（层级优先于角色视角）
-        await tx.adminAccountRole.create({
-          data: {
-            accountId: acc.id,
-            roleId: role.id,
-            scope: 'platform',
-            campusId: null,
-            grantedBy: operator,
-          },
-        });
-        return acc;
-      });
-      adminCreated = true;
-    }
-    if (adminCreated || campusCreated)
-      await this.audit(
-        operator,
-        'organization.bootstrap',
-        'organization',
-        id,
-        null,
-        {
-          adminCreated,
-          campusCreated,
-          admin: { username: admin.username, nickname: admin.nickname },
-          campus: { name: campus.name, shortName: campus.shortName },
-        },
-        campus.id,
-      );
-    return {
-      organization: this.organizationView(org),
-      created: { admin: adminCreated, campus: campusCreated },
-      admin: {
-        id: admin.id,
-        username: admin.username,
-        nickname: admin.nickname,
-        status: admin.status,
-      },
-      campus: {
-        id: campus.id,
-        name: campus.name,
-        shortName: campus.shortName,
-        status: campus.status,
-      },
-    };
+    return this.tenantSvc.bootstrapOrganization(id, body, operator);
   }
-
-  /** 校区本体新增（IKAJSL）：新校区接入入口，仅总部长（controller 守卫）。 */
-  async createCampus(
+  createCampus(
     body: CreateCampusDto,
     operator: string,
     organizationId: string,
   ) {
-    const organization = await this.db.organization.findUnique({
-      where: { id: organizationId },
-      select: { id: true, status: true },
-    });
-    if (!organization)
-      throw new BadRequestException(`组织不存在: ${organizationId}`);
-    if (organization.status !== 'active')
-      throw new BadRequestException('停用组织不能新增校区');
-    return this.createCampusWithTemplates(
-      {
-        name: body.name,
-        shortName: body.shortName,
-        warehouseName: body.warehouseName,
-        address: body.address,
-        buildingManagerBaseSalary: body.buildingManagerBaseSalary,
-        deliveryFeeInstant: body.deliveryFeeInstant,
-        deliveryFeeScheduled: body.deliveryFeeScheduled,
-        deliveryThreshold: body.deliveryThreshold,
-      },
-      operator,
-      organization.id,
-    );
+    return this.tenantSvc.createCampus(body, operator, organizationId);
+  }
+  updateCampus(id: string, body: UpdateCampusDto, operator: string) {
+    return this.tenantSvc.updateCampus(id, body, operator);
   }
 
-  /**
-   * 建校区 + 官方库模板类别初始化（IKAJSL 建校区与 IKKRMS 开通首校区共用）。
-   * organizationId 缺省=平台层（现状语义零变化）。
-   */
-  private async createCampusWithTemplates(
-    body: {
-      name: string;
-      shortName: string;
-      warehouseName: string;
-      address?: string;
-      buildingManagerBaseSalary?: number;
-      deliveryFeeInstant?: number;
-      deliveryFeeScheduled?: number;
-      deliveryThreshold?: number;
-    },
-    operator: string,
-    organizationId?: string,
-  ) {
-    const campus = await this.db.campus.create({
-      data: {
-        name: body.name,
-        shortName: body.shortName,
-        warehouseName: body.warehouseName,
-        address: body.address ?? '',
-        ...(organizationId ? { organizationId } : {}),
-        // IKDOIU：楼长月度底薪（分，0=无底薪），settlements 物化时读取
-        ...(body.buildingManagerBaseSalary != null
-          ? { buildingManagerBaseSalary: body.buildingManagerBaseSalary }
-          : {}),
-        ...(body.deliveryFeeInstant != null
-          ? { deliveryFeeInstant: body.deliveryFeeInstant }
-          : {}),
-        ...(body.deliveryFeeScheduled != null
-          ? { deliveryFeeScheduled: body.deliveryFeeScheduled }
-          : {}),
-        ...(body.deliveryThreshold != null
-          ? { deliveryThreshold: body.deliveryThreshold }
-          : {}),
-      },
-    });
-    // IKKA1S：新校区初始化——复制官方库模板类别集（一套初始分类）
-    const templates = await this.db.category.findMany({
-      where: { campusId: OFFICIAL_CAMPUS_ID },
-    });
-    if (templates.length)
-      await this.db.category.createMany({
-        data: templates.map((t) => ({
-          campusId: campus.id,
-          name: t.name,
-          sort: t.sort,
-          image: t.image,
-          hidden: t.hidden,
-        })),
-      });
-    await this.audit(
-      operator,
-      'campus.create',
-      'campus',
-      campus.id,
-      null,
-      { name: campus.name, shortName: campus.shortName },
-      campus.id,
-    );
-    return campus;
-  }
-  /** 校区信息修改（IKAJSL）：仅总部长；官方库伪校区不可改。 */
-  async updateCampus(id: string, body: UpdateCampusDto, operator: string) {
-    const before = await this.db.campus.findUnique({ where: { id } });
-    if (!before) throw new NotFoundException('校区不存在');
-    if (before.status === 'official')
-      throw new BadRequestException('官方商品库校区不可修改');
-    // IKFOPY：总部仓是系统预置中转仓——名称可改，但不可停用（停用即从
-    // 授权切换/库存视角消失，中转链路断）；type 永不改（DTO 亦无此字段）
-    if (before.type === 'hq' && body.status && body.status !== 'active')
-      throw new BadRequestException('总部仓不可停用');
-    if (body.organizationId && body.organizationId !== before.organizationId) {
-      const organization = await this.db.organization.findUnique({
-        where: { id: body.organizationId },
-        select: { id: true, status: true },
-      });
-      if (!organization)
-        throw new BadRequestException(`组织不存在: ${body.organizationId}`);
-      if (organization.status !== 'active')
-        throw new BadRequestException('不能将校区转移到停用组织');
-    }
-    if (body.nightEnabled === true) {
-      const organizationId = body.organizationId ?? before.organizationId;
-      const org = organizationId
-        ? await this.db.organization.findUnique({
-            where: { id: organizationId },
-            select: { nightEnabled: true, status: true },
-          })
-        : null;
-      if (before.type === 'hq' || !org?.nightEnabled || org.status !== 'active')
-        throw new ForbiddenException('所属组织尚未获授权开通夜宵服务');
-    }
-    if (body.parcelEnabled === true) {
-      const organizationId = body.organizationId ?? before.organizationId;
-      const org = organizationId
-        ? await this.db.organization.findUnique({
-            where: { id: organizationId },
-            select: { parcelEnabled: true, status: true },
-          })
-        : null;
-      if (
-        before.type === 'hq' ||
-        !org?.parcelEnabled ||
-        org.status !== 'active'
-      )
-        throw new ForbiddenException('所属组织尚未获授权开通跑腿服务');
-    }
-    const after = await this.db.$transaction(async (tx) => {
-      const updated = await tx.campus.update({
-        where: { id },
-        data: {
-          ...(body.nightEnabled !== undefined
-            ? { nightEnabled: body.nightEnabled }
-            : body.organizationId &&
-                body.organizationId !== before.organizationId
-              ? { nightEnabled: false }
-              : {}),
-          ...(body.parcelEnabled !== undefined
-            ? { parcelEnabled: body.parcelEnabled }
-            : body.organizationId &&
-                body.organizationId !== before.organizationId
-              ? { parcelEnabled: false }
-              : {}),
-          ...(body.organizationId
-            ? { organizationId: body.organizationId }
-            : {}),
-          ...(body.name != null ? { name: body.name } : {}),
-          ...(body.shortName != null ? { shortName: body.shortName } : {}),
-          ...(body.warehouseName != null
-            ? { warehouseName: body.warehouseName }
-            : {}),
-          ...(body.address != null ? { address: body.address } : {}),
-          ...(body.status ? { status: body.status } : {}),
-          // IKDOIU：楼长月度底薪（分，0=无底薪）
-          ...(body.buildingManagerBaseSalary != null
-            ? { buildingManagerBaseSalary: body.buildingManagerBaseSalary }
-            : {}),
-          // IKHMF1：客服电话（校区自定义，小程序拨号展示）
-          ...(body.servicePhone != null
-            ? { servicePhone: body.servicePhone }
-            : {}),
-          ...(body.serviceQrcode != null
-            ? { serviceQrcode: body.serviceQrcode }
-            : {}),
-          // IKQXSD 售后福利群二维码：用户端售后页展示，空串=未配置
-          ...(body.afterSalesGroupQrcode != null
-            ? { afterSalesGroupQrcode: body.afterSalesGroupQrcode }
-            : {}),
-          // IKM55A 订单自动出库：平台/组织角色经 campuses/:id 全量更新
-          ...(body.autoOutboundEnabled === undefined ||
-          body.autoOutboundEnabled === null
-            ? {}
-            : { autoOutboundEnabled: body.autoOutboundEnabled }),
-          ...(body.autoOutboundDelaySeconds != null
-            ? { autoOutboundDelaySeconds: body.autoOutboundDelaySeconds }
-            : {}),
-          // IKRSJ2：小票库位打印开关（可选不传不动）
-          ...(body.receiptShowLocation === undefined ||
-          body.receiptShowLocation === null
-            ? {}
-            : { receiptShowLocation: body.receiptShowLocation }),
-          // 小票二维码打印开关（可选不传不动）
-          ...(body.receiptShowQrcode === undefined ||
-          body.receiptShowQrcode === null
-            ? {}
-            : { receiptShowQrcode: body.receiptShowQrcode }),
-          // IKHMKR：无楼长提示（校区自定义，空串=回落默认文案）
-          ...(body.noManagerTip != null
-            ? { noManagerTip: body.noManagerTip }
-            : {}),
-          // IKSN20：预约达营销文案 + 商品详情页「配送到寝」说明三段
-          ...(body.scheduledGiftText != null
-            ? { scheduledGiftText: body.scheduledGiftText }
-            : {}),
-          ...(body.deliveryStoryTitle != null
-            ? { deliveryStoryTitle: body.deliveryStoryTitle }
-            : {}),
-          ...(body.deliveryStoryMain != null
-            ? { deliveryStoryMain: body.deliveryStoryMain }
-            : {}),
-          ...(body.deliveryStoryDesc != null
-            ? { deliveryStoryDesc: body.deliveryStoryDesc }
-            : {}),
-          // IKRSJ3 #114：群二维码弹窗文案（校区自定义，空串=回落默认文案）
-          ...(body.groupQrcodeTip != null
-            ? { groupQrcodeTip: body.groupQrcodeTip }
-            : {}),
-          // IKS0W7：栏目标签文案（空串=前端回落默认文案；不传不动）
-          ...(body.seckillLabel != null
-            ? { seckillLabel: body.seckillLabel }
-            : {}),
-          ...(body.featuredLabel != null
-            ? { featuredLabel: body.featuredLabel }
-            : {}),
-          ...(body.homeFeaturedLabel != null
-            ? { homeFeaturedLabel: body.homeFeaturedLabel }
-            : {}),
-          ...(body.clearanceLabel != null
-            ? { clearanceLabel: body.clearanceLabel }
-            : {}),
-          // IKRSIZ #108：楼长销售额展示开关（关=配送端不下发销售额）
-          ...(body.managerSalesVisible === undefined ||
-          body.managerSalesVisible === null
-            ? {}
-            : { managerSalesVisible: body.managerSalesVisible }),
-          // IKRSIX #112：楼长提成模式/比例（可选不传不动）
-          ...(body.managerCommissionMode != null
-            ? { managerCommissionMode: body.managerCommissionMode }
-            : {}),
-          ...(body.managerCommissionRate != null
-            ? { managerCommissionRate: body.managerCommissionRate }
-            : {}),
-          // IKRSIY #195：企微微信客服链接（空串=未配置，走旧客服弹层）
-          ...(body.serviceKfUrl != null
-            ? { serviceKfUrl: body.serviceKfUrl }
-            : {}),
-          ...(body.serviceKfCorpId != null
-            ? { serviceKfCorpId: body.serviceKfCorpId }
-            : {}),
-          // IKRSIY #107：用户订单详情下发骑手/楼长真实电话开关
-          ...(body.showDeliveryContacts === undefined ||
-          body.showDeliveryContacts === null
-            ? {}
-            : { showDeliveryContacts: body.showDeliveryContacts }),
-          // IKRSIY #91：到店前退款是否退配送费的校区级覆盖（默认不退）
-          ...(body.refundDeliveryFeeBeforeArrive === undefined ||
-          body.refundDeliveryFeeBeforeArrive === null
-            ? {}
-            : {
-                refundDeliveryFeeBeforeArrive:
-                  body.refundDeliveryFeeBeforeArrive,
-              }),
-          // 打烊窗/手动闭店（可选不传不动）：平台账号管理任意校区配送营业配置
-          ...(body.closeStart ? { closeStart: body.closeStart } : {}),
-          ...(body.closeEnd ? { closeEnd: body.closeEnd } : {}),
-          ...(body.manualClosed === undefined || body.manualClosed === null
-            ? {}
-            : { manualClosed: body.manualClosed }),
-          ...(body.deliveryFeeInstant != null
-            ? { deliveryFeeInstant: body.deliveryFeeInstant }
-            : {}),
-          ...(body.deliveryFeeScheduled != null
-            ? { deliveryFeeScheduled: body.deliveryFeeScheduled }
-            : {}),
-          ...(body.deliveryThreshold != null
-            ? { deliveryThreshold: body.deliveryThreshold }
-            : {}),
-        },
-      });
-      if (
-        body.nightEnabled === false ||
-        (body.organizationId && body.organizationId !== before.organizationId)
-      )
-        await closeNightStores(tx, [id]);
-      if (body.parcelEnabled !== undefined) {
-        await syncParcelPlatformEnabled(tx, [id], body.parcelEnabled);
-      } else if (
-        body.organizationId &&
-        body.organizationId !== before.organizationId
-      ) {
-        await syncParcelPlatformEnabled(tx, [id], false);
-      }
-      return updated;
-    });
-    await this.audit(
-      operator,
-      'campus.update',
-      'campus',
-      id,
-      {
-        name: before.name,
-        status: before.status,
-        organizationId: before.organizationId,
-        nightEnabled: before.nightEnabled,
-        parcelEnabled: before.parcelEnabled,
-      },
-      {
-        name: after.name,
-        status: after.status,
-        organizationId: after.organizationId,
-        nightEnabled: after.nightEnabled,
-        parcelEnabled: after.parcelEnabled,
-      },
-      id,
-    );
-    invalidateCampusContext(id);
-    return after;
-  }
   /** 请假列表（IK8W5Y）：含请假人角色与所属楼栋（楼长调配决策依据）。
    *  IKB5PA：status 过滤（pending/approved/rejected/cancelled），不传 = 全部。 */
   async leaveRequests(campusId: string, status?: string) {
@@ -9287,6 +3695,7 @@ export class AdminService {
       createdAt: x.createdAt.toISOString(),
     }));
   }
+
   /** 调配邀请列表（IK8W5Y）：含目标楼长信息。
    *  IKB5PA：status 过滤（invited/accepted/rejected/cancelled），不传 = 全部。 */
   async dispatchInvitations(campusId: string, status?: string) {
@@ -9307,6 +3716,7 @@ export class AdminService {
       createdAt: x.createdAt.toISOString(),
     }));
   }
+
   /**
    * 创建调配邀请（IK8W5Y）：楼长请假 → 平台邀请其他楼长代管楼栋。
    * 校验：目标为在职楼长、且不是该楼当前绑定的楼长（自己无需被调配）。
@@ -9358,6 +3768,7 @@ export class AdminService {
     );
     return invitation;
   }
+
   /** 取消调配邀请：仅"待接受"可取消（条件更新，与楼长接受/拒绝互斥）。 */
   async cancelDispatchInvitation(
     id: string,
@@ -9387,37 +3798,10 @@ export class AdminService {
     );
     return after;
   }
-  /** IKB5PA：status 过滤（active/paused），不传 = 全部。 */
-  async coupons(campusId: string, status?: string, businessType?: string) {
-    const night = (await nightAccess(this.db, campusId)).enabled;
-    if (businessType === 'night') await assertNightEnabled(this.db, campusId);
-    if (!night) businessType = 'day';
-    const xs = await this.db.coupon.findMany({
-      where: {
-        campusId,
-        ...(status ? { status } : {}),
-        // IKSW1F 夜宵券 Tab 过滤：day/night 显式过滤，缺省不过滤（零变化）
-        ...(businessType === 'day' || businessType === 'night'
-          ? { businessType }
-          : {}),
-      },
-    });
-    return xs.map((x) => ({
-      ...x,
-      amount: this.num(x.amount),
-      threshold: this.num(x.threshold),
-      // IKDEN2：不限量券 remain=null（后台显示「不限量」）
-      remain: x.total === null ? null : Math.max(0, x.total - x.claimed),
-    }));
+  coupons(campusId: string, status?: string, businessType?: string) {
+    return this.marketingSvc.coupons(campusId, status, businessType);
   }
-  /**
-   * 优惠券领取/核销明细（IKRSIX #99/#184，道哥 2026-10-30）：UserCoupon 行级
-   * 视图 join 用户/券模板/核销订单。UserCoupon 无 usedAt/usedOrderId——核销
-   * 语义是「Order.couponId 直接存 UserCoupon.id（下单锁定，支付 locked→used）」，
-   * usedAt 取核销订单 paidAt、orderNo 回查该订单。start/end 过滤 claimedAt
-   * （北京时间自然日）；keyword 匹配昵称/手机号（命中明文，返回恒脱敏）。
-   */
-  async couponRecords(
+  couponRecords(
     campusId: string,
     opts: {
       couponId?: string;
@@ -9427,528 +3811,34 @@ export class AdminService {
       end?: string;
     },
   ) {
-    // 状态过滤按 UserCoupon.status 实际值（claimed 领取|locked 下单锁定|
-    // used 已核销|released 已释放），不是字面的 active/expired
-    const status = opts.status?.trim();
-    if (status && !['claimed', 'locked', 'used', 'released'].includes(status))
-      throw new BadRequestException(
-        '状态取值须为 claimed/locked/used/released',
-      );
-    let claimedFrom: Date | undefined;
-    let claimedTo: Date | undefined;
-    if (opts.start?.trim()) {
-      claimedFrom = parseBeijingDateStart(opts.start);
-      if (Number.isNaN(claimedFrom.getTime()))
-        throw new BadRequestException('开始日期不合法');
-    }
-    if (opts.end?.trim()) {
-      claimedTo = parseBeijingDateEnd(opts.end);
-      if (Number.isNaN(claimedTo.getTime()))
-        throw new BadRequestException('结束日期不合法');
-    }
-    if (claimedFrom && claimedTo && claimedFrom > claimedTo)
-      throw new BadRequestException('日期范围不合法');
-    const keyword = opts.keyword?.trim();
-    const rows = await this.db.userCoupon.findMany({
-      where: {
-        coupon: { campusId },
-        ...(opts.couponId?.trim() ? { couponId: opts.couponId.trim() } : {}),
-        ...(status ? { status } : {}),
-        ...(claimedFrom || claimedTo
-          ? {
-              claimedAt: {
-                ...(claimedFrom ? { gte: claimedFrom } : {}),
-                ...(claimedTo ? { lte: claimedTo } : {}),
-              },
-            }
-          : {}),
-        ...(keyword
-          ? {
-              user: {
-                OR: [
-                  { nickname: { contains: keyword } },
-                  { phone: { contains: keyword } },
-                ],
-              },
-            }
-          : {}),
-      },
-      include: {
-        user: { select: { id: true, nickname: true, phone: true } },
-        coupon: { select: { id: true, name: true } },
-      },
-      orderBy: { claimedAt: 'desc' },
-    });
-    // 核销单号：Order.couponId=UserCoupon.id，一券至多一单（@@unique 语义）
-    const usedIds = rows.filter((r) => r.status === 'used').map((r) => r.id);
-    const usedOrders = usedIds.length
-      ? await this.db.order.findMany({
-          where: { couponId: { in: usedIds } },
-          select: { couponId: true, orderNo: true, paidAt: true },
-          orderBy: { paidAt: 'desc' },
-        })
-      : [];
-    const nightUsedOrders = usedIds.length
-      ? await this.db.nightOrder.findMany({
-          where: { couponId: { in: usedIds } },
-          select: { couponId: true, orderNo: true, paidAt: true },
-          orderBy: { paidAt: 'desc' },
-        })
-      : [];
-    const usedBy = new Map(
-      [...usedOrders, ...nightUsedOrders].map((o) => [o.couponId, o]),
-    );
-    return rows.map((r) => {
-      const used = usedBy.get(r.id);
-      return {
-        id: r.id,
-        userId: r.user.id,
-        userNickname: r.user.nickname,
-        // 手机号明文（道哥 2026-11-01：后台不脱敏）
-        userPhone: r.user.phone ?? '',
-        couponId: r.coupon.id,
-        couponName: r.coupon.name,
-        status: r.status,
-        claimedAt: r.claimedAt.toISOString(),
-        usedAt: used?.paidAt ? used.paidAt.toISOString() : null,
-        orderNo: used?.orderNo ?? null,
-      };
-    });
+    return this.marketingSvc.couponRecords(campusId, opts);
   }
-  async createCoupon(
-    body: CreateCouponDto,
-    operator: string,
-    campusId: string,
-  ) {
-    const nightProductIds = [...new Set(body.nightProductIds ?? [])];
-    if (
-      nightProductIds.length &&
-      (body.businessType !== 'night' ||
-        body.kind === 'partner' ||
-        (await this.db.product.count({
-          where: { id: { in: nightProductIds }, campusId, nightCatalog: true },
-        })) !== nightProductIds.length)
-    )
-      throw new BadRequestException('适用商品必须来自本校区夜宵商品库');
-    // IKDCVO：长期券不传 expiresAt（null=长期有效）；传了则须合法且晚于当前。
-    let expiresAt: Date | null = null;
-    if (body.expiresAt) {
-      expiresAt = new Date(body.expiresAt);
-      if (Number.isNaN(expiresAt.getTime()))
-        throw new BadRequestException('过期时间格式不正确');
-      if (expiresAt.getTime() <= Date.now())
-        throw new BadRequestException('过期时间必须晚于当前时间');
-    }
-    const kind = body.kind === 'partner' ? 'partner' : 'platform';
-    const trigger = ['manual', 'lottery', 'signup'].includes(body.trigger ?? '')
-      ? body.trigger!
-      : 'manual';
-    if (kind === 'partner' && (body.amount !== 0 || body.threshold !== 0))
-      throw new BadRequestException('异业券不参与下单抵扣，金额/门槛请填 0');
-    if (kind === 'platform' && !(body.amount > 0))
-      throw new BadRequestException('金额券面额必须大于 0');
-    const coupon = await this.db.coupon.create({
-      data: {
-        campusId,
-        name: body.name,
-        kind,
-        trigger,
-        // IKSW1F 券双向隔离（T52）：businessType 缺省 day=存量行为零变化
-        businessType: body.businessType === 'night' ? 'night' : 'day',
-        nightProductIds,
-        remark: body.remark?.trim() ?? '',
-        amount: kind === 'partner' ? 0 : body.amount,
-        threshold: kind === 'partner' ? 0 : body.threshold,
-        // IKDEN2：不传 total = 不限量（null）
-        total: body.total ?? null,
-        status: 'active',
-        // 支付后推荐（道哥 2026-09-08）：支付成功页领券卡
-        featuredAfterPay: body.featuredAfterPay ?? false,
-        // IKKEWS：每人限领（0=不限，缺省 1）与定向券标记
-        perUserLimit: body.perUserLimit ?? 1,
-        targetedOnly: body.targetedOnly ?? false,
-        expiresAt,
-        issued: 0,
-        claimed: 0,
-        used: 0,
-      },
-    });
-    await this.audit(
-      operator,
-      'coupon.create',
-      'coupon',
-      coupon.id,
-      null,
-      {
-        name: coupon.name,
-        total: coupon.total,
-      },
-      campusId,
-    );
-    return coupon;
+  createCoupon(body: CreateCouponDto, operator: string, campusId: string) {
+    return this.marketingSvc.createCoupon(body, operator, campusId);
   }
-  /**
-   * 优惠券删除（IKDES1）：仅限从未发放（issued=0 且 claimed=0）——无
-   * UserCoupon 引用，物理删除无资产影响；有发放记录拒绝（用户资产与
-   * 流水依赖，请用暂停发放）。转盘奖位 JSON 引用无外键，抽中自动降级。
-   */
-  async deleteCoupon(id: string, operator: string, campusId: string) {
-    const coupon = await this.db.coupon.findFirst({ where: { id, campusId } });
-    if (!coupon) throw new NotFoundException('优惠券不存在');
-    if (coupon.issued > 0 || coupon.claimed > 0)
-      throw new BadRequestException(
-        `该券已有发放记录（发放 ${coupon.issued} 张），删除会影响用户资产，请使用「暂停发放」下线`,
-      );
-    await this.db.coupon.delete({ where: { id } });
-    await this.audit(
-      operator,
-      'coupon.delete',
-      'coupon',
-      id,
-      coupon,
-      null,
-      campusId,
-    );
-    return { id, deleted: true };
+  deleteCoupon(id: string, operator: string, campusId: string) {
+    return this.marketingSvc.deleteCoupon(id, operator, campusId);
   }
-  /**
-   * 优惠券编辑（IKDERC）：全字段可选 PATCH。
-   * 管控：已发放（claimed>0）锁面额/门槛（资金口径）；partner 券面额/门槛
-   * 恒 0 不可改；total 不得小于已发数（null=转不限量）；expiresAt null=转长期。
-   */
-  async updateCoupon(
+  updateCoupon(
     id: string,
     body: UpdateCouponDto,
     operator: string,
     campusId: string,
   ) {
-    const before = await this.db.coupon.findFirst({
-      where: { id, campusId },
-    });
-    if (!before) throw new NotFoundException('优惠券不存在');
-    const nightProductIds = body.nightProductIds
-      ? [...new Set(body.nightProductIds)]
-      : undefined;
-    if (
-      nightProductIds?.length &&
-      (before.businessType !== 'night' ||
-        before.kind === 'partner' ||
-        (await this.db.product.count({
-          where: { id: { in: nightProductIds }, campusId, nightCatalog: true },
-        })) !== nightProductIds.length)
-    )
-      throw new BadRequestException('适用商品必须来自本校区夜宵商品库');
-    if (
-      nightProductIds &&
-      before.claimed > 0 &&
-      JSON.stringify([...before.nightProductIds].sort()) !==
-        JSON.stringify([...nightProductIds].sort())
-    )
-      throw new BadRequestException('已发放优惠券的适用商品不可修改');
-    // 编辑语义：amount/threshold 不存在「清空」，null 一律视为未传
-    const amount = body.amount ?? undefined;
-    const threshold = body.threshold ?? undefined;
-    const locked = before.claimed > 0;
-    if ((amount !== undefined || threshold !== undefined) && locked)
-      throw new BadRequestException(
-        `该券已发放 ${before.claimed} 张，面额与使用门槛锁定不可修改（可调名称/总量/有效期或暂停）`,
-      );
-    if (
-      before.kind === 'partner' &&
-      (amount !== undefined || threshold !== undefined)
-    )
-      throw new BadRequestException('异业券不参与下单，面额/门槛固定为 0');
-    if (
-      body.total !== undefined &&
-      body.total !== null &&
-      body.total < before.claimed
-    )
-      throw new BadRequestException(
-        `发放总量不能小于已发放数（已发 ${before.claimed} 张）`,
-      );
-    if (amount !== undefined && before.kind === 'platform' && amount <= 0)
-      throw new BadRequestException('金额券面额必须大于 0');
-    const data: Prisma.CouponUpdateInput = {};
-    if (nightProductIds) data.nightProductIds = nightProductIds;
-    if (body.status !== undefined) data.status = body.status;
-    if (body.name !== undefined) data.name = body.name;
-    if (body.remark !== undefined) data.remark = body.remark;
-    // 支付后推荐（道哥 2026-09-08）：undefined 不动
-    if (body.featuredAfterPay !== undefined)
-      data.featuredAfterPay = body.featuredAfterPay;
-    // IKKEWS：每人限领与定向券标记
-    if (body.perUserLimit !== undefined) data.perUserLimit = body.perUserLimit;
-    if (body.targetedOnly !== undefined) data.targetedOnly = body.targetedOnly;
-    if (amount !== undefined) data.amount = amount;
-    if (threshold !== undefined) data.threshold = threshold;
-    // total/expiresAt：undefined 不动；null 显式转不限量/长期
-    if (body.total !== undefined) data.total = body.total;
-    if (body.expiresAt !== undefined)
-      data.expiresAt = body.expiresAt ? new Date(body.expiresAt) : null;
-    if (!Object.keys(data).length)
-      throw new BadRequestException('没有要修改的字段');
-    const after = await this.db.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM "Coupon" WHERE id = ${id} FOR UPDATE`;
-      const fresh = await tx.coupon.findUniqueOrThrow({ where: { id } });
-      if (
-        fresh.claimed > 0 &&
-        (amount !== undefined ||
-          threshold !== undefined ||
-          (nightProductIds &&
-            JSON.stringify([...fresh.nightProductIds].sort()) !==
-              JSON.stringify([...nightProductIds].sort())))
-      )
-        throw new BadRequestException(
-          '该券已发放，面额、门槛和适用商品不可修改',
-        );
-      if (body.total != null && body.total < fresh.claimed)
-        throw new BadRequestException('发放总量不能小于已发放数');
-      return tx.coupon.update({ where: { id }, data });
-    });
-    await this.audit(
-      operator,
-      'coupon.update',
-      'coupon',
-      id,
-      before,
-      after,
-      campusId,
-    );
-    return after;
+    return this.marketingSvc.updateCoupon(id, body, operator, campusId);
   }
-  async issueCoupon(
+  issueCoupon(
     id: string,
     body: IssueCouponDto,
     operator: string,
     campusId: string,
   ) {
-    const coupon = await this.db.coupon.findFirst({
-      where: { id, campusId },
-    });
-    if (!coupon) throw new NotFoundException('优惠券不存在');
-    if (coupon.status !== 'active')
-      throw new BadRequestException('已下架的优惠券不能发放');
-    if (coupon.expiresAt && coupon.expiresAt.getTime() <= Date.now())
-      throw new BadRequestException('已过期的优惠券不能发放');
-    // IKD6FI 定向发券：显式 userIds 与定向条件（手机号/楼栋/楼层/寝室）并集去重
-    const targeted = await this.resolveCouponTargets(body, campusId);
-    const explicit = body.userIds ?? [];
-    if (explicit.length) {
-      // 券跨校园：显式指定的用户只能给本校用户发放（定向解析结果天然本校）。
-      const users = await this.db.user.findMany({
-        where: { id: { in: explicit }, campusId },
-        select: { id: true },
-      });
-      if (users.length !== explicit.length)
-        throw new BadRequestException('部分用户不存在或不在当前校园');
-    }
-    const userIds = [...new Set([...explicit, ...targeted])];
-    if (!userIds.length)
-      throw new BadRequestException(
-        body.phones?.length || body.buildingId
-          ? '定向条件未匹配到任何用户，请检查手机号/寝室范围'
-          : '请选择发放对象',
-      );
-    // IKKEWS 多张发放：每人可补发张数 = perUserLimit − 未使用持有数
-    // （0=不限——只受券总量约束）；已达限领的用户跳过。
-    const limit = coupon.perUserLimit ?? 1; // 0=不限
-    const wantCount =
-      limit === 0 ? (body.count ?? 1) : Math.min(body.count ?? 1, limit);
-    const holdings = await this.db.userCoupon.findMany({
-      where: { couponId: id, userId: { in: userIds }, status: { not: 'used' } },
-      select: { userId: true },
-    });
-    const heldCount = new Map<string, number>();
-    for (const h of holdings)
-      heldCount.set(h.userId, (heldCount.get(h.userId) ?? 0) + 1);
-    const grants = userIds
-      .map((userId) => ({
-        userId,
-        count:
-          limit === 0
-            ? wantCount // 不限领：按 wantCount 直发
-            : Math.min(
-                wantCount,
-                Math.max(0, limit - (heldCount.get(userId) ?? 0)),
-              ),
-      }))
-      .filter((g) => g.count > 0);
-    if (!grants.length)
-      throw new BadRequestException(
-        body.phones?.length || body.buildingId
-          ? '定向条件未匹配到可发放的用户（命中用户均已达到每人限领张数）'
-          : '所选用户均已达到每人限领张数',
-      );
-    const totalGrant = grants.reduce((sum, g) => sum + g.count, 0);
-    const result = await this.db.$transaction(async (tx) => {
-      // 条件更新兜底并发：已领取数加上本次发放总数不能超过总量。
-      // IKDEN2：不限量券（total=null）跳过额度条件。
-      const won = await tx.coupon.updateMany({
-        where: {
-          id,
-          ...(coupon.total === null
-            ? {}
-            : { claimed: { lte: coupon.total - totalGrant } }),
-        },
-        data: {
-          claimed: { increment: totalGrant },
-          issued: { increment: totalGrant },
-        },
-      });
-      if (!won.count)
-        throw new BadRequestException('发放数量超过优惠券剩余额度');
-      return tx.userCoupon.createMany({
-        data: grants.flatMap((g) =>
-          Array.from({ length: g.count }, () => ({
-            userId: g.userId,
-            couponId: id,
-            status: 'claimed',
-          })),
-        ),
-      });
-    });
-    await this.audit(
-      operator,
-      'coupon.issue',
-      'coupon',
-      id,
-      coupon,
-      {
-        grants,
-        skipped: userIds.filter(
-          (userId) => !grants.some((g) => g.userId === userId),
-        ),
-      },
-      campusId,
-    );
-    return {
-      issued: result.count,
-      targets: grants.map((g) => g.userId),
-      couponId: id,
-    };
+    return this.marketingSvc.issueCoupon(id, body, operator, campusId);
   }
-  /**
-   * 定向发券目标解析（IKD6FI）：手机号（绑定手机号口径，非微信昵称）→
-   * 本校区 User；寝室条件 → 本校区 Address（楼栋必填，楼层/寝室号可选收窄）
-   * 反查用户。用户没填过地址则只能按手机号触达。
-   */
-  private async resolveCouponTargets(body: IssueCouponDto, campusId: string) {
-    const ids: string[] = [];
-    if (body.phones?.length) {
-      const users = await this.db.user.findMany({
-        where: { campusId, phone: { in: body.phones } },
-        select: { id: true },
-      });
-      ids.push(...users.map((u) => u.id));
-    }
-    if (body.buildingId) {
-      const users = await this.db.user.findMany({
-        where: {
-          campusId,
-          addresses: {
-            some: {
-              buildingId: body.buildingId,
-              ...(body.floor ? { floor: body.floor } : {}),
-              ...(body.roomNos?.length ? { room: { in: body.roomNos } } : {}),
-            },
-          },
-        },
-        select: { id: true },
-      });
-      ids.push(...users.map((u) => u.id));
-    }
-    return ids;
+  marketingMap(buildingId: string, campusId: string, days = 30) {
+    return this.analyticsSvc.marketingMap(buildingId, campusId, days);
   }
-  /**
-   * 营销地图（IKD6FI）：楼栋 × 楼层 × 寝室的下单聚合（近 N 天已支付订单，
-   * 地址取订单 Json 快照）。格子以 Room 表寝室为底（未下单寝室补零），
-   * 快照寝室（legacy 手填）额外并入。
-   */
-  async marketingMap(buildingId: string, campusId: string, days = 30) {
-    const building = await this.db.building.findFirst({
-      where: { id: buildingId, campusId },
-    });
-    if (!building) throw new NotFoundException('楼栋不存在');
-    const since = new Date(Date.now() - Math.max(1, days) * 86_400_000);
-    const [orders, rooms] = await Promise.all([
-      this.db.order.findMany({
-        where: { campusId, paidAt: { not: null }, createdAt: { gte: since } },
-        select: { address: true, payableAmount: true, userId: true },
-      }),
-      this.db.room.findMany({
-        where: { buildingId },
-        select: { floor: true, roomNo: true },
-        orderBy: [{ floor: 'asc' }, { roomNo: 'asc' }],
-      }),
-    ]);
-    type Cell = {
-      floor: number;
-      room: string;
-      orders: number;
-      amount: number;
-      users: Set<string>;
-    };
-    const cells = new Map<string, Cell>();
-    const ensure = (floor: number, room: string) => {
-      const key = `${floor}-${room}`;
-      let cell = cells.get(key);
-      if (!cell) {
-        cell = { floor, room, orders: 0, amount: 0, users: new Set() };
-        cells.set(key, cell);
-      }
-      return cell;
-    };
-    for (const r of rooms) ensure(r.floor, r.roomNo);
-    for (const o of orders) {
-      const a = o.address as {
-        buildingId?: string;
-        buildingName?: string;
-        floor?: number;
-        room?: string;
-      };
-      if (!a?.floor || !a.room) continue;
-      // 快照匹配：buildingId 优先，legacy 手填地址按楼栋名兜底
-      if (a.buildingId !== buildingId && a.buildingName !== building.name)
-        continue;
-      const cell = ensure(a.floor, a.room);
-      cell.orders += 1;
-      cell.amount += o.payableAmount;
-      cell.users.add(o.userId);
-    }
-    const floorMap = new Map<number, Cell[]>();
-    for (const cell of cells.values()) {
-      const list = floorMap.get(cell.floor) ?? [];
-      list.push(cell);
-      floorMap.set(cell.floor, list);
-    }
-    const floors = [...floorMap.entries()]
-      .sort((x, y) => x[0] - y[0])
-      .map(([floor, list]) => {
-        const sorted = list.sort((a, b) =>
-          a.room.localeCompare(b.room, 'zh-Hans-CN', { numeric: true }),
-        );
-        return {
-          floor,
-          orders: sorted.reduce((s, x) => s + x.orders, 0),
-          amount: sorted.reduce((s, x) => s + x.amount, 0),
-          rooms: sorted.map((x) => ({
-            room: x.room,
-            orders: x.orders,
-            amount: x.amount,
-            users: x.users.size,
-          })),
-        };
-      });
-    return {
-      building: { id: building.id, name: building.name },
-      days: Math.max(1, days),
-      totals: {
-        orders: floors.reduce((s, f) => s + f.orders, 0),
-        amount: floors.reduce((s, f) => s + f.amount, 0),
-      },
-      floors,
-    };
-  }
+
   private async formatAuditLogs(
     rows: Array<Prisma.AuditLogGetPayload<Record<string, never>>>,
   ) {
@@ -9977,8 +3867,8 @@ export class AdminService {
           }
         : {}),
       operatorName: names.get(x.operator) ?? '系统',
-      actionText: AdminService.AUDIT_ACTION_TEXTS[x.action] ?? '后台操作',
-      entityText: AdminService.AUDIT_ENTITY_TEXTS[x.entityType] ?? '后台数据',
+      actionText: AUDIT_ACTION_TEXTS[x.action] ?? '后台操作',
+      entityText: AUDIT_ENTITY_TEXTS[x.entityType] ?? '后台数据',
     }));
   }
 
@@ -10026,6 +3916,7 @@ export class AdminService {
   findAccount(id: string) {
     return this.db.adminAccount.findUnique({ where: { id } });
   }
+
   /** 列表不回 passwordHash；附 RBAC 角色授权明细与状态（V1 全量视角）。 */
   async accounts(campusId?: string) {
     const xs = await this.db.adminAccount.findMany({
@@ -10095,6 +3986,7 @@ export class AdminService {
       };
     });
   }
+
   /** Account profile and permissions share an atomic RBAC transaction.
    * IKKRMQ：账号写端点现状超管独占（守卫拦截非超管），此处仅剩 spec 夹具
    * 调用——操作者按超管声明（对齐控制器 grantActor 透传 ctx.super）。 */
@@ -10104,6 +3996,7 @@ export class AdminService {
       body,
     );
   }
+
   updateAccount(id: string, body: { nickname?: string }, operator: string) {
     return this.rbac.updateAccount(
       { id: operator, username: operator, super: true },
@@ -10111,144 +4004,33 @@ export class AdminService {
       body,
     );
   }
+
   deleteAccount(id: string, operator: string) {
     return this.rbac.deleteAccount(
       { id: operator, username: operator, super: true },
       id,
     );
   }
-  /* ---------- 微信群二维码（IKAJSY）：楼栋群 + 校级大群，轻量 upsert ---------- */
-  /** 群码列表：校级大群排最前，其余按楼栋名；buildingName 供前端直接展示。 */
-  async wechatGroups(campusId: string) {
-    const [groups, buildings] = await Promise.all([
-      this.db.wechatGroup.findMany({
-        where: { campusId },
-        orderBy: { buildingId: 'asc' },
-      }),
-      this.db.building.findMany({
-        where: { campusId },
-        select: { id: true, name: true },
-      }),
-    ]);
-    const nameById = new Map(buildings.map((b) => [b.id, b.name]));
-    return groups.map((g) => ({
-      ...g,
-      // buildingId 空串 = 校级大群
-      buildingName: g.buildingId
-        ? (nameById.get(g.buildingId) ?? '未知楼栋')
-        : '校级大群',
-    }));
+  wechatGroups(campusId: string) {
+    return this.marketingSvc.wechatGroups(campusId);
   }
-  /** 新增/替换群码：每楼栋至多一群 + 每校至多一大群（唯一约束兜底）。 */
-  async upsertWechatGroup(
+  upsertWechatGroup(
     body: { buildingId?: string; image: string },
     operator: string,
     campusId: string,
   ) {
-    if (!body.image) throw new BadRequestException('请上传群二维码图片');
-    const buildingId = body.buildingId ?? '';
-    if (buildingId) {
-      const building = await this.db.building.findFirst({
-        where: { id: buildingId, campusId },
-      });
-      if (!building) throw new BadRequestException('楼栋不存在');
-    }
-    const group = await this.db.wechatGroup.upsert({
-      where: { campusId_buildingId: { campusId, buildingId } },
-      create: { campusId, buildingId, image: body.image },
-      update: { image: body.image },
-    });
-    await this.audit(
-      operator,
-      'wechat-group.upsert',
-      'wechat-group',
-      group.id,
-      null,
-      { buildingId, image: body.image },
-      campusId,
-    );
-    return group;
+    return this.marketingSvc.upsertWechatGroup(body, operator, campusId);
   }
-  async deleteWechatGroup(id: string, operator: string, campusId: string) {
-    const before = await this.db.wechatGroup.findFirst({
-      where: { id, campusId },
-    });
-    if (!before) throw new NotFoundException('群码不存在');
-    await this.db.wechatGroup.delete({ where: { id } });
-    await this.audit(
-      operator,
-      'wechat-group.delete',
-      'wechat-group',
-      id,
-      { buildingId: before.buildingId },
-      null,
-      campusId,
-    );
-    return { id, deleted: true };
+  deleteWechatGroup(id: string, operator: string, campusId: string) {
+    return this.marketingSvc.deleteWechatGroup(id, operator, campusId);
   }
-
-  /* ---------- 抽奖大转盘（IKD6FC）：单校区单配置 ---------- */
-
-  /**
-   * IKKRMU 营销能力写端点前置校验（优惠券/Banner/秒杀促销/转盘/推荐位写
-   * 入共用）：校区所属组织关营销或校区显式关 → 403「营销能力未开通」。
-   * 组织 A 现状（capabilities=null）恒放行，行为零变化。
-   */
-  async guardMarketingEnabled(campusId?: string | null): Promise<void> {
-    await assertMarketingEnabled(this.db, campusId);
+  guardMarketingEnabled(campusId?: string | null) {
+    return this.marketingSvc.guardMarketingEnabled(campusId);
   }
-
-  /** 奖位读视图：coupon 附带券名/余量（前端下拉回显与发完预警）。 */
-  async wheel(campusId: string) {
-    type WheelPrize = {
-      type: string;
-      label?: string;
-      weight: number;
-      couponId?: string;
-      bizTitle?: string;
-      bizImage?: string;
-      bizNote?: string;
-    };
-    const row = await this.db.lotteryWheel.findUnique({
-      where: { campusId },
-    });
-    const prizes = row ? (JSON.parse(row.prizes) as WheelPrize[]) : [];
-    // IKDCVO：partner 行配异业券后同样带券名/余量（编辑抽屉与奖池行展示）
-    const couponIds = prizes
-      .map((p) => p.couponId)
-      .filter((id): id is string => Boolean(id));
-    const coupons = couponIds.length
-      ? await this.db.coupon.findMany({
-          where: { id: { in: couponIds } },
-          select: { id: true, name: true, total: true, claimed: true },
-        })
-      : [];
-    const couponById = new Map(coupons.map((c) => [c.id, c]));
-    const weightTotal = prizes.reduce((s, p) => s + (p.weight || 0), 0);
-    return {
-      active: row?.active ?? false,
-      prizes: prizes.map((p) => {
-        const c = p.couponId ? couponById.get(p.couponId) : null;
-        return {
-          ...p,
-          couponName: c?.name ?? '',
-          // IKDEN2：不限量券余量显示 null（后台转盘抽屉显示「不限量」）
-          couponLeft: c
-            ? c.total === null
-              ? null
-              : c.total - c.claimed
-            : null,
-          weightPct:
-            weightTotal > 0
-              ? Math.round(((p.weight || 0) / weightTotal) * 1000) / 10
-              : 0,
-        };
-      }),
-    };
+  wheel(campusId: string) {
+    return this.marketingSvc.wheel(campusId);
   }
-
-  /** 保存配置：8 位逐项校验（券归属本校区/类型字段齐备），upsert 单行。 */
-  async upsertWheel(
+  upsertWheel(
     body: {
       active: boolean;
       prizes: Array<{
@@ -10264,82 +4046,9 @@ export class AdminService {
     operator: string,
     campusId: string,
   ) {
-    const prizes = body.prizes ?? [];
-    if (prizes.length !== 8) throw new BadRequestException('奖位必须为 8 个');
-    if (body.active && prizes.every((p) => !(p.weight > 0)))
-      throw new BadRequestException('至少一个奖位的权重大于 0');
-    for (const [i, p] of prizes.entries()) {
-      if (!['coupon', 'partner', 'none'].includes(p.type))
-        throw new BadRequestException(`奖位 ${i + 1}：类型不合法`);
-      if (!p.label || !String(p.label).trim())
-        throw new BadRequestException(`奖位 ${i + 1}：请填写扇区文案`);
-      if (p.type === 'coupon') {
-        if (!p.couponId)
-          throw new BadRequestException(`奖位 ${i + 1}：请选择优惠券`);
-        const coupon = await this.db.coupon.findFirst({
-          where: { id: p.couponId, campusId, kind: 'platform' },
-        });
-        if (!coupon)
-          throw new BadRequestException(
-            `奖位 ${i + 1}：优惠券不存在或不属于本校区`,
-          );
-      }
-      if (p.type === 'partner') {
-        // IKDCVO：partner 行配异业券 → 抽中发券入账（发不出回落图文）；
-        // bizImage 随之可选——存量纯图文（无 couponId）仍要求图片。
-        if (p.couponId) {
-          const coupon = await this.db.coupon.findFirst({
-            where: { id: p.couponId, campusId, kind: 'partner' },
-          });
-          if (!coupon)
-            throw new BadRequestException(
-              `奖位 ${i + 1}：异业券不存在或不属于本校区（请选异业类型的券）`,
-            );
-        } else if (!p.bizImage) {
-          throw new BadRequestException(
-            `奖位 ${i + 1}：请上传异业图文图片或选择异业券`,
-          );
-        }
-      }
-    }
-    const data = JSON.stringify(
-      prizes.map((p) => ({
-        type: p.type,
-        label: String(p.label).trim(),
-        ...(p.type === 'coupon' ? { couponId: p.couponId } : {}),
-        ...(p.type === 'partner'
-          ? {
-              ...(p.couponId ? { couponId: p.couponId } : {}),
-              bizTitle: p.bizTitle ?? '',
-              bizImage: p.bizImage ?? '',
-              bizNote: p.bizNote ?? '',
-            }
-          : {}),
-        weight: p.weight,
-      })),
-    );
-    const row = await this.db.lotteryWheel.upsert({
-      where: { campusId },
-      create: { campusId, active: body.active, prizes: data },
-      update: { active: body.active, prizes: data },
-    });
-    await this.audit(
-      operator,
-      'wheel.upsert',
-      'wheel',
-      row.id,
-      null,
-      { active: body.active },
-      campusId,
-    );
-    return row;
+    return this.marketingSvc.upsertWheel(body, operator, campusId);
   }
-  /* ---------- C 端用户管理（IKAJSW）：列表 + 订单/消费聚合 + 统计 ---------- */
-  /**
-   * 用户列表（分页 + 楼栋/注册时间/关键词筛选）。订单数与累计消费按
-   * 有效支付单（paidAt 非空）聚合；默认地址取 isDefault，无默认取最新一条。
-   */
-  async users(
+  users(
     campusId: string,
     opts: {
       buildingId?: string;
@@ -10352,717 +4061,80 @@ export class AdminService {
       plainPhone?: boolean;
     },
   ) {
-    const where: Prisma.UserWhereInput = {
-      // IKAJSL：campusId 空 = 总部跨校区视角
-      ...(campusId ? { campusId } : {}),
-      ...(opts.keyword
-        ? {
-            OR: [
-              { nickname: { contains: opts.keyword } },
-              { phone: { contains: opts.keyword } },
-              { openid: { contains: opts.keyword } },
-            ],
-          }
-        : {}),
-      ...(opts.dateFrom || opts.dateTo
-        ? {
-            createdAt: {
-              ...(opts.dateFrom ? { gte: new Date(opts.dateFrom) } : {}),
-              ...(opts.dateTo
-                ? { lte: new Date(`${opts.dateTo}T23:59:59`) }
-                : {}),
-            },
-          }
-        : {}),
-      // 楼栋筛选：该楼栋存在地址（含非默认）即命中——搬家用户也能被筛出
-      ...(opts.buildingId
-        ? { addresses: { some: { buildingId: opts.buildingId } } }
-        : {}),
-    };
-    const [total, pageUsers] = await Promise.all([
-      this.db.user.count({ where }),
-      this.db.user.findMany({
-        where,
-        orderBy: { createdAt: 'desc' },
-        skip: (opts.page - 1) * opts.pageSize,
-        take: opts.pageSize,
-      }),
-    ]);
-    const ids = pageUsers.map((u) => u.id);
-    // 订单聚合（本页用户）：有效支付单的笔数与实付金额
-    const [orderAgg, addresses] = await Promise.all([
-      ids.length
-        ? this.db.order.groupBy({
-            by: ['userId'],
-            where: {
-              userId: { in: ids },
-              paidAt: { not: null },
-              ...(campusId ? { campusId } : {}),
-            },
-            _count: { _all: true },
-            _sum: { payableAmount: true },
-          })
-        : Promise.resolve([]),
-      ids.length
-        ? this.db.address.findMany({
-            where: { userId: { in: ids } },
-            // Address 无 createdAt：默认地址优先，其余取首条（无时间戳可排序）
-            orderBy: { isDefault: 'desc' },
-          })
-        : Promise.resolve([]),
-    ]);
-    const aggById = new Map(
-      orderAgg.map((row) => [
-        row.userId,
-        {
-          orderCount: row._count._all,
-          totalSpend: this.num(row._sum.payableAmount ?? 0),
-        },
-      ]),
-    );
-    const defaultAddressByUser = new Map<string, (typeof addresses)[number]>();
-    for (const addr of addresses)
-      if (!defaultAddressByUser.has(addr.userId))
-        defaultAddressByUser.set(addr.userId, addr);
-    const mask = (value: string) =>
-      value && value.length > 6
-        ? `${value.slice(0, 3)}****${value.slice(-3)}`
-        : value;
-    return {
-      total,
-      items: pageUsers.map((u) => {
-        const addr = defaultAddressByUser.get(u.id);
-        return {
-          id: u.id,
-          nickname: u.nickname,
-          openidMasked: mask(u.openid ?? ''),
-          // 手机号明文恒给（道哥 2026-11-01：后台手机号不脱敏；
-          // 原 phoneMasked 字段名保留兼容旧前端，值已明文）
-          phoneMasked: u.phone ?? '',
-          ...(opts.plainPhone ? { phone: u.phone } : {}),
-          buildingName: addr?.buildingName ?? '',
-          room: addr?.room ?? '',
-          createdAt: u.createdAt.toISOString(),
-          ...(aggById.get(u.id) ?? { orderCount: 0, totalSpend: 0 }),
-        };
-      }),
-    };
+    return this.tenantSvc.users(campusId, opts);
   }
-  /** 用户统计（IKAJSW）：总量/今日新增/本月活跃/人均订单；企微绑定率字段预留。
-   *  IKAJSL：campusId 空 = 全校区合计。 */
-  async userStats(campusId: string) {
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
-    const startOfMonth = new Date();
-    startOfMonth.setDate(1);
-    startOfMonth.setHours(0, 0, 0, 0);
-    // scope 复用四处：campusId 空 = 总部不限定
-    const scope = campusId ? { campusId } : {};
-    const [total, todayNew, monthActiveUsers, paidAgg] = await Promise.all([
-      this.db.user.count({ where: scope }),
-      this.db.user.count({
-        where: { ...scope, createdAt: { gte: startOfToday } },
-      }),
-      this.db.order.findMany({
-        where: {
-          ...scope,
-          createdAt: { gte: startOfMonth },
-          paidAt: { not: null },
-        },
-        select: { userId: true },
-        distinct: ['userId'],
-      }),
-      this.db.order.aggregate({
-        where: { ...scope, paidAt: { not: null } },
-        _count: { _all: true },
-      }),
-    ]);
-    return {
-      total,
-      todayNew,
-      monthActive: monthActiveUsers.length,
-      // 人均订单：有效支付单总量 / 有过消费的用户数（分母为 0 时记 0）
-      avgOrders: total ? Number((paidAgg._count._all / total).toFixed(1)) : 0,
-      // 企微绑定率（IKAJSW 预留）：接入企微 API 后供数
-      wechatWorkBindRate: null,
-    };
+  userStats(campusId: string) {
+    return this.tenantSvc.userStats(campusId);
   }
-  /** 单个用户的订单流水（IKAJSW 详情抽屉）：复用订单列表口径（金额分、手机脱敏）。
-   *  IKAJSL：campusId 空 = 总部跨校区视角。 */
-  async userOrders(userId: string, campusId: string) {
-    const xs = await this.db.order.findMany({
-      where: { userId, ...(campusId ? { campusId } : {}) },
-      include: { user: { select: { id: true, nickname: true, phone: true } } },
-      orderBy: { createdAt: 'desc' },
-      take: 50,
-    });
-    return xs.map((x) => ({
-      id: x.id,
-      orderNo: x.orderNo,
-      status: x.status,
-      statusText: x.statusText,
-      payableAmount: this.num(x.payableAmount),
-      createdAt: x.createdAt.toISOString(),
-    }));
+  userOrders(userId: string, campusId: string) {
+    return this.tenantSvc.userOrders(userId, campusId);
   }
-  /** 查看用户明文手机号（IKDG8V）：列表恒脱敏（maskPhone），明文按需
-   *  单查返回 + 审计留痕（敏感数据查看留痕，同后台操作惯例）。 */
-  async revealUserPhone(id: string, operator: string, campusId: string) {
-    const user = await this.db.user.findFirst({
-      where: { id, ...(campusId ? { campusId } : {}) },
-      select: { id: true, phone: true, campusId: true },
-    });
-    if (!user) throw new NotFoundException('用户不存在');
-    await this.audit(
-      operator,
-      'users.phone-reveal',
-      'user',
-      user.id,
-      null,
-      { revealed: true },
-      user.campusId,
-      true,
-    );
-    return { id: user.id, phone: user.phone };
+  revealUserPhone(id: string, operator: string, campusId: string) {
+    return this.tenantSvc.revealUserPhone(id, operator, campusId);
   }
-  /** 审计留痕（全局 ~49 处调用）：写入失败只 warn 不抛——业务更新在审计前
-   *  已提交，审计故障不应把成功的操作变成 500（IKC1AA「更新报错但实际
-   *  已生效」的假报错即此形状）。 */
-  /* ---------- 楼长招募（IKEAGE，2026-09-09）：C 端报名 → 面试审批 → 实习楼长 ---------- */
-  /** 报名列表：campusId 空串=不限（hq/admin 跨校区视角）；附校区名与通过后的工号。 */
-  async recruitApplications(
-    campusId: string,
-    status?: string,
-    keyword?: string,
-  ) {
-    const xs = await this.db.recruitingApplication.findMany({
-      where: {
-        ...(campusId ? { campusId } : {}),
-        ...(status ? { status } : {}),
-        ...(keyword
-          ? {
-              OR: [
-                { name: { contains: keyword } },
-                { phone: { contains: keyword } },
-              ],
-            }
-          : {}),
-      },
-      orderBy: { createdAt: 'desc' },
-    });
-    const campuses = await this.db.campus.findMany({
-      where: { status: { not: 'official' } },
-      select: { id: true, name: true, shortName: true },
-    });
-    const nameById = new Map(
-      campuses.map((c) => [c.id, c.shortName || c.name]),
-    );
-    // approved 行附带工号（列表直接展示，不必逐行开详情）
-    const staffIds = xs.filter((x) => x.staffId).map((x) => x.staffId!);
-    const staffByid = staffIds.length
-      ? new Map(
-          (
-            await this.db.staff.findMany({
-              where: { id: { in: staffIds } },
-              select: { id: true, staffNo: true },
-            })
-          ).map((s) => [s.id, s.staffNo]),
-        )
-      : new Map<string, string>();
-    return xs.map((x) => ({
-      ...x,
-      // RBAC V1（goal 硬要求）：候选人列表不回后台证件与运营备注——
-      // 身份证号/照片/备注仅经 /recruit-applications/:id/idcard 专用端点（权限+审计）读取
-      idCardNo: undefined,
-      idCardImages: undefined,
-      staffRemark: undefined,
-      hasIdCard: Boolean(x.idCardNo || x.idCardImages),
-      campusName: nameById.get(x.campusId) ?? '',
-      staffNo: x.staffId ? (staffByid.get(x.staffId) ?? '') : '',
-    }));
+  recruitApplications(campusId: string, status?: string, keyword?: string) {
+    return this.tenantSvc.recruitApplications(campusId, status, keyword);
   }
-
-  /** 身份证/运营备注专用读取（RBAC V1）：recruit.idcard.read 或 recruit.note
-   *  持有者可用；身份证照片回 COS 临时签名 URL（5 分钟，私有读）。 */
-  async recruitIdcard(id: string, campusId: string) {
-    const found = campusId
-      ? await this.db.recruitingApplication.findFirst({
-          where: { id, campusId },
-        })
-      : await this.db.recruitingApplication.findUnique({ where: { id } });
-    if (!found) throw new NotFoundException('报名不存在');
-    const images = Array.isArray(found.idCardImages)
-      ? (found.idCardImages as unknown as string[])
-      : [];
-    return {
-      id: found.id,
-      name: found.name,
-      idCardNo: found.idCardNo,
-      idCardImages: images.map((u) => presignCosUrl(u, 300)),
-      staffRemark: found.staffRemark,
-    };
+  recruitIdcard(id: string, campusId: string) {
+    return this.tenantSvc.recruitIdcard(id, campusId);
   }
-
-  /** 状态 Tab 计数（IKEAGE）：pending/interviewing/approved/rejected。 */
-  async recruitStatusCounts(campusId: string) {
-    const grouped = await this.db.recruitingApplication.groupBy({
-      by: ['status'],
-      where: campusId ? { campusId } : {},
-      _count: true,
-    });
-    return Object.fromEntries(grouped.map((g) => [g.status, g._count]));
+  recruitStatusCounts(campusId: string) {
+    return this.tenantSvc.recruitStatusCounts(campusId);
   }
-
-  /** 资料补录（IKEAGE）：身份证号/照片/运营备注随时可补，不占状态机。 */
-  async updateRecruitApplication(
+  updateRecruitApplication(
     id: string,
     body: UpdateRecruitApplicationDto,
     operator: string,
     campusId: string,
   ) {
-    const found = campusId
-      ? await this.db.recruitingApplication.findFirst({
-          where: { id, campusId },
-        })
-      : await this.db.recruitingApplication.findUnique({ where: { id } });
-    if (!found) throw new NotFoundException('报名不存在');
-    const updated = await this.db.recruitingApplication.update({
-      where: { id },
-      data: {
-        idCardNo:
-          body.idCardNo === undefined ? undefined : body.idCardNo.trim(),
-        idCardImages: body.idCardImages as unknown as Prisma.InputJsonValue,
-        // IKEAGE：运营备注独立字段（原误绑候选人 note，已切分）
-        staffRemark:
-          body.staffRemark === undefined ? undefined : body.staffRemark.trim(),
-      },
-    });
-    await this.audit(
-      operator,
-      'recruit.update',
-      'recruitingApplication',
+    return this.tenantSvc.updateRecruitApplication(
       id,
-      // RBAC V1：审计不留身份证明文（掩码保尾 2 位供核对）
-      {
-        idCardNo: maskIdCard(found.idCardNo),
-        hasStaffRemark: Boolean(found.staffRemark),
-      },
-      {
-        idCardNo: maskIdCard(updated.idCardNo),
-        hasStaffRemark: Boolean(updated.staffRemark),
-      },
-      found.campusId,
-    );
-    return updated;
-  }
-
-  /** 待联系 → 面试中（运营已联系上候选人）。 */
-  async recruitTransition(id: string, operator: string, campusId: string) {
-    const found = campusId
-      ? await this.db.recruitingApplication.findFirst({
-          where: { id, campusId },
-        })
-      : await this.db.recruitingApplication.findUnique({ where: { id } });
-    if (!found) throw new NotFoundException('报名不存在');
-    if (found.status !== 'pending')
-      throw new BadRequestException('仅「待联系」状态可进入面试');
-    const updated = await this.db.recruitingApplication.update({
-      where: { id },
-      data: { status: 'interviewing' },
-    });
-    await this.audit(
+      body,
       operator,
-      'recruit.interview',
-      'recruitingApplication',
-      id,
-      { status: found.status },
-      { status: updated.status },
-      found.campusId,
+      campusId,
     );
-    return updated;
   }
-
-  /** 拒绝（IKEAGE）：原因 C 端进度页展示；被拒后候选人可重新报名。 */
-  async recruitReject(
+  recruitTransition(id: string, operator: string, campusId: string) {
+    return this.tenantSvc.recruitTransition(id, operator, campusId);
+  }
+  recruitReject(
     id: string,
     reason: string,
     operator: string,
     campusId: string,
   ) {
-    if (!reason.trim())
-      throw new BadRequestException('请填写拒绝原因（候选人可见）');
-    const found = campusId
-      ? await this.db.recruitingApplication.findFirst({
-          where: { id, campusId },
-        })
-      : await this.db.recruitingApplication.findUnique({ where: { id } });
-    if (!found) throw new NotFoundException('报名不存在');
-    if (found.status !== 'pending' && found.status !== 'interviewing')
-      throw new BadRequestException('该报名已结束流程');
-    const auditName =
-      (await this.operatorNames([operator])).get(operator) ?? '';
-    const updated = await this.db.recruitingApplication.update({
-      where: { id },
-      data: {
-        status: 'rejected',
-        rejectReason: reason.trim(),
-        auditBy: operator,
-        auditByName: auditName,
-        auditedAt: new Date(),
-      },
-    });
-    await this.audit(
-      operator,
-      'recruit.reject',
-      'recruitingApplication',
-      id,
-      { status: found.status },
-      { status: 'rejected', reason: reason.trim() },
-      found.campusId,
-    );
-    return updated;
+    return this.tenantSvc.recruitReject(id, reason, operator, campusId);
   }
-
-  /**
-   * 审批通过（IKEAGE）：事务内生成工号 IBM-{序号} + 创建实习楼长
-   * （campusId=报名校区，非操作者校区；与正式楼长同权同价，仅角色标记）。
-   */
-  async recruitApprove(id: string, operator: string, campusId: string) {
-    const result = await this.db.$transaction(async (tx) => {
-      const found = campusId
-        ? await tx.recruitingApplication.findFirst({
-            where: { id, campusId },
-          })
-        : await tx.recruitingApplication.findUnique({ where: { id } });
-      if (!found) throw new NotFoundException('报名不存在');
-      if (found.status === 'approved')
-        throw new BadRequestException('该报名已通过');
-      if (found.status === 'rejected')
-        throw new BadRequestException('该报名已被拒绝');
-      // 工号：IBM-{3位序号}，同前缀最大 +1（跨校区唯一序号段）
-      const last = await tx.staff.findFirst({
-        where: { staffNo: { startsWith: 'IBM-' } },
-        orderBy: { staffNo: 'desc' },
-        select: { staffNo: true },
-      });
-      const seq = last ? Number(last.staffNo.slice(4)) + 1 : 1;
-      const staffNo = `IBM-${String(seq).padStart(3, '0')}`;
-      const staff = await tx.staff.create({
-        data: {
-          campusId: found.campusId,
-          name: found.name,
-          role: 'intern-building-manager',
-          roleText: `${found.buildingName}实习楼长`,
-          staffNo,
-          buildingId: found.buildingId,
-          building: found.buildingName,
-          status: 'online',
-          onTimeRate: 100,
-          income: 0,
-        },
-      });
-      const account = await tx.adminAccount.findUnique({
-        where: { id: operator },
-        select: { nickname: true, username: true },
-      });
-      const auditName = account?.nickname || account?.username || '';
-      const application = await tx.recruitingApplication.update({
-        where: { id },
-        data: {
-          status: 'approved',
-          staffId: staff.id,
-          auditBy: operator,
-          auditByName: auditName,
-          auditedAt: new Date(),
-        },
-      });
-      return { application, staff };
-    });
-    await this.audit(
-      operator,
-      'recruit.approve',
-      'recruitingApplication',
-      id,
-      { status: 'pending' },
-      { status: 'approved', staffNo: result.staff.staffNo },
-      result.application.campusId,
-    );
-    return result;
+  recruitApprove(id: string, operator: string, campusId: string) {
+    return this.tenantSvc.recruitApprove(id, operator, campusId);
   }
-
-  private async audit(
-    operator: string,
-    action: string,
-    entityType: string,
-    entityId: string,
-    before: unknown,
-    after: unknown,
-    campusId: string,
-    required = false,
-  ) {
-    try {
-      await this.db.auditLog.create({
-        data: {
-          campusId,
-          operator,
-          action,
-          entityType,
-          entityId,
-          before: before as Prisma.InputJsonValue,
-          after: after as Prisma.InputJsonValue,
-        },
-      });
-    } catch (error) {
-      if (required)
-        throw new ServiceUnavailableException('审计服务暂不可用，请稍后重试');
-      console.warn(
-        `[audit] 审计写入失败（不影响业务操作）: ${action} ${entityType}/${entityId}`,
-        error instanceof Error ? error.message : error,
-      );
-    }
+  campusConfig(campusId: string) {
+    return this.tenantSvc.campusConfig(campusId);
   }
-
-  /* ---------- IKHM1O 校区配置聚合页：一次拉全该校区全部配置 ---------- */
-
-  /** 聚合读（campuses 读权限）：档案+配送营业+底薪（campus 行）+ 送达时段 + 公告。 */
-  async campusConfig(campusId: string) {
-    const [campus, slots, notices] = await Promise.all([
-      this.db.campus.findFirstOrThrow({
-        where: { id: campusId },
-        select: {
-          id: true,
-          name: true,
-          shortName: true,
-          warehouseName: true,
-          address: true,
-          status: true,
-          type: true,
-          deliveryFeeInstant: true,
-          deliveryFeeScheduled: true,
-          deliveryThreshold: true,
-          closeStart: true,
-          closeEnd: true,
-          manualClosed: true,
-          buildingManagerBaseSalary: true,
-          // IKRSIZ #112：提成方式/比例随配置回读（此前漏下发，保存后回显恒旧值）
-          managerCommissionMode: true,
-          managerCommissionRate: true,
-          // 本轮新增校区配置的读链路补齐（道哥 2026-10-31 排查：写通读漏同款，
-          // 群文案/销售额开关/企微客服/配送人开关/到店前退款开关全部回显旧值）
-          groupQrcodeTip: true,
-          // IKS0W7 栏目标签文案随配置回读（写通读漏会回显旧值）
-          seckillLabel: true,
-          featuredLabel: true,
-          homeFeaturedLabel: true,
-          clearanceLabel: true,
-          managerSalesVisible: true,
-          serviceKfUrl: true,
-          serviceKfCorpId: true,
-          showDeliveryContacts: true,
-          refundDeliveryFeeBeforeArrive: true,
-          // IKHMF1 客服电话：校区自定义，聚合页档案 Tab 编辑
-          servicePhone: true,
-          // IKKTWM 客服二维码：同档案 Tab 编辑
-          serviceQrcode: true,
-          // IKQXSD 售后福利群二维码：同档案 Tab 编辑
-          afterSalesGroupQrcode: true,
-          // IKM55A 订单自动出库：配送与营业 Tab 编辑
-          autoOutboundEnabled: true,
-          autoOutboundDelaySeconds: true,
-          // IKHMKR 无楼长提示：校区自定义，聚合页配送 Tab 编辑
-          noManagerTip: true,
-          // IKRSJ2 小票库位打印开关：聚合页配送 Tab 编辑（写通读漏会回显旧值）
-          receiptShowLocation: true,
-          receiptShowQrcode: true,
-          // IKSN20 预约达营销文案+商品页配送说明三段：写通读漏会回显空
-          scheduledGiftText: true,
-          deliveryStoryTitle: true,
-          deliveryStoryMain: true,
-          deliveryStoryDesc: true,
-        },
-      }),
-      this.db.deliverySlot.findMany({
-        where: { campusId },
-        orderBy: { label: 'asc' },
-      }),
-      this.db.notice.findMany({
-        where: { campusId },
-        orderBy: { createdAt: 'asc' },
-      }),
-    ]);
-    const access = await nightAccess(this.db, campusId);
-    return {
-      campus,
-      slots,
-      notices: notices.filter(
-        (n) => n.businessType !== 'night' || access.enabled,
-      ),
-      nightAccess: access,
-    };
+  createSlot(body: CreateSlotDto, operator: string, scope: string) {
+    return this.tenantSvc.createSlot(body, operator, scope);
   }
-
-  /* ---------- 送达时段管理（IKHM1O 补窟窿：原无后台入口） ---------- */
-
-  async createSlot(body: CreateSlotDto, operator: string, scope: string) {
-    const campusId = scope || body.campusId;
-    const slot = await this.db.deliverySlot.create({
-      data: {
-        campusId,
-        label: body.label,
-        capacity: body.capacity ?? 100,
-      },
-    });
-    await this.audit(
-      operator,
-      'slot.create',
-      'delivery-slot',
-      slot.id,
-      null,
-      slot,
-      campusId,
-    );
-    return slot;
+  updateSlot(id: string, body: UpdateSlotDto, operator: string, scope: string) {
+    return this.tenantSvc.updateSlot(id, body, operator, scope);
   }
-  async updateSlot(
-    id: string,
-    body: UpdateSlotDto,
-    operator: string,
-    scope: string,
-  ) {
-    const before = await this.db.deliverySlot.findFirst({
-      where: { id, ...(scope ? { campusId: scope } : {}) },
-    });
-    if (!before) throw new NotFoundException('记录不存在');
-    const after = await this.db.deliverySlot.update({
-      where: { id },
-      data: {
-        ...(body.label != null ? { label: body.label } : {}),
-        ...(body.capacity != null ? { capacity: body.capacity } : {}),
-        ...(body.available != null ? { available: body.available } : {}),
-      },
-    });
-    await this.audit(
-      operator,
-      'slot.update',
-      'delivery-slot',
-      id,
-      before,
-      after,
-      before.campusId,
-    );
-    return after;
+  deleteSlot(id: string, operator: string, scope: string) {
+    return this.tenantSvc.deleteSlot(id, operator, scope);
   }
-  async deleteSlot(id: string, operator: string, scope: string) {
-    const before = await this.db.deliverySlot.findFirst({
-      where: { id, ...(scope ? { campusId: scope } : {}) },
-    });
-    if (!before) throw new NotFoundException('记录不存在');
-    await this.db.deliverySlot.delete({ where: { id } });
-    await this.audit(
-      operator,
-      'slot.delete',
-      'delivery-slot',
-      id,
-      before,
-      null,
-      before.campusId,
-    );
-    return { id, deleted: true };
+  notices(campusId: string, businessType = 'day') {
+    return this.tenantSvc.notices(campusId, businessType);
   }
-
-  /* ---------- 公告（IKHM1P）：校区多条 + 生效窗 + 启停 ---------- */
-
-  async notices(campusId: string, businessType = 'day') {
-    if (!['day', 'night'].includes(businessType))
-      throw new BadRequestException('业务类型不正确');
-    return this.db.notice.findMany({
-      where: { campusId, businessType },
-      orderBy: { createdAt: 'asc' },
-    });
+  createNotice(body: CreateNoticeDto, operator: string, scope: string) {
+    return this.tenantSvc.createNotice(body, operator, scope);
   }
-  async createNotice(body: CreateNoticeDto, operator: string, scope: string) {
-    const campusId = scope || body.campusId;
-    const startsAt = new Date(body.startsAt);
-    const endsAt = new Date(body.endsAt);
-    if (Number.isNaN(startsAt.getTime()) || Number.isNaN(endsAt.getTime()))
-      throw new BadRequestException('时间格式不正确');
-    if (endsAt <= startsAt)
-      throw new BadRequestException('结束时间必须晚于开始时间');
-    const notice = await this.db.notice.create({
-      data: {
-        campusId,
-        businessType: body.businessType ?? 'day',
-        content: body.content,
-        startsAt,
-        endsAt,
-      },
-    });
-    await this.audit(
-      operator,
-      'notice.create',
-      'notice',
-      notice.id,
-      null,
-      notice,
-      campusId,
-    );
-    return notice;
-  }
-  async updateNotice(
+  updateNotice(
     id: string,
     body: UpdateNoticeDto,
     operator: string,
     scope: string,
   ) {
-    const before = await this.db.notice.findFirst({
-      where: { id, ...(scope ? { campusId: scope } : {}) },
-    });
-    if (!before) throw new NotFoundException('记录不存在');
-    const startsAt = body.startsAt ? new Date(body.startsAt) : undefined;
-    const endsAt = body.endsAt ? new Date(body.endsAt) : undefined;
-    if (startsAt && Number.isNaN(startsAt.getTime()))
-      throw new BadRequestException('开始时间格式不正确');
-    if (endsAt && Number.isNaN(endsAt.getTime()))
-      throw new BadRequestException('结束时间格式不正确');
-    const nextStart = startsAt ?? before.startsAt;
-    const nextEnd = endsAt ?? before.endsAt;
-    if (nextEnd <= nextStart)
-      throw new BadRequestException('结束时间必须晚于开始时间');
-    const after = await this.db.notice.update({
-      where: { id },
-      data: {
-        ...(body.content != null ? { content: body.content } : {}),
-        ...(startsAt ? { startsAt } : {}),
-        ...(endsAt ? { endsAt } : {}),
-        ...(body.status ? { status: body.status } : {}),
-      },
-    });
-    await this.audit(
-      operator,
-      'notice.update',
-      'notice',
-      id,
-      before,
-      after,
-      before.campusId,
-    );
-    return after;
+    return this.tenantSvc.updateNotice(id, body, operator, scope);
   }
-  async deleteNotice(id: string, operator: string, scope: string) {
-    const before = await this.db.notice.findFirst({
-      where: { id, ...(scope ? { campusId: scope } : {}) },
-    });
-    if (!before) throw new NotFoundException('记录不存在');
-    await this.db.notice.delete({ where: { id } });
-    await this.audit(
-      operator,
-      'notice.delete',
-      'notice',
-      id,
-      before,
-      null,
-      before.campusId,
-    );
-    return { id, deleted: true };
+  deleteNotice(id: string, operator: string, scope: string) {
+    return this.tenantSvc.deleteNotice(id, operator, scope);
   }
 }
