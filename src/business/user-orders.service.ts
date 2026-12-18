@@ -75,6 +75,7 @@ export function parcelOrderRow(value: unknown): UserOrderRow {
         : null;
   const fee = Number(row.fee || 0);
   const discount = Number(row.discount || 0);
+  const tip = Number(row.tip || 0);
   const id = jsonStr(row.id);
   return {
     key: `parcel:${id}`,
@@ -88,7 +89,7 @@ export function parcelOrderRow(value: unknown): UserOrderRow {
     createdAt,
     timeoutAt: rawStatus === 'pending_payment' ? payBy : null,
     paidAt: effectiveAt,
-    payableAmount: Math.max(0, fee - discount),
+    payableAmount: Math.max(0, fee - discount) + tip,
     deliveryText: `${jsonNonEmptyStr(row.stationName, '驿站')} → ${jsonNonEmptyStr(row.buildingName, '宿舍')}`,
     items: [
       {

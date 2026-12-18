@@ -390,8 +390,9 @@ export class ParcelOrdersService {
   async hall(campusId: string, userId: string, query: Record<string, string>) {
     const perm = await this.permission(this.db, userId, campusId);
     const now = new Date();
+    // 兼容线上老版小程序：未传 tab 时默认仅返回待接单（waiting），新版显式传 tab=all|waiting|accepted
     const tab =
-      query.tab === 'waiting' || query.tab === 'accepted' ? query.tab : 'all';
+      query.tab === 'all' || query.tab === 'accepted' ? query.tab : 'waiting';
     const filters: Prisma.ParcelOrderWhereInput = {
       campusId,
       ...(query.stationId ? { stationId: query.stationId } : {}),
@@ -777,7 +778,7 @@ export class ParcelOrdersService {
       pickupBy:
         o.pickupBy ??
         (o.status === 'waiting'
-          ? new Date(Date.now() + (snap.pickupMinutes ?? 45) * 60000)
+          ? new Date(Date.now() + pickupWindowMs(snap))
           : null),
       ...(financeVisible
         ? {
@@ -1384,7 +1385,7 @@ export class ParcelOrdersService {
       | 'buildingName'
       | 'fee'
       | 'discount'
-    >,
+    > & { tip?: number },
     stage:
       | 'accepted'
       | 'picked_up'
@@ -1406,6 +1407,7 @@ export class ParcelOrdersService {
           buildingName: o.buildingName,
           fee: o.fee,
           discount: o.discount,
+          tip: o.tip,
         },
         stage,
       )

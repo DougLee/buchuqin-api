@@ -3,9 +3,10 @@
  * 消除 `String(unknown)` 触发 `[object Object]` 与 `any` 透传问题。
  */
 
-/** 安全转字符串：仅接受 string/number/boolean，其余（null/undefined/object/array）回退 fallback。 */
+/** 安全转字符串：支持 string/number/boolean/Date，其余（null/undefined/object/array）回退 fallback。 */
 export function jsonStr(value: unknown, fallback = ''): string {
   if (typeof value === 'string') return value;
+  if (value instanceof Date) return value.toISOString();
   if (typeof value === 'number' || typeof value === 'boolean') {
     return String(value);
   }

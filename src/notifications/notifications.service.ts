@@ -1447,6 +1447,7 @@ export class NotificationsService {
       buildingName: string;
       fee: number;
       discount: number;
+      tip?: number;
     },
     stage:
       | 'accepted'
@@ -1490,7 +1491,8 @@ export class NotificationsService {
         '';
       const templateId =
         process.env.WX_GZH_PARCEL_PICKUP_TEMPLATE_ID?.trim() || cfg.templateId;
-      const payable = Math.max(0, order.fee - order.discount);
+      const payable =
+        Math.max(0, order.fee - order.discount) + (order.tip ?? 0);
       const summaryByStage: Record<typeof stage, string> = {
         accepted: `已接单·正前往${order.stationName}`,
         picked_up: `已取件·正送往${order.buildingName}`,

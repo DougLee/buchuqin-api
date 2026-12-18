@@ -496,6 +496,12 @@ describe('校园跑腿核心全链路与权限校验', () => {
     expect(acceptedOnly.list.some((o) => o.id === urgentId)).toBe(true);
     expect(acceptedOnly.list.every((o) => o.taken === true)).toBe(true);
 
+    // 兼容线上老版小程序：未传 tab 默认仅返回 waiting，避免老端把已接单误显为「仅本栋可接」
+    const legacyDefault = await orders.hall(campusId, outsider, {});
+    expect(legacyDefault.list.some((o) => o.id === normalId)).toBe(true);
+    expect(legacyDefault.list.some((o) => o.id === urgentId)).toBe(false);
+    expect(legacyDefault.list.every((o) => o.taken === false)).toBe(true);
+
     const pO = (await photos.upload(runner, urgentId, 'pickup', file)).id;
     const pW0 = (await photos.upload(runner, urgentId, 'pickup', file)).id;
     const pW1 = (await photos.upload(runner, urgentId, 'pickup', file)).id;
