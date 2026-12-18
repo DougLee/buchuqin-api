@@ -14,6 +14,7 @@ import {
   AUTO_CONFIRM_MS,
   MAX_TIMEOUT_RELEASES,
   normalizeSettings,
+  pickupWindowMs,
   settingsOf,
   type OrderSnapshot,
 } from './parcel-rules';
@@ -206,9 +207,7 @@ export class ParcelTimeoutService {
                   (loadMap.get(a.userId!) ?? 0) - (loadMap.get(b.userId!) ?? 0),
               )[0];
 
-            const pickupBy = new Date(
-              ts.getTime() + (snap.pickupMinutes ?? 45) * 60000,
-            );
+            const pickupBy = new Date(ts.getTime() + pickupWindowMs(snap));
             const updated = await tx.parcelOrder.update({
               where: { id },
               data: {

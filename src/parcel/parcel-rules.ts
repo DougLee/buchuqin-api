@@ -145,6 +145,7 @@ export function acceptWindowMs(snap?: { acceptMinutes?: number } | null) {
     : ACCEPT_WINDOW_MS;
 }
 export const BUYER_INTERVENTION_MINUTES_DEFAULT = 30;
+export const PICKUP_WINDOW_MINUTES_DEFAULT = 45;
 export function buyerInterventionMs(
   snap?: { buyerInterventionMinutes?: number } | null,
 ) {
@@ -154,6 +155,28 @@ export function buyerInterventionMs(
       ? mins
       : BUYER_INTERVENTION_MINUTES_DEFAULT) * 60000
   );
+}
+export function pickupWindowMs(
+  snap?: {
+    pickupMinutes?: number;
+    buyerInterventionMinutes?: number;
+  } | null,
+) {
+  const rawPickup = snap?.pickupMinutes;
+  const pickupMins =
+    typeof rawPickup === 'number' &&
+    Number.isFinite(rawPickup) &&
+    rawPickup >= 1
+      ? rawPickup
+      : PICKUP_WINDOW_MINUTES_DEFAULT;
+  const rawIntervene = snap?.buyerInterventionMinutes;
+  const interveneMins =
+    typeof rawIntervene === 'number' &&
+    Number.isFinite(rawIntervene) &&
+    rawIntervene >= 1
+      ? rawIntervene
+      : 0;
+  return Math.max(pickupMins, interveneMins) * 60000;
 }
 export const AUTO_CONFIRM_MS = 24 * 60 * 60 * 1000;
 export const BUYER_ACCEPTED_CANCEL_MS = 3 * 60 * 1000;
@@ -217,7 +240,12 @@ export function normalizeSettings(raw: Settings): Settings {
     ...raw,
     open: raw.open !== false,
     acceptMinutes: raw.acceptMinutes ?? 60,
-    pickupMinutes: raw.pickupMinutes ?? 45,
+    pickupMinutes:
+      raw.pickupMinutes ??
+      Math.max(
+        PICKUP_WINDOW_MINUTES_DEFAULT,
+        raw.buyerInterventionMinutes ?? 0,
+      ),
     buyerInterventionMinutes:
       raw.buyerInterventionMinutes ?? BUYER_INTERVENTION_MINUTES_DEFAULT,
     autoAssignMinutes: raw.autoAssignMinutes ?? 0,

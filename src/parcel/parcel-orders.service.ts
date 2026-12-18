@@ -25,6 +25,7 @@ import {
   maskContactName,
   maskSurnameStar,
   normalizeStationFields,
+  pickupWindowMs,
   requireThat,
   settingsOf,
   stringValue,
@@ -471,7 +472,7 @@ export class ParcelOrdersService {
         canAccept,
         pickupBy: taken
           ? o.pickupBy
-          : new Date(now.getTime() + (snap.pickupMinutes ?? 45) * 60000),
+          : new Date(now.getTime() + pickupWindowMs(snap)),
         actions: canAccept ? ['accept'] : [],
       };
     };
@@ -872,9 +873,7 @@ export class ParcelOrdersService {
           );
           requireThat(body.canEnter === true, '请确认符合上楼条件');
         }
-        const pickupBy = new Date(
-          now.getTime() + (snapshot(o).pickupMinutes ?? 45) * 60000,
-        );
+        const pickupBy = new Date(now.getTime() + pickupWindowMs(snapshot(o)));
         await tx.parcelOrder.update({
           where: { id },
           data: {
