@@ -137,6 +137,12 @@ export class ParcelController {
   @Post('orders/:id/pay') pay(@Req() r: AuthRequest, @Param('id') id: string) {
     return this.finance.pay(r.user.id, id).then(ok);
   }
+  @Post('orders/:id/pay-surcharge') paySurcharge(
+    @Req() r: AuthRequest,
+    @Param('id') id: string,
+  ) {
+    return this.finance.paySurcharge(r.user.id, id).then(ok);
+  }
   @Post('orders/:id/:action') action(
     @Req() r: AuthRequest,
     @Param('id') id: string,

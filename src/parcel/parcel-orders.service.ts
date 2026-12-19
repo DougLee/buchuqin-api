@@ -5,7 +5,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { ParcelOrder, Prisma } from '@prisma/client';
-import { randomInt } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { parsePagination } from '../common/pagination';
 import { BEIJING_OFFSET_MS } from '../common/time';
 import { PrismaService } from '../database/prisma.service';
@@ -16,18 +16,24 @@ import {
   BUYER_ACCEPTED_CANCEL_MS,
   OrderSnapshot,
   type ParcelPackageItem,
+  type ParcelSurcharge,
   type PickupPhotoItem,
   RUNNER_DAILY_RELEASE_LIMIT,
   type Size,
   acceptWindowMs,
   activeStatuses,
   buyerInterventionMs,
+  computeSplit,
+  integer,
   maskContactName,
   maskSurnameStar,
   normalizeStationFields,
   pickupWindowMs,
+  platformOf,
   requireThat,
+  resolveSplitRules,
   settingsOf,
+  sizes,
   stringValue,
 } from './parcel-rules';
 
@@ -542,6 +548,14 @@ export class ParcelOrdersService {
     } else if (live) {
       where.status = { notIn: ['closed', 'completed'] };
     }
+    if (query.urgent === 'true') {
+      where.tip = { gt: 0 };
+    } else if (query.urgent === 'false') {
+      where.tip = 0;
+    }
+    if (query.mode === 'downstairs' || query.mode === 'room') {
+      where.mode = query.mode;
+    }
     const { page, pageSize } = parsePagination(query.page, query.pageSize);
     const [rows, total] = await Promise.all([
       this.db.parcelOrder.findMany({
@@ -605,21 +619,33 @@ export class ParcelOrdersService {
         !!cancelBy &&
         cancelBy.getTime() > nowMs) ||
       overdueForBuyer;
+    const pendingSurcharge = snap.surcharge?.status === 'pending';
     const actions: string[] = [];
     if (buyer) {
       if (o.status === 'pending_payment' && o.payBy > new Date())
         actions.push('pay');
+      if (o.status === 'waiting' && o.mode === 'room') {
+        actions.push('downgrade-downstairs');
+        if (snap.roomDowngradeSuggested) actions.push('keep-room');
+      }
       if (overdueForBuyer) actions.push('requeue');
       if (canBuyerCancel) actions.push('cancel');
       if (['pending_payment', 'waiting', 'accepted'].includes(o.status))
         actions.push('correct');
+      if (o.status === 'accepted' && !o.pickedAt && pendingSurcharge) {
+        actions.push('pay-surcharge', 'reject-surcharge');
+      }
       if (hasCurrentDelivery(o)) actions.push('confirm');
     } else if (hallVisible && roomAllowed) {
       actions.push('accept');
     }
     if (runner && o.status === 'accepted') {
-      actions.push('pickup');
-      if (!o.pickedAt) actions.push('release');
+      if (!pendingSurcharge) actions.push('pickup');
+      if (!o.pickedAt) {
+        actions.push('release');
+        if (pendingSurcharge) actions.push('cancel-surcharge');
+        else actions.push('request-surcharge');
+      }
     }
     if (runner && o.status === 'delivering') actions.push('deliver');
     if (runner && hasCurrentDelivery(o)) actions.push('verify');
@@ -806,6 +832,42 @@ export class ParcelOrdersService {
             deliveredAt: o.deliveredAt,
             closedAt: o.closedAt,
             remark: typeof snap.remark === 'string' ? snap.remark : '',
+            roomDowngradeSuggested:
+              !!snap.roomDowngradeSuggested &&
+              o.mode === 'room' &&
+              o.status === 'waiting',
+            downgradedFromRoom: !!snap.downgradedFromRoom,
+            downgradeRefundPreview: (() => {
+              if (!buyer || o.mode !== 'room' || o.status !== 'waiting')
+                return null;
+              const prices = settingsOf(cfg).prices;
+              if (!prices) return null;
+              let newFee = 0;
+              for (const p of storedPackages) {
+                const unit = prices[p.size]?.downstairs;
+                if (typeof unit !== 'number') return null;
+                newFee += unit;
+              }
+              const oldPayable = Math.max(0, o.fee - o.discount) + (o.tip ?? 0);
+              const newDiscount = Math.min(o.discount, newFee);
+              const newPayable =
+                Math.max(0, newFee - newDiscount) + (o.tip ?? 0);
+              return Math.max(0, oldPayable - newPayable);
+            })(),
+            surcharge: snap.surcharge ?? null,
+            modePrices:
+              runner && o.status === 'accepted' && !o.pickedAt
+                ? (() => {
+                    const pr = settingsOf(cfg).prices;
+                    const m = o.mode as 'downstairs' | 'room';
+                    if (!pr) return undefined;
+                    return {
+                      small: pr.small?.[m] ?? 0,
+                      medium: pr.medium?.[m] ?? 0,
+                      large: pr.large?.[m] ?? 0,
+                    };
+                  })()
+                : undefined,
             acceptedAt: o.acceptedAt,
             refunds,
             events: o.events.map((e) => ({
@@ -819,7 +881,7 @@ export class ParcelOrdersService {
         ? {
             floor: o.floor,
             room: o.room,
-            contactName: o.contactName,
+            contactName: buyer ? o.contactName : maskContactName(o.contactName),
             contactPhone: o.contactPhone,
             pickupCode: o.pickupCode,
             pickupFields: storedFields,
@@ -959,6 +1021,20 @@ export class ParcelOrdersService {
             ...(prevRunnerId ? [prevRunnerId] : []),
           ]),
         ];
+        const nextSnap: OrderSnapshot = {
+          ...snap,
+          excludedRunnerIds: nextExcluded,
+          ...(o.mode === 'room' ? { roomDowngradeSuggested: true } : {}),
+          ...(snap.surcharge?.status === 'pending'
+            ? {
+                surcharge: {
+                  ...snap.surcharge,
+                  status: 'cancelled',
+                  resolvedAt: now.toISOString(),
+                },
+              }
+            : {}),
+        };
         await tx.parcelOrder.update({
           where: { id },
           data: {
@@ -969,7 +1045,7 @@ export class ParcelOrdersService {
             acceptBy: nextAcceptBy,
             codeFailures: 0,
             codeBlockedUntil: null,
-            snapshot: { ...snap, excludedRunnerIds: nextExcluded },
+            snapshot: nextSnap,
           },
         });
         await event(
@@ -1018,6 +1094,20 @@ export class ParcelOrdersService {
         const nextExcluded = [
           ...new Set([...(snap.excludedRunnerIds ?? []), userId]),
         ];
+        const nextSnap: OrderSnapshot = {
+          ...snap,
+          excludedRunnerIds: nextExcluded,
+          ...(o.mode === 'room' ? { roomDowngradeSuggested: true } : {}),
+          ...(snap.surcharge?.status === 'pending'
+            ? {
+                surcharge: {
+                  ...snap.surcharge,
+                  status: 'cancelled',
+                  resolvedAt: now.toISOString(),
+                },
+              }
+            : {}),
+        };
         await tx.parcelOrder.update({
           where: { id },
           data: {
@@ -1028,7 +1118,7 @@ export class ParcelOrdersService {
             acceptBy: nextAcceptBy,
             codeFailures: 0,
             codeBlockedUntil: null,
-            snapshot: { ...snap, excludedRunnerIds: nextExcluded },
+            snapshot: nextSnap,
           },
         });
         await event(tx, o, userId, 'release', reason);
@@ -1037,6 +1127,259 @@ export class ParcelOrdersService {
           stage: 'released' as const,
           order: o,
         };
+      } else if (action === 'downgrade-downstairs') {
+        requireThat(buyer, '仅下单人可切换配送方式');
+        requireThat(o.status === 'waiting', '仅待接单订单可切换配送方式');
+        requireThat(o.mode === 'room', '当前订单已是送到楼下');
+        const cfg = await tx.parcelConfig.findUnique({
+          where: { campusId: o.campusId },
+        });
+        const s = settingsOf(cfg);
+        const p = platformOf(cfg);
+        const snap = snapshot(o);
+        const oldPkgs: ParcelPackageItem[] =
+          Array.isArray(snap.packages) && snap.packages.length
+            ? snap.packages
+            : [{ code: o.pickupCode, size: o.size as Size, fee: o.fee }];
+        const newPkgs: ParcelPackageItem[] = oldPkgs.map((item) => {
+          const unit = s.prices?.[item.size]?.downstairs;
+          requireThat(
+            typeof unit === 'number' && Number.isSafeInteger(unit),
+            '当前校区未配置楼下配送价格',
+          );
+          return { ...item, fee: unit };
+        });
+        const newFee = newPkgs.reduce((sum, item) => sum + item.fee, 0);
+        const newDiscount = Math.min(o.discount, newFee);
+        const newSplit = computeSplit(newFee, resolveSplitRules(p));
+        const oldPayable = Math.max(0, o.fee - o.discount) + (o.tip ?? 0);
+        const newPayable = Math.max(0, newFee - newDiscount) + (o.tip ?? 0);
+        const diff = Math.max(0, oldPayable - newPayable);
+        if (diff > 0) {
+          await this.finance.refundOrder(
+            tx,
+            o,
+            diff,
+            '送到寝室切换送到楼下退差额',
+            false,
+          );
+        }
+        const savedB = (s.buildings ?? []).find((b) => b.id === o.buildingId);
+        const nextSnap: OrderSnapshot = {
+          ...snap,
+          split: newSplit,
+          packages: newPkgs,
+          originalMode: 'downstairs',
+          originalPoint: savedB?.point || o.point || '楼下门口',
+          roomDowngradeSuggested: false,
+          roomDowngradeDismissed: false,
+          downgradedFromRoom: true,
+        };
+        const updated = await tx.parcelOrder.update({
+          where: { id },
+          data: {
+            mode: 'downstairs',
+            point: savedB?.point || o.point || '楼下门口',
+            floor: '',
+            room: '',
+            fee: newFee,
+            discount: newDiscount,
+            reward: newSplit.runner + (o.tip ?? 0),
+            acceptBy: new Date(now.getTime() + acceptWindowMs(snap)),
+            snapshot: nextSnap,
+          },
+        });
+        await event(
+          tx,
+          updated,
+          userId,
+          'downgrade-downstairs',
+          diff > 0
+            ? `已切换为送到楼下，系统自动原路退还差额 ¥${(diff / 100).toFixed(2)}`
+            : '已切换为送到楼下',
+        );
+        return diff > 0
+          ? { kind: 'refund' as const, orderId: o.id, order: updated }
+          : undefined;
+      } else if (action === 'keep-room') {
+        requireThat(buyer, '仅下单人可操作');
+        requireThat(
+          o.status === 'waiting' && o.mode === 'room',
+          '当前订单状态不可操作',
+        );
+        const snap = snapshot(o);
+        const nextSnap: OrderSnapshot = {
+          ...snap,
+          roomDowngradeSuggested: false,
+          roomDowngradeDismissed: true,
+        };
+        await tx.parcelOrder.update({
+          where: { id },
+          data: { snapshot: nextSnap },
+        });
+        return;
+      } else if (action === 'request-surcharge') {
+        requireThat(runner, '仅当前接单人可发起加价');
+        requireThat(
+          o.status === 'accepted' && !o.pickedAt,
+          '仅在待取件阶段可发起规格补差价',
+        );
+        const snap = snapshot(o);
+        requireThat(
+          snap.surcharge?.status !== 'pending',
+          '已有待消费者确认的加价申请',
+        );
+        const cfg = await tx.parcelConfig.findUnique({
+          where: { campusId: o.campusId },
+        });
+        const s = settingsOf(cfg);
+        const p = platformOf(cfg);
+        const mode = o.mode as 'downstairs' | 'room';
+        const oldPkgs: ParcelPackageItem[] =
+          Array.isArray(snap.packages) && snap.packages.length
+            ? snap.packages
+            : [{ code: o.pickupCode, size: o.size as Size, fee: o.fee }];
+        const rawTargetSizes = Array.isArray(body.targetSizes)
+          ? (body.targetSizes as unknown[])
+          : body.targetSize
+            ? [body.targetSize]
+            : null;
+        const sizeOrder: Record<Size, number> = {
+          small: 0,
+          medium: 1,
+          large: 2,
+        };
+        const newPkgs: ParcelPackageItem[] = oldPkgs.map((item, idx) => {
+          const picked = rawTargetSizes
+            ? (rawTargetSizes[idx] as Size | undefined)
+            : item.size;
+          const nextSize = picked ?? item.size;
+          requireThat(sizes.includes(nextSize), '目标包裹规格不正确');
+          requireThat(
+            sizeOrder[nextSize] >= sizeOrder[item.size],
+            '加价规格不能低于原选规格',
+          );
+          const unit = s.prices?.[nextSize]?.[mode];
+          requireThat(
+            typeof unit === 'number' && Number.isSafeInteger(unit),
+            '当前校区未配置该规格价格',
+          );
+          return { ...item, size: nextSize, fee: unit };
+        });
+        const extraAmount =
+          body.extraAmount != null && Number(body.extraAmount) > 0
+            ? integer(Number(body.extraAmount), 50, 5000, '超重加价金额')
+            : 0;
+        const reason = stringValue(body.reason, '加价原因', 200, true);
+        if (extraAmount > 0) {
+          requireThat(!!reason, '自定义加价请填写具体原因（如超重/超大件）');
+          newPkgs[newPkgs.length - 1] = {
+            ...newPkgs[newPkgs.length - 1],
+            fee: newPkgs[newPkgs.length - 1].fee + extraAmount,
+          };
+        }
+        const newFee = newPkgs.reduce((sum, item) => sum + item.fee, 0);
+        const diff = newFee - o.fee;
+        requireThat(diff > 0, '请选择更高的规格或填写合理的加价差额');
+        const newSize: Size = newPkgs.some((x) => x.size === 'large')
+          ? 'large'
+          : newPkgs.some((x) => x.size === 'medium')
+            ? 'medium'
+            : 'small';
+        const newSplit = computeSplit(newFee, resolveSplitRules(p));
+        const surcharge: ParcelSurcharge = {
+          id: 'sc_' + randomUUID().replace(/-/g, '').slice(0, 12),
+          status: 'pending',
+          requestedBy: userId,
+          requestedAt: now.toISOString(),
+          oldSize: o.size as Size,
+          newSize,
+          oldPackages: oldPkgs,
+          newPackages: newPkgs,
+          oldFee: o.fee,
+          newFee,
+          amount: diff,
+          newSplit,
+          ...(reason ? { reason } : {}),
+        };
+        const nextSnap: OrderSnapshot = { ...snap, surcharge };
+        const extendedPickupBy = new Date(
+          Math.max(o.pickupBy?.getTime() ?? 0, now.getTime() + 30 * 60000),
+        );
+        const updated = await tx.parcelOrder.update({
+          where: { id },
+          data: {
+            pickupBy: extendedPickupBy,
+            snapshot: nextSnap,
+          },
+        });
+        await event(
+          tx,
+          updated,
+          userId,
+          'surcharge-request',
+          `跑腿员反馈货物规格不符，申请补差价 ¥${(diff / 100).toFixed(2)}${reason ? `（${reason}）` : ''}`,
+        );
+        return;
+      } else if (action === 'reject-surcharge') {
+        requireThat(buyer, '仅下单人可拒绝加价');
+        requireThat(
+          o.status === 'accepted' && !o.pickedAt,
+          '当前状态不可操作加价申请',
+        );
+        const snap = snapshot(o);
+        requireThat(
+          snap.surcharge?.status === 'pending',
+          '当前没有待处理的加价申请',
+        );
+        const nextSnap: OrderSnapshot = {
+          ...snap,
+          surcharge: {
+            ...snap.surcharge,
+            status: 'rejected',
+            resolvedAt: now.toISOString(),
+          },
+        };
+        await tx.parcelOrder.update({
+          where: { id },
+          data: {
+            pickupBy: new Date(now.getTime() + pickupWindowMs(snap)),
+            snapshot: nextSnap,
+          },
+        });
+        await event(
+          tx,
+          o,
+          userId,
+          'surcharge-reject',
+          '消费者拒绝本次加价申请',
+        );
+        return;
+      } else if (action === 'cancel-surcharge') {
+        requireThat(runner, '仅当前接单人可撤回加价');
+        requireThat(
+          o.status === 'accepted' && !o.pickedAt,
+          '当前状态不可撤回加价申请',
+        );
+        const snap = snapshot(o);
+        requireThat(
+          snap.surcharge?.status === 'pending',
+          '当前没有待处理的加价申请',
+        );
+        const nextSnap: OrderSnapshot = {
+          ...snap,
+          surcharge: {
+            ...snap.surcharge,
+            status: 'cancelled',
+            resolvedAt: now.toISOString(),
+          },
+        };
+        await tx.parcelOrder.update({
+          where: { id },
+          data: { snapshot: nextSnap },
+        });
+        await event(tx, o, userId, 'surcharge-cancel', '跑腿员已撤回加价申请');
+        return;
       } else if (action === 'correct') {
         requireThat(
           buyer &&
@@ -1162,6 +1505,13 @@ export class ParcelOrdersService {
           o.status === (picking ? 'accepted' : 'delivering'),
           '订单状态已变化',
         );
+        if (picking) {
+          const curSnap = snapshot(o);
+          requireThat(
+            curSnap.surcharge?.status !== 'pending',
+            '规格加价申请待消费者同意并支付差额后，方可拍照取件进入配送',
+          );
+        }
         if (picking && Array.isArray(body.photos)) {
           const snap = snapshot(o);
           const pkgs =

@@ -265,6 +265,37 @@ export class ParcelTimeoutService {
           const o = await lockedOrder(tx, id);
           const ts = new Date();
           if (o.status === 'waiting' && o.acceptBy && o.acceptBy <= ts) {
+            const snap = o.snapshot as unknown as OrderSnapshot;
+            // 送到寝室订单首次超时无人接单时：先保留在大厅并提示因运力不足可切换送到楼下（自动退差额）
+            if (
+              o.mode === 'room' &&
+              !snap.roomDowngradeSuggested &&
+              !snap.roomDowngradeDismissed
+            ) {
+              const nextSnap: OrderSnapshot = {
+                ...snap,
+                roomDowngradeSuggested: true,
+              };
+              const updated = await tx.parcelOrder.update({
+                where: { id },
+                data: {
+                  acceptBy: new Date(ts.getTime() + acceptWindowMs(snap)),
+                  snapshot: nextSnap,
+                },
+              });
+              await event(
+                tx,
+                updated,
+                'system',
+                'room-downgrade-suggest',
+                '送到寝室超时暂无人接单，因楼上运力不足，已提示可切换送到楼下并自动退差额',
+              );
+              return {
+                refunded: false,
+                stage: 'released' as const,
+                order: updated,
+              };
+            }
             await this.orders.close(tx, o, 'system', '无人接单超时');
             return { refunded: true, stage: 'closed' as const, order: o };
           }
@@ -290,17 +321,42 @@ export class ParcelTimeoutService {
             o.pickupBy &&
             o.pickupBy <= ts
           ) {
+            const snap = o.snapshot as unknown as OrderSnapshot;
+            // 若当前正等待消费者确认加价补差，30 分钟内不因取件超时惩罚跑腿员，顺延取件截止时间
+            if (snap.surcharge?.status === 'pending') {
+              const reqAt = Date.parse(snap.surcharge.requestedAt || '');
+              if (Number.isFinite(reqAt) && ts.getTime() - reqAt < 30 * 60000) {
+                await tx.parcelOrder.update({
+                  where: { id },
+                  data: { pickupBy: new Date(ts.getTime() + 15 * 60000) },
+                });
+                return null;
+              }
+            }
             const timeoutCount = await tx.parcelEvent.count({
               where: { orderId: id, kind: 'pickup-timeout-release' },
             });
             if (timeoutCount < MAX_TIMEOUT_RELEASES) {
-              const snap = o.snapshot as unknown as OrderSnapshot;
               const nextExcluded = [
                 ...new Set([
                   ...(snap.excludedRunnerIds ?? []),
                   ...(o.runnerId ? [o.runnerId] : []),
                 ]),
               ];
+              const nextSnap: OrderSnapshot = {
+                ...snap,
+                excludedRunnerIds: nextExcluded,
+                ...(o.mode === 'room' ? { roomDowngradeSuggested: true } : {}),
+                ...(snap.surcharge?.status === 'pending'
+                  ? {
+                      surcharge: {
+                        ...snap.surcharge,
+                        status: 'cancelled',
+                        resolvedAt: ts.toISOString(),
+                      },
+                    }
+                  : {}),
+              };
               await tx.parcelOrder.update({
                 where: { id },
                 data: {
@@ -311,7 +367,7 @@ export class ParcelTimeoutService {
                   acceptBy: new Date(ts.getTime() + acceptWindowMs(snap)),
                   codeFailures: 0,
                   codeBlockedUntil: null,
-                  snapshot: { ...snap, excludedRunnerIds: nextExcluded },
+                  snapshot: nextSnap,
                 },
               });
               await event(
@@ -319,7 +375,9 @@ export class ParcelTimeoutService {
                 o,
                 'system',
                 'pickup-timeout-release',
-                '原接单人超时未取件，已自动退回抢单大厅',
+                o.mode === 'room'
+                  ? '原接单人超时未取件，已自动退回抢单大厅（因楼上运力不足，可切换送到楼下并自动退差额）'
+                  : '原接单人超时未取件，已自动退回抢单大厅',
               );
               return { refunded: false, stage: 'released' as const, order: o };
             }

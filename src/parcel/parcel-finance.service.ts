@@ -13,6 +13,7 @@ import { ParcelLedger } from './parcel-finance-ledger';
 import {
   acceptWindowMs,
   type OrderSnapshot,
+  pickupWindowMs,
   platformOf,
   settingsOf,
 } from './parcel-rules';
@@ -112,6 +113,73 @@ export class ParcelFinanceService extends ParcelLedger {
     return { payment };
   }
 
+  /** 消费者同意并支付跑腿员发起的规格补差价（复用 ParcelTrade，kind='surcharge:<id>'）。 */
+  async paySurcharge(buyerId: string, id: string) {
+    const now = new Date();
+    const order = await this.db.parcelOrder.findUnique({ where: { id } });
+    if (!order || order.buyerId !== buyerId)
+      throw new NotFoundException('订单不存在');
+    const snap = (order.snapshot || {}) as unknown as OrderSnapshot;
+    const sc = snap.surcharge;
+    if (
+      order.status !== 'accepted' ||
+      order.pickedAt ||
+      !sc ||
+      sc.status !== 'pending' ||
+      sc.amount <= 0
+    ) {
+      throw new BadRequestException('当前没有待支付的规格补差价申请');
+    }
+    const user = await this.db.user.findUnique({
+      where: { id: buyerId },
+      select: { openid: true },
+    });
+    if (!user?.openid) throw new BadRequestException('请重新登录微信后再支付');
+    const merchant = await this.payments.parcelMerchant(order.campusId);
+    const tradeKind = 'surcharge:' + sc.id;
+    const expiresAt = new Date(now.getTime() + 15 * minute);
+
+    const trade = await this.db.$transaction(async (tx) => {
+      await this.lockOrder(tx, id);
+      const current = await tx.parcelOrder.findUniqueOrThrow({ where: { id } });
+      const curSnap = (current.snapshot || {}) as unknown as OrderSnapshot;
+      const curSc = curSnap.surcharge;
+      if (
+        current.status !== 'accepted' ||
+        current.pickedAt ||
+        !curSc ||
+        curSc.status !== 'pending' ||
+        curSc.id !== sc.id
+      ) {
+        throw new BadRequestException('加价申请状态已变化，请刷新页面');
+      }
+      const existing = await tx.parcelTrade.findFirst({
+        where: { orderId: id, kind: tradeKind, status: 'pending' },
+      });
+      if (existing && existing.expiresAt > now) return existing;
+      return tx.parcelTrade.create({
+        data: {
+          id: 'PFS' + randomUUID().replace(/-/g, '').slice(0, 29),
+          orderId: id,
+          campusId: current.campusId,
+          kind: tradeKind,
+          amount: curSc.amount,
+          merchantId: merchant.merchantId,
+          appId: merchant.appId,
+          expiresAt,
+          nextCheckAt: new Date(now.getTime() + minute),
+        },
+      });
+    });
+
+    const payment = await this.payments.parcelPrepay(
+      order.campusId,
+      trade,
+      user.openid,
+    );
+    return { payment };
+  }
+
   async onPaid(event: WechatTrade) {
     if (!event.out_trade_no) return;
     await this.db.$transaction(async (tx) => {
@@ -128,6 +196,74 @@ export class ParcelFinanceService extends ParcelLedger {
         where: { id: trade.orderId },
       });
       const now = new Date();
+      if (trade.kind.startsWith('surcharge:')) {
+        const scId = trade.kind.slice('surcharge:'.length);
+        const snap = (order.snapshot || {}) as unknown as OrderSnapshot;
+        const sc = snap.surcharge;
+        const effective =
+          order.status === 'accepted' &&
+          !order.pickedAt &&
+          !!sc &&
+          sc.id === scId &&
+          sc.status === 'pending' &&
+          sc.amount === trade.amount;
+        await tx.parcelTrade.update({
+          where: { id: trade.id },
+          data: {
+            status: effective ? 'paid' : 'late',
+            transactionId: event.transaction_id ?? trade.transactionId,
+            nextCheckAt: null,
+          },
+        });
+        if (effective && sc) {
+          const nextSnap: OrderSnapshot = {
+            ...snap,
+            split: sc.newSplit,
+            packages: sc.newPackages,
+            surcharge: {
+              ...sc,
+              status: 'paid',
+              tradeId: trade.id,
+              paidAt: now.toISOString(),
+            },
+          };
+          await tx.parcelOrder.update({
+            where: { id: order.id },
+            data: {
+              size: sc.newSize,
+              fee: sc.newFee,
+              reward: sc.newSplit.runner + (order.tip ?? 0),
+              pickupBy: new Date(now.getTime() + pickupWindowMs(snap)),
+              snapshot: nextSnap as unknown as Record<string, never>,
+            },
+          });
+          await tx.parcelEvent.create({
+            data: {
+              orderId: order.id,
+              actorId: order.buyerId,
+              kind: 'surcharge-paid',
+              note: `消费者已同意并支付规格差价 ¥${(trade.amount / 100).toFixed(2)}`,
+            },
+          });
+        } else {
+          await this.requestRefundLine(
+            tx,
+            order,
+            trade.id,
+            trade.amount,
+            '加价失效后晚到支付自动退回',
+          );
+          await tx.parcelEvent.create({
+            data: {
+              orderId: order.id,
+              actorId: 'system',
+              kind: 'late_payment',
+              note: '加价单失效后到账已自动退款',
+            },
+          });
+        }
+        return;
+      }
       const effective = order.status === 'pending_payment';
       await tx.parcelTrade.update({
         where: { id: trade.id },

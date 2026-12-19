@@ -155,20 +155,37 @@ export abstract class ParcelLedger extends ParcelCouponService {
     voidUnbilled = false,
   ) {
     await this.state(tx, order);
-    const trade = await tx.parcelTrade.findFirst({
+    const trades = await tx.parcelTrade.findMany({
       where: { orderId: order.id, status: { in: ['paid', 'late'] } },
       orderBy: { createdAt: 'asc' },
     });
-    if (!trade) throw new BadRequestException('该订单没有已支付交易可退款');
-    const prev = await tx.parcelRefundLine.aggregate({
-      where: { tradeId: trade.id },
-      _sum: { amount: true },
-    });
-    const remaining = trade.amount - (prev._sum.amount ?? 0);
-    if (amount <= 0 || amount > remaining)
-      throw new BadRequestException(`可退余额为 ¥${formatYuan(remaining)}`);
-    await this.requestRefundLine(tx, order, trade.id, amount, reason);
-    const shouldVoid = voidUnbilled || amount === remaining;
+    if (!trades.length)
+      throw new BadRequestException('该订单没有已支付交易可退款');
+    const balances: Array<{ tradeId: string; remaining: number }> = [];
+    let totalRemaining = 0;
+    for (const t of trades) {
+      const prev = await tx.parcelRefundLine.aggregate({
+        where: { tradeId: t.id },
+        _sum: { amount: true },
+      });
+      const rem = Math.max(0, t.amount - (prev._sum.amount ?? 0));
+      if (rem > 0) {
+        balances.push({ tradeId: t.id, remaining: rem });
+        totalRemaining += rem;
+      }
+    }
+    if (amount <= 0 || amount > totalRemaining)
+      throw new BadRequestException(
+        `可退余额为 ¥${formatYuan(totalRemaining)}`,
+      );
+    let left = amount;
+    for (const b of balances) {
+      if (left <= 0) break;
+      const take = Math.min(left, b.remaining);
+      await this.requestRefundLine(tx, order, b.tradeId, take, reason);
+      left -= take;
+    }
+    const shouldVoid = voidUnbilled || amount === totalRemaining;
     if (shouldVoid) {
       await tx.parcelPosting.deleteMany({
         where: { orderId: order.id, billId: null },

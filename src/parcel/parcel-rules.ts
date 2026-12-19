@@ -100,6 +100,25 @@ export type PickupPhotoItem = {
 
 export const MAX_PACKAGES_PER_ORDER = 10;
 
+export type ParcelSurcharge = {
+  id: string;
+  status: 'pending' | 'paid' | 'rejected' | 'cancelled';
+  requestedBy: string;
+  requestedAt: string;
+  oldSize: Size;
+  newSize: Size;
+  oldPackages: ParcelPackageItem[];
+  newPackages: ParcelPackageItem[];
+  oldFee: number;
+  newFee: number;
+  amount: number;
+  newSplit: Split;
+  reason?: string;
+  tradeId?: string;
+  paidAt?: string;
+  resolvedAt?: string;
+};
+
 export type OrderSnapshot = {
   split: Split;
   stationPayee: string;
@@ -120,13 +139,20 @@ export type OrderSnapshot = {
   pickupScreenshots?: string[];
   excludedRunnerIds?: string[];
   remark?: string;
+  roomDowngradeSuggested?: boolean;
+  roomDowngradeDismissed?: boolean;
+  downgradedFromRoom?: boolean;
+  surcharge?: ParcelSurcharge;
 };
 
+/** 收货人姓名脱敏：两个字最后一个打 *（张*），三个字中间打 *（张*明），四字及以上保留首尾中间打 *（欧**明）。 */
 export function maskContactName(name?: string | null): string {
   const s = (name || '').trim();
   if (!s) return '';
-  if (/^[\u4e00-\u9fa5]/.test(s)) return `${s[0]}同学`;
-  return `${s[0]}*`;
+  const chars = [...s];
+  if (chars.length <= 1) return `${chars[0]}*`;
+  if (chars.length === 2) return `${chars[0]}*`;
+  return `${chars[0]}${'*'.repeat(chars.length - 2)}${chars[chars.length - 1]}`;
 }
 
 /** 真实姓名脱敏：仅保留姓氏，其余字符以 * 隐藏（如 张伟 → 张*，欧阳明 → 欧**）。 */

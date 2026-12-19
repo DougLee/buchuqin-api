@@ -256,6 +256,8 @@ export class ParcelAdminService {
       }>;
       pickupScreenshots?: string[];
       remark?: string;
+      downgradedFromRoom?: boolean;
+      surcharge?: Record<string, unknown>;
     };
     const pickupFields =
       Array.isArray(snap.pickupFields) && snap.pickupFields.length
@@ -285,6 +287,8 @@ export class ParcelAdminService {
       pickupPhotos,
       pickupScreenshots,
       remark: typeof snap.remark === 'string' ? snap.remark : '',
+      downgradedFromRoom: !!snap.downgradedFromRoom,
+      surcharge: snap.surcharge ?? null,
       events: o.events.map((e) => ({
         ...e,
         actorName: names.get(e.actorId) || e.actorId,

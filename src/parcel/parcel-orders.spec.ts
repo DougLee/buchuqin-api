@@ -635,6 +635,143 @@ describe('校园跑腿核心全链路与权限校验', () => {
     await admin.save(campusId, 'settings', settings, 'ops');
   });
 
+  it('送到寝室超时先提示切楼下并自动退差额；取件规格不符加价需买家同意并支付差额后方可取件；姓名脱敏与接单筛选生效', async () => {
+    // 1. 姓名脱敏规则：二字末位打*，三字中间打*，四字保留首尾
+    const { id: roomOrderId } = await orders.create(campusId, buyer, {
+      ...base(),
+      mode: 'room',
+      size: 'small',
+      quotedFee: 300,
+      floor: '3',
+      room: '302',
+      contactName: '张小明',
+    });
+    // 写入一笔已支付基础交易模拟微信支付成功（300分 = small/room）
+    await db.parcelTrade.create({
+      data: {
+        id: 'PFT_DOWN_' + Date.now(),
+        orderId: roomOrderId,
+        campusId,
+        kind: 'base',
+        amount: 300,
+        status: 'paid',
+        merchantId: 'mch-test',
+        appId: 'app-test',
+        transactionId: 'wx-test-down-' + Date.now(),
+        expiresAt: new Date(Date.now() + 600000),
+      },
+    });
+    await db.parcelOrder.update({
+      where: { id: roomOrderId },
+      data: {
+        status: 'waiting',
+        effectiveAt: new Date(),
+        acceptBy: new Date(Date.now() - 1000),
+      },
+    });
+
+    // 首次超时不直接关单，而是留在大厅并标记 roomDowngradeSuggested=true
+    await timeouts.sweep(campusId);
+    const prompted = await orders.detail(campusId, buyer, roomOrderId);
+    expect(prompted.status).toBe('waiting');
+    expect(prompted.mode).toBe('room');
+    expect(prompted.roomDowngradeSuggested).toBe(true);
+    expect(prompted.downgradeRefundPreview).toBe(100); // 300 -> 200 退 100 分
+    expect(prompted.actions).toContain('downgrade-downstairs');
+
+    // 买家同意切换送到楼下 → 自动退差额 100 分，费用改为 200 分
+    const downgraded = await orders.mutate(campusId, buyer, roomOrderId, 'downgrade-downstairs', {});
+    expect(downgraded.mode).toBe('downstairs');
+    expect(downgraded.fee).toBe(200);
+    expect(downgraded.roomDowngradeSuggested).toBe(false);
+    expect(downgraded.downgradedFromRoom).toBe(true);
+    const refundLines = await db.parcelRefundLine.findMany({ where: { orderId: roomOrderId } });
+    expect(refundLines.reduce((s, r) => s + r.amount, 0)).toBe(100);
+
+    // 2. 跑腿员接单后，查看脱敏收货人姓名（张小明 -> 张*明），并测试接单列表多维筛选
+    await orders.mutate(campusId, runner, roomOrderId, 'accept', { canEnter: false });
+    const runnerView = await orders.detail(campusId, runner, roomOrderId);
+    expect(runnerView.contactName).toBe('张*明');
+    expect(runnerView.contactMask).toBe('张*明');
+    expect(runnerView.actions).toContain('request-surcharge');
+
+    const downstairsList = await orders.list(runner, campusId, {
+      role: 'runner',
+      mode: 'downstairs',
+      urgent: 'false',
+    });
+    expect(downstairsList.list.some((x) => x.id === roomOrderId)).toBe(true);
+    const urgentOnlyList = await orders.list(runner, campusId, {
+      role: 'runner',
+      urgent: 'true',
+    });
+    expect(urgentOnlyList.list.some((x) => x.id === roomOrderId)).toBe(false);
+
+    // 3. 跑腿员发现货物为大件（200 -> 500，需补差 300 分）发起加价
+    const afterReq = await orders.mutate(campusId, runner, roomOrderId, 'request-surcharge', {
+      targetSizes: ['large'],
+      reason: '实际为大纸箱，超过小件规格',
+    });
+    expect(afterReq.surcharge?.status).toBe('pending');
+    expect(afterReq.surcharge?.amount).toBe(300);
+    expect(afterReq.actions).not.toContain('pickup');
+    expect(afterReq.actions).toContain('cancel-surcharge');
+
+    // 加价待支付期间，拦截直接取件
+    const pO = (await photos.upload(runner, roomOrderId, 'pickup', file)).id;
+    const pW = (await photos.upload(runner, roomOrderId, 'pickup', file)).id;
+    await expect(
+      orders.mutate(campusId, runner, roomOrderId, 'pickup', {
+        photos: [
+          { kind: 'overview', photoId: pO, packageIndex: 0 },
+          { kind: 'waybill', photoId: pW, packageIndex: 0 },
+        ],
+      }),
+    ).rejects.toThrow('待消费者同意并支付差额');
+
+    // 买家看到待支付差额操作，创建加价交易并模拟微信支付回调成功
+    const buyerView = await orders.detail(campusId, buyer, roomOrderId);
+    expect(buyerView.actions).toContain('pay-surcharge');
+    expect(buyerView.actions).toContain('reject-surcharge');
+    const scTradeId = 'PFS_TEST_' + Date.now();
+    await db.parcelTrade.create({
+      data: {
+        id: scTradeId,
+        orderId: roomOrderId,
+        campusId,
+        kind: 'surcharge:' + buyerView.surcharge!.id,
+        amount: 300,
+        status: 'pending',
+        merchantId: 'mch-test',
+        appId: 'app-test',
+        expiresAt: new Date(Date.now() + 600000),
+      },
+    });
+    await finance.onPaid({
+      out_trade_no: scTradeId,
+      transaction_id: 'wx-test-sc-' + Date.now(),
+      amount: { total: 300 },
+      mchid: 'mch-test',
+      appid: 'app-test',
+    });
+
+    // 补差完成后：规格升级为 large，服务费升级为 500，解锁取件进入配送中
+    const unlocked = await orders.detail(campusId, runner, roomOrderId);
+    expect(unlocked.size).toBe('large');
+    expect(unlocked.fee).toBe(500);
+    expect(unlocked.surcharge?.status).toBe('paid');
+    expect(unlocked.actions).toContain('pickup');
+    const picked = await orders.mutate(campusId, runner, roomOrderId, 'pickup', {
+      photos: [
+        { kind: 'overview', photoId: pO, packageIndex: 0 },
+        { kind: 'waybill', photoId: pW, packageIndex: 0 },
+      ],
+    });
+    expect(picked.status).toBe('delivering');
+
+    await admin.action(campusId, roomOrderId, 'ops', { action: 'terminate', reason: '清理' });
+  });
+
   afterAll(async () => {
     const where = { campusId };
     const ids = (await db.parcelOrder.findMany({ where, select: { id: true } })).map((o) => o.id);
@@ -643,6 +780,8 @@ describe('校园跑腿核心全链路与权限校验', () => {
     await db.auditLog.deleteMany({ where });
     await db.parcelEvent.deleteMany({ where: byOrders });
     await db.parcelPhoto.deleteMany({ where: byOrders });
+    await db.parcelRefundLine.deleteMany({ where: byOrders });
+    await db.parcelTrade.deleteMany({ where: byOrders });
     await db.parcelFinanceState.deleteMany({ where });
     await db.parcelPosting.deleteMany({ where });
     await db.parcelOrder.deleteMany({ where });
