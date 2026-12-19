@@ -253,6 +253,7 @@ export class ParcelOrdersService {
         ]),
       ];
       requireThat(screenshotIds.length <= 10, '最多上传 10 张取件截图');
+      const remark = stringValue(body.remark, '备注', 200, true);
       const order = await tx.parcelOrder.create({
         data: {
           requestId,
@@ -298,6 +299,7 @@ export class ParcelOrdersService {
               : {}),
             originalDiscount: c.discount,
             pickupFields,
+            ...(remark ? { remark } : {}),
             ...(couponId
               ? {
                   campusCouponBps: c.campusCouponBps,
@@ -803,6 +805,7 @@ export class ParcelOrdersService {
             completedAt: o.completedAt,
             deliveredAt: o.deliveredAt,
             closedAt: o.closedAt,
+            remark: typeof snap.remark === 'string' ? snap.remark : '',
             acceptedAt: o.acceptedAt,
             refunds,
             events: o.events.map((e) => ({

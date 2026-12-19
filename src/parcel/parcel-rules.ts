@@ -119,6 +119,7 @@ export type OrderSnapshot = {
   pickupPhotos?: PickupPhotoItem[];
   pickupScreenshots?: string[];
   excludedRunnerIds?: string[];
+  remark?: string;
 };
 
 export function maskContactName(name?: string | null): string {

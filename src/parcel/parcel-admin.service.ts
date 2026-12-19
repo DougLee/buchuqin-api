@@ -255,6 +255,7 @@ export class ParcelAdminService {
         label?: string;
       }>;
       pickupScreenshots?: string[];
+      remark?: string;
     };
     const pickupFields =
       Array.isArray(snap.pickupFields) && snap.pickupFields.length
@@ -283,6 +284,7 @@ export class ParcelAdminService {
       packageCount: packages.length,
       pickupPhotos,
       pickupScreenshots,
+      remark: typeof snap.remark === 'string' ? snap.remark : '',
       events: o.events.map((e) => ({
         ...e,
         actorName: names.get(e.actorId) || e.actorId,
