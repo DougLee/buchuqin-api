@@ -564,6 +564,77 @@ describe('校园跑腿核心全链路与权限校验', () => {
     await admin.save(campusId, 'settings', settings, 'ops');
   });
 
+  it('管理员可手动指派与改派专职跑腿员，同时拦截非专职/下单人本人/已取件订单', async () => {
+    await admin.save(
+      campusId,
+      'settings',
+      {
+        ...settings,
+        dedicatedRunners: [
+          { userId: runner, phone: '13800000002', name: '专职甲', gender: 'male', enabled: true, buildingIds: [buildingId] },
+          { userId: outsider, phone: '13800000003', name: '专职乙', gender: 'female', enabled: true, buildingIds: [] },
+        ],
+      },
+      'ops',
+    );
+    const created = await free('downstairs');
+    const id = String(created.id);
+
+    // 列表和详情均返回本校区启用的专职列表及实时在途单数
+    const listed = await admin.list(campusId, {});
+    expect(listed.dedicatedRunners.map((r) => r.userId)).toEqual(
+      expect.arrayContaining([runner, outsider]),
+    );
+
+    // 拦截：下单人本人、非专职账号
+    await expect(
+      admin.action(campusId, id, 'ops', { action: 'assign-runner', runnerId: buyer }),
+    ).rejects.toThrow('下单人本人');
+    await expect(
+      admin.action(campusId, id, 'ops', { action: 'assign-runner', runnerId: 'not-a-dedicated-runner' }),
+    ).rejects.toThrow('专职跑腿员');
+
+    // 正常指派待接单订单给专职甲（不填 reason 也可成功）
+    const assigned = await admin.action(campusId, id, 'ops', {
+      action: 'assign-runner',
+      runnerId: runner,
+    });
+    expect(assigned.status).toBe('accepted');
+    expect(assigned.runnerId).toBe(runner);
+    expect(assigned.events.some((e) => e.kind === 'admin-assign')).toBe(true);
+    expect(assigned.dedicatedRunners.find((r) => r.userId === runner)?.activeCount).toBeGreaterThanOrEqual(1);
+
+    // 拦截：重复指派给当前接单人
+    await expect(
+      admin.action(campusId, id, 'ops', { action: 'assign-runner', runnerId: runner }),
+    ).rejects.toThrow('当前接单人');
+
+    // 正常改派未取件订单给专职乙
+    const reassigned = await admin.action(campusId, id, 'ops', {
+      action: 'assign-runner',
+      runnerId: outsider,
+      reason: '高峰调度改派',
+    });
+    expect(reassigned.status).toBe('accepted');
+    expect(reassigned.runnerId).toBe(outsider);
+
+    // 已取件（delivering）后不可再指派
+    const pO = (await photos.upload(outsider, id, 'pickup', file)).id;
+    const pW = (await photos.upload(outsider, id, 'pickup', file)).id;
+    await orders.mutate(campusId, outsider, id, 'pickup', {
+      photos: [
+        { kind: 'overview', photoId: pO, packageIndex: 0 },
+        { kind: 'waybill', photoId: pW, packageIndex: 0 },
+      ],
+    });
+    await expect(
+      admin.action(campusId, id, 'ops', { action: 'assign-runner', runnerId: runner }),
+    ).rejects.toThrow('仅待接单或待取件');
+
+    await admin.action(campusId, id, 'ops', { action: 'terminate', reason: '清理' });
+    await admin.save(campusId, 'settings', settings, 'ops');
+  });
+
   afterAll(async () => {
     const where = { campusId };
     const ids = (await db.parcelOrder.findMany({ where, select: { id: true } })).map((o) => o.id);
