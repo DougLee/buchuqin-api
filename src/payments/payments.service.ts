@@ -807,7 +807,10 @@ export class PaymentsService implements OrderPayHooks {
     };
     if (event.trade_state !== 'SUCCESS')
       return { code: 'SUCCESS', message: '非成功交易，忽略' };
-    if (event.out_trade_no?.startsWith('PFT')) {
+    if (
+      event.out_trade_no?.startsWith('PFT') ||
+      event.out_trade_no?.startsWith('PFS')
+    ) {
       if (!this.parcelHandler)
         throw new HttpException(
           '跑腿支付服务尚未就绪',

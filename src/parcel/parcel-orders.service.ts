@@ -574,11 +574,27 @@ export class ParcelOrdersService {
   }
 
   async detail(campusId: string, userId: string, id: string) {
-    const o = await this.db.parcelOrder.findUnique({
+    let o = await this.db.parcelOrder.findUnique({
       where: { id },
       include: { events: { orderBy: { createdAt: 'asc' } } },
     });
     if (!o) throw new NotFoundException('订单不存在');
+    const preSnap = snapshot(o);
+    if (
+      o.status === 'accepted' &&
+      !o.pickedAt &&
+      preSnap.surcharge?.status === 'pending' &&
+      (o.buyerId === userId || o.runnerId === userId)
+    ) {
+      const synced = await this.finance.syncPendingSurcharge(id);
+      if (synced) {
+        const refreshed = await this.db.parcelOrder.findUnique({
+          where: { id },
+          include: { events: { orderBy: { createdAt: 'asc' } } },
+        });
+        if (refreshed) o = refreshed;
+      }
+    }
     const buyer = o.buyerId === userId;
     const runner = o.runnerId === userId;
     const live = activeStatuses.includes(o.status);

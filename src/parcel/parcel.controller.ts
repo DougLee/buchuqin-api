@@ -25,7 +25,7 @@ import { type Input, ParcelOrdersService } from './parcel-orders.service';
 import { ParcelPhotosService } from './parcel-photos.service';
 
 const imageUpload = FileInterceptor('file', {
-  limits: { fileSize: 8 * 1024 * 1024, files: 1 },
+  limits: { fileSize: 15 * 1024 * 1024, files: 1 },
 });
 
 @Controller('parcel')

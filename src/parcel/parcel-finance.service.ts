@@ -159,7 +159,7 @@ export class ParcelFinanceService extends ParcelLedger {
       if (existing && existing.expiresAt > now) return existing;
       return tx.parcelTrade.create({
         data: {
-          id: 'PFS' + randomUUID().replace(/-/g, '').slice(0, 29),
+          id: 'PFT' + randomUUID().replace(/-/g, '').slice(0, 29),
           orderId: id,
           campusId: current.campusId,
           kind: tradeKind,
@@ -167,7 +167,7 @@ export class ParcelFinanceService extends ParcelLedger {
           merchantId: merchant.merchantId,
           appId: merchant.appId,
           expiresAt,
-          nextCheckAt: new Date(now.getTime() + minute),
+          nextCheckAt: new Date(now.getTime() + 15000),
         },
       });
     });
@@ -349,6 +349,33 @@ export class ParcelFinanceService extends ParcelLedger {
         data: { nextCheckAt: new Date(Date.now() + 2 * minute) },
       });
     }
+  }
+
+  /** 主动向微信查单同步待支付加价交易（支付返回页面即刻刷新状态，无需干等异步回调或 cron）。 */
+  async syncPendingSurcharge(orderId: string): Promise<boolean> {
+    const trades = await this.db.parcelTrade.findMany({
+      where: {
+        orderId,
+        kind: { startsWith: 'surcharge:' },
+        status: 'pending',
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 3,
+    });
+    let changed = false;
+    for (const trade of trades) {
+      try {
+        await this.checkTrade(trade);
+        const fresh = await this.db.parcelTrade.findUnique({
+          where: { id: trade.id },
+          select: { status: true },
+        });
+        if (fresh && fresh.status !== 'pending') changed = true;
+      } catch {
+        /* 查单异常不阻塞页面读取，由异步回调/定时对账兜底 */
+      }
+    }
+    return changed;
   }
 
   private async onRefundNotice(refundNo: string) {

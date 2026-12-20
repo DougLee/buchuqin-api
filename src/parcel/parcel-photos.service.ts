@@ -9,7 +9,6 @@ import { randomUUID } from 'node:crypto';
 import COS from 'cos-nodejs-sdk-v5';
 import sharp from 'sharp';
 import { PrismaService } from '../database/prisma.service';
-import { lockedOrder } from './parcel-orders.service';
 import { activeStatuses, requireThat } from './parcel-rules';
 
 let cosClient: COS | null = null;
@@ -71,8 +70,8 @@ export class ParcelPhotosService {
     file?: Express.Multer.File,
   ) {
     requireThat(
-      file?.buffer && file.size > 0 && file.size <= 8 * 1024 * 1024,
-      '请选择 8MB 内的图片',
+      file?.buffer && file.size > 0 && file.size <= 15 * 1024 * 1024,
+      '请选择 15MB 内的图片',
     );
     requireThat(
       ['pickup', 'delivery', 'exception', 'screenshot'].includes(stage),
@@ -89,7 +88,7 @@ export class ParcelPhotosService {
       requireThat(stage === 'screenshot', '只能预上传取件截图');
     }
 
-    const webpBuffer = await sharp(file.buffer, { limitInputPixels: 40000000 })
+    const webpBuffer = await sharp(file.buffer, { limitInputPixels: 120000000 })
       .rotate()
       .resize({
         width: 1440,
@@ -126,12 +125,14 @@ export class ParcelPhotosService {
 
     try {
       return await this.db.$transaction(async (tx) => {
-        if (orderId)
-          this.assertStageAccess(
-            await lockedOrder(tx, orderId),
-            actorId,
-            stage,
-          );
+        if (orderId) {
+          const latest = await tx.parcelOrder.findUnique({
+            where: { id: orderId },
+            select: { buyerId: true, runnerId: true, status: true },
+          });
+          if (!latest) throw new NotFoundException('订单不存在');
+          this.assertStageAccess(latest, actorId, stage);
+        }
         const count = await tx.parcelPhoto.count({
           where: { actorId, orderId, stage },
         });
