@@ -45,7 +45,7 @@ export class ParcelPhotosService {
           ['pending_payment', 'waiting', 'accepted'].includes(o.status),
         '不能补正取件截图',
       );
-    if (stage === 'pickup')
+    if (stage === 'pickup' || stage === 'surcharge')
       requireThat(
         o.runnerId === actorId && o.status === 'accepted',
         '请先接单',
@@ -74,7 +74,9 @@ export class ParcelPhotosService {
       '请选择 15MB 内的图片',
     );
     requireThat(
-      ['pickup', 'delivery', 'exception', 'screenshot'].includes(stage),
+      ['pickup', 'delivery', 'exception', 'screenshot', 'surcharge'].includes(
+        stage,
+      ),
       '照片环节无效',
     );
     if (orderId) {

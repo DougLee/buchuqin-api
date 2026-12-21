@@ -707,15 +707,22 @@ describe('校园跑腿核心全链路与权限校验', () => {
     });
     expect(urgentOnlyList.list.some((x) => x.id === roomOrderId)).toBe(false);
 
-    // 3. 跑腿员发现货物为大件（200 -> 500，需补差 300 分）发起加价
+    // 3. 跑腿员发现货物为大件（200 -> 500，需补差 300 分）拍证明照片并发起加价
+    const scPhotoId = (await photos.upload(runner, roomOrderId, 'surcharge', file)).id;
     const afterReq = await orders.mutate(campusId, runner, roomOrderId, 'request-surcharge', {
       targetSizes: ['large'],
       reason: '实际为大纸箱，超过小件规格',
+      photos: [scPhotoId],
     });
     expect(afterReq.surcharge?.status).toBe('pending');
     expect(afterReq.surcharge?.amount).toBe(300);
+    expect(afterReq.surcharge?.photos).toEqual([scPhotoId]);
     expect(afterReq.actions).not.toContain('pickup');
     expect(afterReq.actions).toContain('cancel-surcharge');
+    // 买家有权查看加价证明照片
+    await expect(
+      photos.read(scPhotoId, { actorId: buyer, orderId: roomOrderId }),
+    ).resolves.toBeDefined();
 
     // 加价待支付期间，拦截直接取件
     const pO = (await photos.upload(runner, roomOrderId, 'pickup', file)).id;

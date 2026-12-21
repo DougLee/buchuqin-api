@@ -114,6 +114,7 @@ export type ParcelSurcharge = {
   amount: number;
   newSplit: Split;
   reason?: string;
+  photos?: string[];
   tradeId?: string;
   paidAt?: string;
   resolvedAt?: string;

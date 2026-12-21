@@ -1303,6 +1303,20 @@ export class ParcelOrdersService {
             ? 'medium'
             : 'small';
         const newSplit = computeSplit(newFee, resolveSplitRules(p));
+        const rawSurchargePhotos = Array.isArray(body.photos)
+          ? (body.photos as unknown[]).filter(Boolean)
+          : [];
+        requireThat(
+          rawSurchargePhotos.length <= 3,
+          '加价证明照片最多上传 3 张',
+        );
+        const surchargePhotos: string[] = [];
+        for (const pid of rawSurchargePhotos) {
+          const verified = await this.photo(tx, o, userId, 'surcharge', pid);
+          if (!surchargePhotos.includes(verified)) {
+            surchargePhotos.push(verified);
+          }
+        }
         const surcharge: ParcelSurcharge = {
           id: 'sc_' + randomUUID().replace(/-/g, '').slice(0, 12),
           status: 'pending',
@@ -1317,6 +1331,7 @@ export class ParcelOrdersService {
           amount: diff,
           newSplit,
           ...(reason ? { reason } : {}),
+          ...(surchargePhotos.length ? { photos: surchargePhotos } : {}),
         };
         const nextSnap: OrderSnapshot = { ...snap, surcharge };
         const extendedPickupBy = new Date(
