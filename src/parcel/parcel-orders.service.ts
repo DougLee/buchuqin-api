@@ -660,7 +660,8 @@ export class ParcelOrdersService {
       if (!o.pickedAt) {
         actions.push('release');
         if (pendingSurcharge) actions.push('cancel-surcharge');
-        else actions.push('request-surcharge');
+        else if (snap.surcharge?.status !== 'paid')
+          actions.push('request-surcharge');
       }
     }
     if (runner && o.status === 'delivering') actions.push('deliver');
@@ -1244,6 +1245,10 @@ export class ParcelOrdersService {
         requireThat(
           snap.surcharge?.status !== 'pending',
           '已有待消费者确认的加价申请',
+        );
+        requireThat(
+          snap.surcharge?.status !== 'paid',
+          '本单已完成规格补差价，无需重复发起',
         );
         const cfg = await tx.parcelConfig.findUnique({
           where: { campusId: o.campusId },

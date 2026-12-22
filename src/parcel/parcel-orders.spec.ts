@@ -768,6 +768,14 @@ describe('校园跑腿核心全链路与权限校验', () => {
     expect(unlocked.fee).toBe(500);
     expect(unlocked.surcharge?.status).toBe('paid');
     expect(unlocked.actions).toContain('pickup');
+    expect(unlocked.actions).not.toContain('request-surcharge');
+    await expect(
+      orders.mutate(campusId, runner, roomOrderId, 'request-surcharge', {
+        targetSizes: ['large'],
+        extraAmount: 100,
+        reason: '重复加价测试',
+      }),
+    ).rejects.toThrow('无需重复发起');
     const picked = await orders.mutate(campusId, runner, roomOrderId, 'pickup', {
       photos: [
         { kind: 'overview', photoId: pO, packageIndex: 0 },
