@@ -19,6 +19,7 @@ import {
   type OrderStatus,
 } from '../../common/order-state';
 import { advisoryLock } from '../../common/db-lock';
+import { recordInventoryTxn } from '../../common/inventory-ledger';
 import { formatYuan } from '../../common/money';
 import {
   approvedRefundAmount,
@@ -716,6 +717,17 @@ export class AdminRefundService {
           const currentMode = new Map(
             existing.map((p) => [p.id, p.procurementMode]),
           );
+          // 仅对历史上已记录过 out 扣减流水的订单补写反向回补流水（所有新单在支付时
+          // 必记 out；发版前未出库即悔单的旧单从未记 out，跳过以避免流水净和偏移）
+          const hasOutTxn = Boolean(
+            await tx.inventoryTxn.findFirst({
+              where: {
+                type: 'out',
+                reason: { contains: order.orderNo },
+              },
+              select: { id: true },
+            }),
+          );
           // IKY6QE：多商品按 id 排序回补，与下单锁定/支付兑现/取消释放同序，
           // 避免并发事务互相等待
           for (const line of [...lines].sort((a, b) =>
@@ -731,14 +743,30 @@ export class AdminRefundService {
               (!soldAs ||
                 soldAs === 'LEGACY' ||
                 soldAs === currentMode.get(productId))
-            )
-              await tx.product.update({
+            ) {
+              const restored = await tx.product.update({
                 where: { id: productId },
                 data: {
                   stock: { increment: line.quantity },
                   sales: { decrement: line.quantity },
                 },
+                select: {
+                  stock: true,
+                  lockedStock: true,
+                  nightReservedStock: true,
+                },
               });
+              if (hasOutTxn) {
+                await recordInventoryTxn(tx, {
+                  productId,
+                  type: 'refund-restore',
+                  delta: line.quantity,
+                  reason: `退款回补库存 ${order.orderNo}`,
+                  operator: currentRefund.auditBy || 'system:refund',
+                  snapshot: restored,
+                });
+              }
+            }
           }
           await tx.order.update({
             where: { id: order.id },

@@ -13,6 +13,10 @@ import { PrismaService } from '../database/prisma.service';
 import { isFormalManagerRole } from '../auth/staff-roles';
 import { OFFICIAL_CAMPUS_ID } from '../common/campus';
 import { advisoryLock } from '../common/db-lock';
+import {
+  recordInventoryTxn,
+  type ProductStockSnapshot,
+} from '../common/inventory-ledger';
 import { formatYuan } from '../common/money';
 import { parsePagination } from '../common/pagination';
 import {
@@ -1532,25 +1536,23 @@ export class NightInventoryService {
         for (const [productId, qty] of this.warehouseQuantities(
           stockLines(order.items),
         )) {
-          const updated = await tx.product.updateMany({
-            where: {
-              id: productId,
-              campusId: store.campusId,
-              nightCatalog: false,
-              nightReservedStock: { gte: qty },
-            },
-            data: { nightReservedStock: { decrement: qty } },
-          });
-          if (!updated.count)
+          const updatedRows = await tx.$queryRaw<ProductStockSnapshot[]>`
+            UPDATE "Product"
+            SET "nightReservedStock" = "nightReservedStock" - ${qty}
+            WHERE id = ${productId}
+              AND "campusId" = ${store.campusId}
+              AND "nightCatalog" = false
+              AND "nightReservedStock" >= ${qty}
+            RETURNING stock, "lockedStock", "nightReservedStock"`;
+          if (!updatedRows[0])
             throw new BadRequestException('仓库预留库存异常，请先核对');
-          await tx.inventoryTxn.create({
-            data: {
-              productId,
-              type: 'night-stock-out',
-              delta: -qty,
-              operator,
-              reason: `夜宵备货出库 ${id}`,
-            },
+          await recordInventoryTxn(tx, {
+            productId,
+            type: 'night-stock-out',
+            delta: -qty,
+            operator,
+            reason: `夜宵备货出库 ${id}`,
+            snapshot: updatedRows[0],
           });
         }
         const after = await tx.nightStockOrder.update({

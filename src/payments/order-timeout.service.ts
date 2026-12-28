@@ -39,5 +39,16 @@ export class OrderTimeoutService {
         `库存锁定巡检失败: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+    try {
+      const night = await this.business.auditNightReservations();
+      if (night.mismatched)
+        this.logger.error(
+          `夜宵预留巡检发现不一致：异常 ${night.mismatched} 项（核对 ${night.checked} 个商品），请人工核对`,
+        );
+    } catch (error) {
+      this.logger.warn(
+        `夜宵预留巡检失败: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 }

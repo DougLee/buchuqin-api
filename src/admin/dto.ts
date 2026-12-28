@@ -434,7 +434,24 @@ export class IssueCouponDto {
 /** 盘点校准（IKD6FJ）：提交实际清点数量，系统自动算差额落账。 */
 export class StocktakeDto {
   @IsString() productId!: string;
-  @Type(() => Number) @IsInt() @Min(0) countedQty!: number;
+  /** 实盘绝对值（向后兼容旧调用；与 reduceQty 二选一）。 */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  countedQty?: number;
+  /** 增量核减数量（推荐：配合 expectedActualStock 防并发覆盖）。 */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  reduceQty?: number;
+  /** 乐观锁：前端打开盘点时的账面实物库存（stock + lockedStock + nightReservedStock）。 */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  expectedActualStock?: number;
   // IKRSIX #85（道哥 2026-10-30）：盘点原因收敛枚举——盘点统计页按原因聚合
   // （线下销售/赠送/货损/丢损），自由文本没法归类。落流水仍带「盘点校准：」前缀。
   @IsOptional()

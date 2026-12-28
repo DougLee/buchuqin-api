@@ -21,6 +21,10 @@ import { NightDepositRefundService } from './night-deposit-refund.service';
 import { NightReportingService } from './night-reporting.service';
 import { PrismaService } from '../database/prisma.service';
 import { advisoryLock } from '../common/db-lock';
+import {
+  recordInventoryTxn,
+  type ProductStockSnapshot,
+} from '../common/inventory-ledger';
 import { PaymentsService } from '../payments/payments.service';
 import { NightOrderService } from './night-order.service';
 import {
@@ -623,6 +627,7 @@ export class NightAdminService {
     if (!product) throw new NotFoundException('商品不存在');
     const store = await this.db.nightStore.findUniqueOrThrow({
       where: { id: storeId },
+      include: { building: { select: { name: true } } },
     });
     const txn = await this.db.$transaction(async (tx) => {
       const inventory = this.inventory;
@@ -679,20 +684,44 @@ export class NightAdminService {
         )
           throw new BadRequestException('关联仓库商品无效，请先修复仓库关联');
         const warehouseDelta = -body.delta;
+        const buildingLabel = store.building?.name || storeId;
         if (warehouseDelta < 0) {
           // IKY6QE：可售=stock（下单锁定已从 stock 挪入 lockedStock）
-          const moved = await tx.$executeRaw`UPDATE "Product"
+          const movedRows = await tx.$queryRaw<ProductStockSnapshot[]>`
+            UPDATE "Product"
             SET stock = stock - ${body.delta}
             WHERE id = ${dayRow.id}
-              AND stock >= ${body.delta}`;
-          if (!moved)
+              AND stock >= ${body.delta}
+            RETURNING stock, "lockedStock", "nightReservedStock"`;
+          if (!movedRows[0])
             throw new BadRequestException(
               '共享仓可用库存不足，无法调拨进店（整笔拒绝）',
             );
+          await recordInventoryTxn(tx, {
+            productId: dayRow.id,
+            type: 'night-transfer-out',
+            delta: warehouseDelta,
+            reason: `夜宵调拨出库（${buildingLabel}）：${body.reason}`,
+            operator,
+            snapshot: movedRows[0],
+          });
         } else {
-          await tx.product.update({
+          const returned = await tx.product.update({
             where: { id: dayRow.id },
             data: { stock: { increment: warehouseDelta } },
+            select: {
+              stock: true,
+              lockedStock: true,
+              nightReservedStock: true,
+            },
+          });
+          await recordInventoryTxn(tx, {
+            productId: dayRow.id,
+            type: 'night-transfer-in',
+            delta: warehouseDelta,
+            reason: `夜宵退货回仓（${buildingLabel}）：${body.reason}`,
+            operator,
+            snapshot: returned,
           });
         }
       }

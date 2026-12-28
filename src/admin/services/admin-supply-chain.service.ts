@@ -1,9 +1,15 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import {
+  actualStockOf,
+  recordInventoryTxn,
+  type ProductStockSnapshot,
+} from '../../common/inventory-ledger';
 import { perRetailUnitCostFen } from '../../common/product-units';
 import { paginate, parsePagination } from '../../common/pagination';
 import type {
@@ -113,39 +119,51 @@ export class AdminSupplyChainService {
     if (!product) throw new NotFoundException('商品不存在');
     if (campusId !== OFFICIAL_CAMPUS_ID && product.procurementMode !== 'LOCAL')
       throw new BadRequestException('只有本地采购商品可以手工采购入库');
-    const txn = await this.db.$transaction(async (tx) => {
-      const record = await tx.inventoryTxn.create({
-        data: {
+    const { record, beforeStock, afterStock } = await this.db.$transaction(
+      async (tx) => {
+        const updatedRows = await tx.$queryRaw<ProductStockSnapshot[]>(
+          campusId === OFFICIAL_CAMPUS_ID
+            ? Prisma.sql`
+                UPDATE "Product"
+                SET stock = stock + ${body.quantity}
+                WHERE id = ${body.productId}
+                RETURNING stock, "lockedStock", "nightReservedStock"`
+            : Prisma.sql`
+                UPDATE "Product"
+                SET stock = stock + ${body.quantity}
+                WHERE id = ${body.productId}
+                  AND "procurementMode" = 'LOCAL'
+                RETURNING stock, "lockedStock", "nightReservedStock"`,
+        );
+        const snap = updatedRows[0];
+        if (!snap)
+          throw new BadRequestException('商品采购方式已变化，请刷新后重试');
+        const txn = await recordInventoryTxn(tx, {
           productId: body.productId,
           type: 'stock-in',
           delta: body.quantity,
           reason: body.reason,
           operator,
-        },
-      });
-      const stocked = await tx.product.updateMany({
-        where: {
-          id: body.productId,
-          ...(campusId === OFFICIAL_CAMPUS_ID
-            ? {}
-            : { procurementMode: 'LOCAL' }),
-        },
-        data: { stock: { increment: body.quantity } },
-      });
-      if (stocked.count !== 1)
-        throw new BadRequestException('商品采购方式已变化，请刷新后重试');
-      return record;
-    });
+          snapshot: snap,
+        });
+        const after = Number(snap.stock);
+        return {
+          record: txn,
+          beforeStock: after - body.quantity,
+          afterStock: after,
+        };
+      },
+    );
     await this.audit(
       operator,
       'inventory.stock-in',
       'product',
       body.productId,
-      { stock: product.stock },
-      { stock: product.stock + body.quantity, txnId: txn.id },
+      { stock: beforeStock },
+      { stock: afterStock, txnId: record.id },
       campusId,
     );
-    return txn;
+    return record;
   }
 
   async adjustStock(body: AdjustStockDto, operator: string, campusId: string) {
@@ -158,18 +176,22 @@ export class AdminSupplyChainService {
       if (!current) throw new NotFoundException('商品不存在');
       if (current.stock + body.delta < 0)
         throw new BadRequestException('调整后库存不能为负数');
-      const record = await tx.inventoryTxn.create({
-        data: {
-          productId: body.productId,
-          type: 'adjust',
-          delta: body.delta,
-          reason: body.reason,
-          operator,
-        },
-      });
-      await tx.product.update({
+      const updated = await tx.product.update({
         where: { id: body.productId },
         data: { stock: { increment: body.delta } },
+        select: {
+          stock: true,
+          lockedStock: true,
+          nightReservedStock: true,
+        },
+      });
+      const record = await recordInventoryTxn(tx, {
+        productId: body.productId,
+        type: 'adjust',
+        delta: body.delta,
+        reason: body.reason,
+        operator,
+        snapshot: updated,
       });
       return { record, previousStock: current.stock };
     });
@@ -186,31 +208,30 @@ export class AdminSupplyChainService {
   }
 
   /**
-   * 盘点校准（IKD6FJ）：盘点 = 提交仓库实际清点数量，与 adjustStock 的增量调整
-   * 语义不同——这里只报「账面 vs 实际」的差额，系统自动算 delta 落 adjust 流水；
+   * 盘点校准（IKD6FJ）：支持两种模式：
+   * - reduceQty（推荐）：在行锁内按增量扣减可售库存；配合 expectedActualStock 乐观锁，
+   *   若提交期间发生并发成交/入库/备货则返回 409 提示刷新，杜绝旧快照覆写并发库存；
+   * - countedQty（兼容旧调用）：按实盘数折算 可售 = max(实盘 − 锁定 − 夜宵预留, 0)。
    * 账实相符（delta=0）时不落流水，仅返回核对结果。
-   * IKY6QE：录入的是货架**实盘数**（与库存页「实际」列同口径 = 可售 + 锁定 +
-   * 夜宵预留）。已被待支付订单锁定的部分（lockedStock）和夜宵备货预留
-   * （nightReservedStock）都不属于可售，折算 可售 = 实盘 − 锁定 − 预留（不为负）；
-   * 流水差额按可售口径记。（此前直接把实盘数写成可售：有夜宵预留的商品盘点后
-   * 可售会虚高，一并修正。）
    */
   async stocktake(body: StocktakeDto, operator: string, campusId: string) {
-    if (body.countedQty < 0)
+    if (body.reduceQty == null && body.countedQty == null)
+      throw new BadRequestException('请填写核减数量或清点数量');
+    if (body.reduceQty != null && body.reduceQty <= 0)
+      throw new BadRequestException('核减数量必须为正整数');
+    if (body.countedQty != null && body.countedQty < 0)
       throw new BadRequestException('清点数量不能为负数');
     const product = await this.db.product.findFirst({
       where: { id: body.productId, campusId },
     });
     if (!product) throw new NotFoundException('商品不存在');
     const settled = await this.db.$transaction(async (tx) => {
-      // 锁行后读写：避免与并发下单锁定交错，导致可售虚高
-      const [fresh] = await tx.$queryRaw<
-        Array<{
-          stock: number;
-          lockedStock: number;
-          nightReservedStock: number;
-        }>
-      >`SELECT stock, "lockedStock", "nightReservedStock" FROM "Product" WHERE id = ${product.id} FOR UPDATE`;
+      // 锁行后读写：避免与并发下单锁定/入库交错
+      const [fresh] = await tx.$queryRaw<ProductStockSnapshot[]>`
+        SELECT stock, "lockedStock", "nightReservedStock"
+        FROM "Product"
+        WHERE id = ${product.id}
+        FOR UPDATE`;
       const before = Number(fresh?.stock ?? product.stock);
       const lockedStock = Number(
         fresh?.lockedStock ?? product.lockedStock ?? 0,
@@ -218,11 +239,36 @@ export class AdminSupplyChainService {
       const reservedStock = Number(
         fresh?.nightReservedStock ?? product.nightReservedStock ?? 0,
       );
-      const target = Math.max(body.countedQty - lockedStock - reservedStock, 0);
+      const beforeActual = before + lockedStock + reservedStock;
+      if (
+        body.expectedActualStock != null &&
+        body.expectedActualStock !== beforeActual
+      ) {
+        throw new ConflictException(
+          `提交期间库存已变动（原实物 ${body.expectedActualStock} → 当前实物 ${beforeActual}），请刷新确认后再提交`,
+        );
+      }
+      let target: number;
+      let countedQty: number;
+      if (body.reduceQty != null) {
+        if (body.reduceQty > before)
+          throw new BadRequestException(
+            `核减数量（${body.reduceQty}）超过当前可售库存（${before}）`,
+          );
+        target = before - body.reduceQty;
+        countedQty = target + lockedStock + reservedStock;
+      } else {
+        countedQty = body.countedQty!;
+        target = Math.max(countedQty - lockedStock - reservedStock, 0);
+      }
       const delta = target - before;
+      const afterActual = target + lockedStock + reservedStock;
       if (!delta)
         return {
           before,
+          beforeActual,
+          afterActual,
+          countedQty,
           lockedStock,
           reservedStock,
           target,
@@ -230,23 +276,30 @@ export class AdminSupplyChainService {
           applied: false as const,
           txn: null,
         };
-      const record = await tx.inventoryTxn.create({
-        data: {
-          productId: product.id,
-          type: 'adjust',
-          delta,
-          reason: body.reason?.trim()
-            ? `盘点校准：${body.reason.trim()}`
-            : '盘点校准',
-          operator,
-        },
-      });
-      await tx.product.update({
+      const updated = await tx.product.update({
         where: { id: product.id },
         data: { stock: target },
+        select: {
+          stock: true,
+          lockedStock: true,
+          nightReservedStock: true,
+        },
+      });
+      const record = await recordInventoryTxn(tx, {
+        productId: product.id,
+        type: 'adjust',
+        delta,
+        reason: body.reason?.trim()
+          ? `盘点校准：${body.reason.trim()}`
+          : '盘点校准',
+        operator,
+        snapshot: updated,
       });
       return {
         before,
+        beforeActual,
+        afterActual: actualStockOf(updated),
+        countedQty,
         lockedStock,
         reservedStock,
         target,
@@ -261,10 +314,11 @@ export class AdminSupplyChainService {
         'inventory.stocktake',
         'product',
         product.id,
-        { stock: settled.before },
+        { stock: settled.before, actualStock: settled.beforeActual },
         {
           stock: settled.target,
-          countedQty: body.countedQty,
+          actualStock: settled.afterActual,
+          countedQty: settled.countedQty,
           lockedStock: settled.lockedStock,
           nightReservedStock: settled.reservedStock,
           delta: settled.delta,
@@ -275,7 +329,9 @@ export class AdminSupplyChainService {
     return {
       productId: product.id,
       before: settled.before,
-      countedQty: body.countedQty,
+      beforeActual: settled.beforeActual,
+      afterActual: settled.afterActual,
+      countedQty: settled.countedQty,
       lockedStock: settled.lockedStock,
       nightReservedStock: settled.reservedStock,
       stock: settled.target,
@@ -1416,29 +1472,35 @@ export class AdminSupplyChainService {
           });
           hqId = created.id;
         }
-        await tx.product.update({
+        const updatedHq = await tx.product.update({
           where: { id: hqId },
           data: { stock: { increment: units - badUnits } },
+          select: {
+            stock: true,
+            lockedStock: true,
+            nightReservedStock: true,
+          },
         });
+        const finalActual = actualStockOf(updatedHq);
         if (units)
-          await tx.inventoryTxn.create({
-            data: {
-              productId: hqId,
-              type: 'purchase-receive',
-              delta: units,
-              reason: `采购验收入库：${po.supplierName}（单 ${po.id.slice(-6)}）`,
-              operator,
-            },
+          await recordInventoryTxn(tx, {
+            productId: hqId,
+            type: 'purchase-receive',
+            delta: units,
+            reason: `采购验收入库：${po.supplierName}（单 ${po.id.slice(-6)}）`,
+            operator,
+            // 坏品在同一次更新里扣减：收货流水落扣坏品前的中间结存，保持两条流水严格连续
+            afterStock: updatedHq.stock + badUnits,
+            afterActualStock: finalActual + badUnits,
           });
         if (badUnits)
-          await tx.inventoryTxn.create({
-            data: {
-              productId: hqId,
-              type: 'purchase-bad',
-              delta: -badUnits,
-              reason: `采购坏品出库：${po.supplierName}（单 ${po.id.slice(-6)}）`,
-              operator,
-            },
+          await recordInventoryTxn(tx, {
+            productId: hqId,
+            type: 'purchase-bad',
+            delta: -badUnits,
+            reason: `采购坏品出库：${po.supplierName}（单 ${po.id.slice(-6)}）`,
+            operator,
+            snapshot: updatedHq,
           });
         await tx.purchaseOrderItem.update({
           where: { id: l.item.id },
@@ -1665,18 +1727,22 @@ export class AdminSupplyChainService {
           hqId = created.id;
         }
         // IKJC1R：确认环节已不锁库存，发货只扣实库（可负）
-        await tx.product.update({
+        const updatedHq = await tx.product.update({
           where: { id: hqId },
           data: { stock: { decrement: units } },
-        });
-        await tx.inventoryTxn.create({
-          data: {
-            productId: hqId,
-            type: 'restock-out',
-            delta: -units,
-            reason: `分拨发货（单 ${shipment.id.slice(-6)}）`,
-            operator,
+          select: {
+            stock: true,
+            lockedStock: true,
+            nightReservedStock: true,
           },
+        });
+        await recordInventoryTxn(tx, {
+          productId: hqId,
+          type: 'restock-out',
+          delta: -units,
+          reason: `分拨发货（单 ${shipment.id.slice(-6)}）`,
+          operator,
+          snapshot: updatedHq,
         });
       }
       await tx.restockOrder.update({
@@ -1740,25 +1806,24 @@ export class AdminSupplyChainService {
           );
         const campusRow = campusBySource.get(it.productId);
         let rowId = campusRow?.id;
+        let receiptSnap: ProductStockSnapshot;
         if (rowId) {
           if (campusRow?.procurementMode === 'LOCAL')
             throw new BadRequestException(
               `${official.name}是本地采购商品，不能接收总部订货`,
             );
-          const accepted = await tx.product.updateMany({
-            where: {
-              id: rowId,
-              OR: [{ procurementMode: null }, { procurementMode: 'HQ' }],
-            },
-            data: {
-              stock: { increment: units },
-              procurementMode: 'HQ',
-            },
-          });
-          if (accepted.count !== 1)
+          const acceptedRows = await tx.$queryRaw<ProductStockSnapshot[]>`
+            UPDATE "Product"
+            SET stock = stock + ${units},
+                "procurementMode" = 'HQ'
+            WHERE id = ${rowId}
+              AND ("procurementMode" IS NULL OR "procurementMode" = 'HQ')
+            RETURNING stock, "lockedStock", "nightReservedStock"`;
+          if (!acceptedRows[0])
             throw new BadRequestException(
               `${official.name}采购方式已变化，不能接收总部订货`,
             );
+          receiptSnap = acceptedRows[0];
         } else {
           // 自动建档（grilling #2）：复制官方资料、下架态、库存=到货数，校区自己上架
           // 条码撞该校区已有自建行时置空（货已到入账优先，条码可人工补）
@@ -1800,15 +1865,19 @@ export class AdminSupplyChainService {
             },
           });
           rowId = created.id;
+          receiptSnap = {
+            stock: units,
+            lockedStock: 0,
+            nightReservedStock: 0,
+          };
         }
-        await tx.inventoryTxn.create({
-          data: {
-            productId: rowId,
-            type: 'restock-in',
-            delta: units,
-            reason: `订货到货入账（单 ${shipment.id.slice(-6)}）`,
-            operator,
-          },
+        await recordInventoryTxn(tx, {
+          productId: rowId,
+          type: 'restock-in',
+          delta: units,
+          reason: `订货到货入账（单 ${shipment.id.slice(-6)}）`,
+          operator,
+          snapshot: receiptSnap,
         });
       }
       await tx.restockShipment.update({

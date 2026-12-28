@@ -918,14 +918,18 @@ model Promotion {
 }
 
 model InventoryTxn {
-  id        String   @id @default(cuid())
-  productId String
-  product   Product  @relation(fields: [productId], references: [id])
-  type      String
-  delta     Int
-  reason    String
-  operator  String
-  createdAt DateTime @default(now())
+  id               String   @id @default(cuid())
+  productId        String
+  product          Product  @relation(fields: [productId], references: [id])
+  type             String
+  delta            Int
+  /// 变动后可售库存快照（Product.stock）；历史数据为空
+  afterStock       Int?
+  /// 变动后实物库存快照（stock + lockedStock + nightReservedStock）；历史数据为空
+  afterActualStock Int?
+  reason           String
+  operator         String
+  createdAt        DateTime @default(now())
 
   @@index([productId, createdAt])
   @@index([type, createdAt])

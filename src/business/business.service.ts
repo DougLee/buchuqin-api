@@ -37,6 +37,10 @@ import {
   statusPhase,
 } from '../common/order-state';
 import { advisoryLock } from '../common/db-lock';
+import {
+  recordInventoryTxn,
+  type ProductStockSnapshot,
+} from '../common/inventory-ledger';
 import { formatYuan } from '../common/money';
 import { beijingDate, beijingMinutes, hhmmToMinutes } from '../common/time';
 import {
@@ -1801,7 +1805,7 @@ export class BusinessService {
           { id: { in: [...holderSums.keys()] } },
         ],
       },
-      select: { id: true, name: true, lockedStock: true },
+      select: { id: true, campusId: true, name: true, lockedStock: true },
     });
     let repaired = 0;
     let underLocked = 0;
@@ -1816,7 +1820,9 @@ export class BusinessService {
         continue;
       }
       const fixedTo = await this.db.$transaction(async (tx) => {
-        await tx.$queryRaw`SELECT id FROM "Product" WHERE id = ${product.id} FOR UPDATE`;
+        const [beforeRow] = await tx.$queryRaw<
+          Array<{ stock: number; lockedStock: number }>
+        >`SELECT stock, "lockedStock" FROM "Product" WHERE id = ${product.id} FOR UPDATE`;
         // 锁内重算：以拿到行锁之后已提交的订单状态为准
         const holdersNow = await tx.order.findMany({
           where: holdersWhere,
@@ -1829,7 +1835,27 @@ export class BusinessService {
               "lockedStock" = ${sum}
           WHERE id = ${product.id}
             AND "lockedStock" > ${sum}`;
-        return changed ? sum : null;
+        if (!changed || !beforeRow) return null;
+        const reclaimed = Number(beforeRow.lockedStock) - sum;
+        await tx.auditLog.create({
+          data: {
+            campusId: product.campusId,
+            operator: 'system:cron',
+            action: 'inventory.lock-reclaim',
+            entityType: 'product',
+            entityId: product.id,
+            before: {
+              stock: Number(beforeRow.stock),
+              lockedStock: Number(beforeRow.lockedStock),
+            },
+            after: {
+              stock: Number(beforeRow.stock) + reclaimed,
+              lockedStock: sum,
+              reclaimed,
+            },
+          },
+        });
+        return sum;
       });
       if (fixedTo !== null) {
         repaired++;
@@ -1843,6 +1869,60 @@ export class BusinessService {
       repaired,
       underLocked,
     };
+  }
+
+  /**
+   * 夜宵备货预留只读巡检（定时任务调用）：
+   * 核对 Product.nightReservedStock == 所有已预留未出库 NightStockOrder 该商品数量之和。
+   * 因牵涉楼长押金预占（heldValue），仅告警不自动改库，避免破坏押金守恒。
+   */
+  async auditNightReservations(): Promise<{
+    checked: number;
+    mismatched: number;
+  }> {
+    const activeOrders = await this.db.nightStockOrder.findMany({
+      where: {
+        OR: [
+          { status: 'approved' },
+          { status: 'requested', reservedOnRequest: true },
+        ],
+      },
+      select: { items: true },
+    });
+    const expectedByProduct = new Map<string, number>();
+    for (const order of activeOrders) {
+      const lines = (Array.isArray(order.items) ? order.items : []) as Array<{
+        warehouseProductId?: string;
+        quantity?: number;
+      }>;
+      for (const line of lines) {
+        if (!line.warehouseProductId || !(line.quantity && line.quantity > 0))
+          continue;
+        expectedByProduct.set(
+          line.warehouseProductId,
+          (expectedByProduct.get(line.warehouseProductId) ?? 0) + line.quantity,
+        );
+      }
+    }
+    const candidates = await this.db.product.findMany({
+      where: {
+        OR: [
+          { nightReservedStock: { gt: 0 } },
+          { id: { in: [...expectedByProduct.keys()] } },
+        ],
+      },
+      select: { id: true, name: true, nightReservedStock: true },
+    });
+    let mismatched = 0;
+    for (const product of candidates) {
+      const want = expectedByProduct.get(product.id) ?? 0;
+      if (product.nightReservedStock === want) continue;
+      mismatched++;
+      BusinessService.logger.error(
+        `夜宵预留巡检：不一致 product=${product.id}（${product.name}）备货单应预留 ${want} 件，账面 nightReservedStock=${product.nightReservedStock}`,
+      );
+    }
+    return { checked: candidates.length, mismatched };
   }
   async orders(userId: string, status?: string) {
     await this.expirePendingOrders(userId);
@@ -2053,19 +2133,31 @@ export class BusinessService {
       for (const line of [...items].sort((a, b) =>
         a.product.id.localeCompare(b.product.id),
       )) {
-        await tx.$executeRaw(
+        const updatedRows = await tx.$queryRaw<ProductStockSnapshot[]>(
           raw.stockLocked
             ? Prisma.sql`
                 UPDATE "Product"
                 SET "lockedStock" = GREATEST("lockedStock" - ${line.quantity}, 0),
                     sales = sales + ${line.quantity}
-                WHERE id = ${line.product.id}`
+                WHERE id = ${line.product.id}
+                RETURNING stock, "lockedStock", "nightReservedStock"`
             : Prisma.sql`
                 UPDATE "Product"
                 SET stock = stock - ${line.quantity},
                     sales = sales + ${line.quantity}
-                WHERE id = ${line.product.id}`,
+                WHERE id = ${line.product.id}
+                RETURNING stock, "lockedStock", "nightReservedStock"`,
         );
+        if (updatedRows[0]) {
+          await recordInventoryTxn(tx, {
+            productId: line.product.id,
+            type: 'out',
+            delta: -line.quantity,
+            reason: `订单支付出库 ${raw.orderNo}`,
+            operator: 'system:pay',
+            snapshot: updatedRows[0],
+          });
+        }
       }
       const updated = await tx.order.findUniqueOrThrow({ where: { id } });
       if (raw.couponId) {
@@ -2278,35 +2370,47 @@ export class BusinessService {
         },
       });
       if (!won.count) throw new BadRequestException('订单状态已变化');
-      // 出库流水（IKA0UQ 验收：库存正确扣减——支付时已扣，此处记账不重复扣）。
-      // IKCLAC：items 是 JSON 快照，商品档案可能已被清理/删除——先过滤出
-      // 仍存在的商品再记账，不存在的跳过（外键 P2003 会把整个出库事务卡死）。
-      const productIds = [
-        ...new Set(
-          lines
-            .map((line) => line.product?.id)
-            .filter((pid): pid is string => Boolean(pid)),
-        ),
-      ];
-      const existing = productIds.length
-        ? await tx.product.findMany({
-            where: { id: { in: productIds } },
-            select: { id: true },
-          })
-        : [];
-      const existingIds = new Set(existing.map((p) => p.id));
-      for (const line of lines) {
-        const productId = line.product?.id;
-        if (productId && existingIds.has(productId))
-          await tx.inventoryTxn.create({
-            data: {
+      // 出库流水过渡兜底：新单已在支付落账（pay）时记 out 流水；此处仅在未记过
+      // 该单 out 流水时（如发版前已支付未出库的在途单）补记，避免漏单或双记。
+      const alreadyLoggedOut = Boolean(
+        await tx.inventoryTxn.findFirst({
+          where: { type: 'out', reason: { contains: raw.orderNo } },
+          select: { id: true },
+        }),
+      );
+      if (!alreadyLoggedOut) {
+        const productIds = [
+          ...new Set(
+            lines
+              .map((line) => line.product?.id)
+              .filter((pid): pid is string => Boolean(pid)),
+          ),
+        ];
+        const existing = productIds.length
+          ? await tx.product.findMany({
+              where: { id: { in: productIds } },
+              select: {
+                id: true,
+                stock: true,
+                lockedStock: true,
+                nightReservedStock: true,
+              },
+            })
+          : [];
+        const existingById = new Map(existing.map((p) => [p.id, p]));
+        for (const line of lines) {
+          const productId = line.product?.id;
+          const snap = productId ? existingById.get(productId) : undefined;
+          if (productId && snap)
+            await recordInventoryTxn(tx, {
               productId,
               type: 'out',
               delta: -line.quantity,
               reason: `订单出库 ${raw.orderNo}（库存已于支付时扣减）`,
               operator,
-            },
-          });
+              snapshot: snap,
+            });
+        }
       }
       return tx.order.findUniqueOrThrow({ where: { id } });
     });
