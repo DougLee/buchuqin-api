@@ -539,8 +539,21 @@ export class BusinessService {
   /** 分类字典（IKKA1S 校区隔离）：只下发本校区类别（hidden 不下发，IKC9M4）。 */
   async categories(campusId: string) {
     return this.db.category.findMany({
-      where: { campusId, hidden: false },
-      orderBy: { sort: 'asc' },
+      where: {
+        campusId,
+        hidden: false,
+        // 与 listProducts 同口径：仅返回至少有 1 件在售且有库存白天商品的分类，
+        // 避免分类页左侧显示空分类导致右侧滚动联动跳格
+        products: {
+          some: {
+            campusId,
+            status: 'on-sale',
+            stock: { gt: 0 },
+            nightCatalog: false,
+          },
+        },
+      },
+      orderBy: [{ sort: 'asc' }, { id: 'asc' }],
     });
   }
   coupons(userId: string, campusId: string) {
